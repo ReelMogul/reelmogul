@@ -1,0 +1,12 @@
+[package]
+name = "reelmogul-core"
+description = "Portable native production engine for ReelMogul Studio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

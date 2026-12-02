@@ -1,0 +1,27 @@
+//! Portable native studio engine for ReelMogul.
+//!
+//! `reelmogul-core` is intentionally independent of any desktop shell or UI
+//! framework so it can back the Tauri desktop app, future CLIs, headless
+//! servers, or agent interfaces.
+
+pub mod assembly;
+pub mod generation;
+pub mod library;
+pub mod project;
+pub mod providers;
+pub mod storage;
+
+/// Returns the crate version string.
+pub const fn version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_is_non_empty() {
+        assert!(!version().is_empty());
+    }
+}

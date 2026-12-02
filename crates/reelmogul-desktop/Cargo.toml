@@ -1,0 +1,15 @@
+[package]
+name = "reelmogul-desktop"
+description = "Thin Tauri 2 desktop adapter for ReelMogul Studio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+reelmogul-core = { path = "../reelmogul-core" }
+
+[lints]
+workspace = true
