@@ -10,6 +10,7 @@
 //! never in URLs or logs.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -18,6 +19,8 @@ use serde_json::{Value, json};
 use specta::Type;
 
 use crate::{CasStore, CoreError, media};
+
+static DEMO_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Default Google Gemini API base URL.
 pub const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com";
@@ -301,7 +304,7 @@ pub fn default_model_for(provider_id: &str, modality: Modality) -> &'static str 
 
 /// Pure-function cost estimator in US cents for upfront budget authorization.
 ///
-/// Built-in Demo and loopback local endpoints always estimate `0` cents.
+/// Built-in Demo and verified loopback local endpoints always estimate `0` cents.
 pub fn estimate_generation_cost_cents(
     provider_id: &str,
     base_url: &str,
@@ -314,7 +317,17 @@ pub fn estimate_generation_cost_cents(
     if provider_id == "openai_compat" && is_loopback_url(base_url) {
         return 0;
     }
-    let dur = duration_secs.clamp(1.0, 60.0).ceil() as u32;
+    let finite_dur = if duration_secs.is_finite() {
+        duration_secs
+    } else {
+        4.0
+    };
+    let effective_dur = if provider_id == "gemini" && modality == Modality::Video {
+        finite_dur.clamp(4.0, 8.0)
+    } else {
+        finite_dur.clamp(1.0, 60.0)
+    };
+    let dur = effective_dur.ceil() as u32;
     match modality {
         Modality::Text => 1,
         Modality::Image => 4,
@@ -324,11 +337,25 @@ pub fn estimate_generation_cost_cents(
     }
 }
 
-fn is_loopback_url(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
-    lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("http://localhost")
-        || lower.starts_with("http://[::1]")
+/// Strictly validates whether `url` points to a loopback host (`127.0.0.1`, `::1`, or exact `localhost`).
+pub fn is_loopback_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    match parsed.host_str() {
+        Some(host) if host.eq_ignore_ascii_case("localhost") => true,
+        Some(host) => host
+            .trim_matches(|c| c == '[' || c == ']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback()),
+        None => false,
+    }
 }
 
 /// Tests connectivity and discovers available models for `provider_id`.
@@ -417,10 +444,11 @@ pub async fn test_provider_connection(
                     .pointer("/error/message")
                     .and_then(Value::as_str)
                     .unwrap_or("endpoint returned an error");
+                let safe_msg = redact_secret(err_msg, api_key);
                 return Ok(ProviderTestResult {
                     ok: false,
                     provider_id: "openai_compat".to_string(),
-                    message: format!("HTTP {}: {err_msg}", status.as_u16()),
+                    message: format!("HTTP {}: {safe_msg}", status.as_u16()),
                     discovered_models: Vec::new(),
                     latency_ms: started.elapsed().as_millis() as u32,
                 });
@@ -478,7 +506,13 @@ pub async fn execute_generation(
     }
 
     match provider_id {
-        "demo" => execute_demo(staging_dir, req),
+        "demo" => {
+            let staging = staging_dir.to_path_buf();
+            let req_cloned = req.clone();
+            tokio::task::spawn_blocking(move || execute_demo(&staging, &req_cloned))
+                .await
+                .map_err(|e| CoreError::Provider(format!("demo worker failed: {e}")))?
+        }
         "gemini" => {
             let key = api_key
                 .map(str::trim)
@@ -517,6 +551,7 @@ fn execute_demo(staging_dir: &Path, req: &GenerationRequest) -> Result<Generated
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(palette[(hash as usize) % palette.len()]);
 
+    let seq = DEMO_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     match req.modality {
         Modality::Text => {
             let snippet = req.prompt.trim();
@@ -528,7 +563,10 @@ fn execute_demo(staging_dir: &Path, req: &GenerationRequest) -> Result<Generated
         Modality::Image => {
             let w = req.width.unwrap_or(640).clamp(160, 1920);
             let h = req.height.unwrap_or(360).clamp(90, 1080);
-            let tmp = staging_dir.join(format!("demo-img-{}-{hash:08x}.png", std::process::id()));
+            let tmp = staging_dir.join(format!(
+                "demo-img-{}-{seq}-{hash:08x}.png",
+                std::process::id()
+            ));
             let gen_res = media::generate_demo_image(&tmp, color, w, h);
             let bytes = gen_res.and_then(|()| Ok(std::fs::read(&tmp)?));
             let _ = std::fs::remove_file(&tmp);
@@ -542,7 +580,10 @@ fn execute_demo(staging_dir: &Path, req: &GenerationRequest) -> Result<Generated
         Modality::Video => {
             let dur = req.duration_secs.unwrap_or(2.0).clamp(0.5, 10.0);
             let freq = 260 + ((hash % 400) as u32);
-            let tmp = staging_dir.join(format!("demo-vid-{}-{hash:08x}.mp4", std::process::id()));
+            let tmp = staging_dir.join(format!(
+                "demo-vid-{}-{seq}-{hash:08x}.mp4",
+                std::process::id()
+            ));
             let gen_res = media::generate_demo_video(&tmp, color, dur, freq);
             let bytes = gen_res.and_then(|()| Ok(std::fs::read(&tmp)?));
             let _ = std::fs::remove_file(&tmp);
@@ -562,7 +603,10 @@ fn execute_demo(staging_dir: &Path, req: &GenerationRequest) -> Result<Generated
                 _ => 440,
             };
             let freq = base_freq + ((hash % 180) as u32);
-            let tmp = staging_dir.join(format!("demo-aud-{}-{hash:08x}.wav", std::process::id()));
+            let tmp = staging_dir.join(format!(
+                "demo-aud-{}-{seq}-{hash:08x}.wav",
+                std::process::id()
+            ));
             let gen_res = media::generate_demo_audio(&tmp, freq, dur);
             let bytes = gen_res.and_then(|()| Ok(std::fs::read(&tmp)?));
             let _ = std::fs::remove_file(&tmp);
@@ -589,12 +633,13 @@ async fn execute_gemini(
             .trim_start_matches("models/")
             .to_string()
     };
+    validate_gemini_model_id(&model)?;
 
     if req.modality == Modality::Video {
         return execute_gemini_veo(api_key, &model, req).await;
     }
 
-    let payload = build_gemini_generate_payload(cas, req)?;
+    let payload = build_gemini_generate_payload_async(cas, req).await?;
     let url = format!("{DEFAULT_GEMINI_BASE_URL}/v1beta/models/{model}:generateContent");
     let client = build_http_client(120)?;
     let resp = client
@@ -696,7 +741,12 @@ async fn execute_gemini(
                     let (bytes, out_mime, ext) = if mime.to_ascii_lowercase().contains("l16")
                         || mime.to_ascii_lowercase().contains("pcm")
                     {
-                        (wrap_pcm_s16le_to_wav(&raw, 24_000, 1), "audio/wav", "wav")
+                        let sample_rate = parse_pcm_rate(mime).unwrap_or(24_000);
+                        (
+                            wrap_pcm_s16le_to_wav(&raw, sample_rate, 1),
+                            "audio/wav",
+                            "wav",
+                        )
                     } else if mime.contains("mpeg") || mime.contains("mp3") {
                         (raw, "audio/mpeg", "mp3")
                     } else {
@@ -754,6 +804,7 @@ async fn execute_gemini_veo(
         .get("name")
         .and_then(Value::as_str)
         .ok_or_else(|| CoreError::Provider("Veo response missing operation name".to_string()))?;
+    validate_gemini_op_name(op_name)?;
 
     let poll_url = format!("{DEFAULT_GEMINI_BASE_URL}/v1beta/{op_name}");
     for _ in 0..60 {
@@ -764,7 +815,14 @@ async fn execute_gemini_veo(
             .send()
             .await
             .map_err(|e| CoreError::Provider(format!("Veo polling failed: {e}")))?;
+        let poll_status = poll_resp.status();
         let poll_body: Value = poll_resp.json().await.unwrap_or_else(|_| json!({}));
+        if !poll_status.is_success() {
+            return Err(CoreError::Provider(format_gemini_error(
+                poll_status.as_u16(),
+                &poll_body,
+            )));
+        }
         if poll_body.get("done").and_then(Value::as_bool) == Some(true) {
             if let Some(err_msg) = poll_body.pointer("/error/message").and_then(Value::as_str) {
                 return Err(CoreError::Provider(format!("Veo job failed: {err_msg}")));
@@ -773,12 +831,38 @@ async fn execute_gemini_veo(
                 .pointer("/response/generateVideoResponse/generatedSamples/0/video/uri")
                 .and_then(Value::as_str)
             {
+                let validated_uri = validate_google_download_uri(uri)?;
+                // Redirect policy is none on `client` so x-goog-api-key can never leak to external hosts.
                 let dl = client
-                    .get(uri)
+                    .get(validated_uri.as_str())
                     .header("x-goog-api-key", api_key)
                     .send()
                     .await
                     .map_err(|e| CoreError::Provider(format!("Veo video download failed: {e}")))?;
+                let dl = if dl.status().is_redirection() {
+                    let loc = dl
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .ok_or_else(|| {
+                            CoreError::Provider(
+                                "Veo download redirect missing Location".to_string(),
+                            )
+                        })?;
+                    let target = validate_google_download_uri(loc)?;
+                    // Never forward x-goog-api-key on redirect (e.g. signed GCS download URL).
+                    client.get(target.as_str()).send().await.map_err(|e| {
+                        CoreError::Provider(format!("Veo redirected download failed: {e}"))
+                    })?
+                } else {
+                    dl
+                };
+                if !dl.status().is_success() {
+                    return Err(CoreError::Provider(format!(
+                        "Veo video download returned HTTP {}",
+                        dl.status().as_u16()
+                    )));
+                }
                 let bytes = dl
                     .bytes()
                     .await
@@ -901,6 +985,26 @@ async fn execute_openai_compat(
     }
 }
 
+/// Async variant of `build_gemini_generate_payload` using non-blocking `tokio::fs::read`.
+async fn build_gemini_generate_payload_async(
+    cas: &CasStore,
+    req: &GenerationRequest,
+) -> Result<Value, CoreError> {
+    let mut parts: Vec<Value> = Vec::new();
+    for reference in req.reference_images.iter().take(6) {
+        let path = cas.blob_path(&reference.sha256)?;
+        let bytes = tokio::fs::read(&path).await?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        parts.push(json!({
+            "inlineData": {
+                "mimeType": reference.mime_type,
+                "data": encoded
+            }
+        }));
+    }
+    Ok(finalize_gemini_payload(parts, req))
+}
+
 /// Builds the Gemini `generateContent` JSON request body, injecting any locked
 /// character/location reference images as `inlineData` multimodal parts.
 pub fn build_gemini_generate_payload(
@@ -919,7 +1023,10 @@ pub fn build_gemini_generate_payload(
             }
         }));
     }
+    Ok(finalize_gemini_payload(parts, req))
+}
 
+fn finalize_gemini_payload(mut parts: Vec<Value>, req: &GenerationRequest) -> Value {
     let mut prompt = req.prompt.trim().to_string();
     if let Some(neg) = req
         .negative_prompt
@@ -948,7 +1055,7 @@ pub fn build_gemini_generate_payload(
         }
         Modality::Text | Modality::Video => {}
     }
-    Ok(body)
+    body
 }
 
 /// Parses `/v1beta/models` response into categorized studio models.
@@ -1050,23 +1157,114 @@ fn format_gemini_error(status: u16, body: &Value) -> String {
     format!("Gemini HTTP {status}: {msg}")
 }
 
-fn sanitize_base_url(input: &str, default_url: &str) -> Result<String, CoreError> {
+pub fn sanitize_base_url(input: &str, default_url: &str) -> Result<String, CoreError> {
     let candidate = if input.trim().is_empty() {
         default_url
     } else {
         input.trim()
     };
-    if !(candidate.starts_with("http://") || candidate.starts_with("https://")) {
+    let parsed = reqwest::Url::parse(candidate)
+        .map_err(|_| CoreError::InvalidInput("invalid provider base URL".to_string()))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
         return Err(CoreError::InvalidInput(
             "provider base URL must start with http:// or https://".to_string(),
         ));
     }
-    Ok(candidate.trim_end_matches('/').to_string())
+    if parsed.host_str().is_none() {
+        return Err(CoreError::InvalidInput(
+            "provider base URL must include a host".to_string(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CoreError::InvalidInput(
+            "provider base URL must not contain embedded credentials".to_string(),
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(CoreError::InvalidInput(
+            "provider base URL must not contain query parameters or fragments".to_string(),
+        ));
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_string())
+}
+
+fn validate_gemini_model_id(model: &str) -> Result<(), CoreError> {
+    if model.is_empty()
+        || model.len() > 128
+        || !model
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        || model.contains("..")
+    {
+        return Err(CoreError::InvalidInput(format!(
+            "invalid Gemini model identifier: {model}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_gemini_op_name(op_name: &str) -> Result<(), CoreError> {
+    if op_name.is_empty()
+        || op_name.starts_with('/')
+        || op_name.contains("..")
+        || !op_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+    {
+        return Err(CoreError::Provider(
+            "Gemini returned an invalid operation path".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_google_download_uri(raw: &str) -> Result<reqwest::Url, CoreError> {
+    let parsed = reqwest::Url::parse(raw.trim())
+        .map_err(|_| CoreError::Provider("Veo returned an invalid download URI".to_string()))?;
+    if parsed.scheme() != "https" {
+        return Err(CoreError::Provider(
+            "Veo download URI must use https://".to_string(),
+        ));
+    }
+    let host = parsed.host_str().unwrap_or("");
+    let allowed = host.eq_ignore_ascii_case("generativelanguage.googleapis.com")
+        || host.to_ascii_lowercase().ends_with(".googleapis.com")
+        || host
+            .to_ascii_lowercase()
+            .ends_with(".googleusercontent.com");
+    if !allowed {
+        return Err(CoreError::Provider(format!(
+            "refusing Veo download from untrusted host: {host}"
+        )));
+    }
+    Ok(parsed)
+}
+
+fn parse_pcm_rate(mime: &str) -> Option<u32> {
+    for part in mime.split(';').skip(1) {
+        if let Some((k, v)) = part.split_once('=')
+            && k.trim().eq_ignore_ascii_case("rate")
+            && let Ok(rate) = v.trim().parse::<u32>()
+            && (8_000..=192_000).contains(&rate)
+        {
+            return Some(rate);
+        }
+    }
+    None
+}
+
+fn redact_secret(msg: &str, secret: Option<&str>) -> String {
+    let mut cleaned = msg.to_string();
+    if let Some(s) = secret.map(str::trim).filter(|s| s.len() >= 6) {
+        cleaned = cleaned.replace(s, "[REDACTED]");
+    }
+    cleaned
 }
 
 fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, CoreError> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent(format!("ReelMogulStudio/{}", crate::version()))
         .build()
         .map_err(|e| CoreError::Provider(format!("failed to create HTTP client: {e}")))
@@ -1120,6 +1318,35 @@ mod tests {
         assert_eq!(
             estimate_generation_cost_cents("gemini", "", Modality::Video, 4.0),
             60
+        );
+        // Veo enforces minimum 4s duration and handles NaN safely
+        assert_eq!(
+            estimate_generation_cost_cents("gemini", "", Modality::Video, 2.0),
+            60
+        );
+        assert_eq!(
+            estimate_generation_cost_cents("gemini", "", Modality::Video, f32::NAN),
+            60
+        );
+        // Spoofed localhost domain must NOT be treated as free loopback
+        assert!(!is_loopback_url("http://localhost.evil.com/v1"));
+        assert!(!is_loopback_url("http://localhost@evil.com/v1"));
+        assert!(is_loopback_url("http://127.0.0.1:11434/v1"));
+        assert!(is_loopback_url("http://[::1]:11434/v1"));
+        assert!(
+            sanitize_base_url("http://user:pass@example.com/v1", "http://127.0.0.1/v1").is_err()
+        );
+        assert!(validate_gemini_model_id("../other").is_err());
+        assert!(validate_gemini_model_id("gemini-3.5-flash").is_ok());
+        assert!(
+            validate_google_download_uri("http://generativelanguage.googleapis.com/x").is_err()
+        );
+        assert!(validate_google_download_uri("https://evil.example.com/x").is_err());
+        assert!(
+            validate_google_download_uri(
+                "https://generativelanguage.googleapis.com/v1beta/files/1"
+            )
+            .is_ok()
         );
     }
 

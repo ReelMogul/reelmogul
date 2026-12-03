@@ -16,7 +16,7 @@ import {
   Wand2,
   XCircle,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
 import type {
   BudgetSummary,
@@ -68,7 +68,10 @@ export function ProductionOfficeRoom({
   const [testResults, setTestResults] = useState<
     Record<string, ProviderTestResult>
   >({});
-  const [busyProvider, setBusyProvider] = useState<string | null>(null);
+  const [busyProviders, setBusyProviders] = useState<Record<string, number>>(
+    {},
+  );
+  const [busyJobs, setBusyJobs] = useState<Record<string, boolean>>({});
 
   // Quick Generation Sandbox state
   const [sandboxModality, setSandboxModality] = useState<Modality>("image");
@@ -78,24 +81,49 @@ export function ProductionOfficeRoom({
   const [sandboxEstimate, setSandboxEstimate] = useState<CostEstimate | null>(
     null,
   );
+  const [paidConfirmed, setPaidConfirmed] = useState(false);
   const [runningSandbox, setRunningSandbox] = useState(false);
   const [lastResult, setLastResult] = useState<GenerationJobResult | null>(null);
 
   // Budget form
   const [budgetDollars, setBudgetDollars] = useState("50.00");
+  const [budgetDirty, setBudgetDirty] = useState(false);
   const [savingBudget, setSavingBudget] = useState(false);
 
+  const mountedRef = useRef(true);
+  const loadSeqRef = useRef(0);
+  const budgetDirtyRef = useRef(false);
+  budgetDirtyRef.current = budgetDirty;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const setProviderBusy = (providerId: string, delta: 1 | -1) => {
+    setBusyProviders((prev) => {
+      const next = Math.max(0, (prev[providerId] ?? 0) + delta);
+      return { ...prev, [providerId]: next };
+    });
+  };
+
   const loadAll = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     try {
       const [ov, bud, jobList] = await Promise.all([
         api.getProviderOverview(),
         api.getBudgetSummary(),
         api.listJobs(null, 50),
       ]);
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
       setOverview(ov);
       setBudget(bud);
       setJobs(jobList);
-      setBudgetDollars((bud.limit_cents / 100).toFixed(2));
+      if (!budgetDirtyRef.current) {
+        setBudgetDollars((bud.limit_cents / 100).toFixed(2));
+      }
       setUrlDrafts((prev) => {
         const next = { ...prev };
         for (const p of ov.providers) {
@@ -107,6 +135,7 @@ export function ProductionOfficeRoom({
       });
       setError(null);
     } catch (err) {
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
     }
   }, []);
@@ -115,10 +144,13 @@ export function ProductionOfficeRoom({
     void loadAll();
   }, [loadAll]);
 
+  const sandboxDurationSecs = sandboxModality === "video" ? 4.0 : 1.5;
+
   useEffect(() => {
     let active = true;
+    setPaidConfirmed(false);
     void api
-      .estimateJobCost(sandboxModality, 1, 2.0)
+      .estimateJobCost(sandboxModality, 1, sandboxDurationSecs)
       .then((est) => {
         if (active) setSandboxEstimate(est);
       })
@@ -128,43 +160,47 @@ export function ProductionOfficeRoom({
     return () => {
       active = false;
     };
-  }, [sandboxModality, overview, budget]);
+  }, [sandboxModality, sandboxDurationSecs, overview, budget]);
 
   const handleSaveKey = async (providerId: string) => {
     const raw = (keyDrafts[providerId] ?? "").trim();
     if (!raw) return;
-    setBusyProvider(providerId);
+    setProviderBusy(providerId, 1);
     setError(null);
     setNotice(null);
     try {
       await api.setProviderSecret(providerId, raw);
+      if (!mountedRef.current) return;
       setKeyDrafts((prev) => ({ ...prev, [providerId]: "" }));
       setNotice(`Saved API key securely for ${providerId}.`);
       await loadAll();
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusyProvider(null);
+      if (mountedRef.current) setProviderBusy(providerId, -1);
     }
   };
 
   const handleDeleteKey = async (providerId: string) => {
-    setBusyProvider(providerId);
+    setProviderBusy(providerId, 1);
     setError(null);
     setNotice(null);
     try {
       await api.deleteProviderSecret(providerId);
+      if (!mountedRef.current) return;
       setNotice(`Removed stored API key for ${providerId}.`);
       await loadAll();
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusyProvider(null);
+      if (mountedRef.current) setProviderBusy(providerId, -1);
     }
   };
 
   const handleSaveEndpoint = async (providerId: string) => {
-    setBusyProvider(providerId);
+    setProviderBusy(providerId, 1);
     setError(null);
     setNotice(null);
     try {
@@ -173,18 +209,20 @@ export function ProductionOfficeRoom({
         urlDrafts[providerId] ?? "",
         true,
       );
+      if (!mountedRef.current) return;
       setNotice(`Updated endpoint URL for ${providerId}.`);
       await loadAll();
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusyProvider(null);
+      if (mountedRef.current) setProviderBusy(providerId, -1);
     }
   };
 
   const handleTestProvider = async (provider: ProviderStatus) => {
     const pid = provider.capabilities.provider_id;
-    setBusyProvider(pid);
+    setProviderBusy(pid, 1);
     setError(null);
     try {
       const res = await api.testProviderConnection(
@@ -193,26 +231,30 @@ export function ProductionOfficeRoom({
           ? urlDrafts[pid]
           : undefined,
       );
+      if (!mountedRef.current) return;
       setTestResults((prev) => ({ ...prev, [pid]: res }));
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusyProvider(null);
+      if (mountedRef.current) setProviderBusy(pid, -1);
     }
   };
 
   const handleApplyPreset = async (providerId: string) => {
-    setBusyProvider(providerId);
+    setProviderBusy(providerId, 1);
     setError(null);
     setNotice(null);
     try {
       await api.applyProviderPresetRoutes(providerId);
+      if (!mountedRef.current) return;
       setNotice(`Routed supported modalities to ${providerId}.`);
       await loadAll();
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusyProvider(null);
+      if (mountedRef.current) setProviderBusy(providerId, -1);
     }
   };
 
@@ -226,12 +268,15 @@ export function ProductionOfficeRoom({
       await api.updateModalityRoute(modality, providerId, modelId);
       await loadAll();
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
     }
   };
 
   const handleRunSandbox = async () => {
     if (!sandboxPrompt.trim() || runningSandbox) return;
+    if (sandboxEstimate && !sandboxEstimate.within_budget) return;
+    if (sandboxEstimate?.requires_confirmation && !paidConfirmed) return;
     setRunningSandbox(true);
     setError(null);
     setNotice(null);
@@ -246,10 +291,14 @@ export function ProductionOfficeRoom({
         referenceAssetIds: [],
         providerOverride: null,
         modelOverride: null,
-        durationSecs: sandboxModality === "video" ? 2.0 : 1.5,
+        durationSecs: sandboxDurationSecs,
         colorHex: null,
-        confirmPaid: true,
+        confirmPaid: Boolean(
+          !sandboxEstimate?.requires_confirmation || paidConfirmed,
+        ),
       });
+      if (!mountedRef.current) return;
+      setPaidConfirmed(false);
       setLastResult(result);
       if (result.job.status === "failed") {
         setError(result.job.error_message ?? "Generation job failed");
@@ -263,16 +312,30 @@ export function ProductionOfficeRoom({
         await onMediaGenerated();
       }
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setRunningSandbox(false);
+      if (mountedRef.current) setRunningSandbox(false);
     }
   };
 
-  const handleRetryJob = async (jobId: string) => {
+  const handleRetryJob = async (job: GenerationJob) => {
+    if (busyJobs[job.id]) return;
+    const needsConfirm = job.estimated_cost_cents >= 50;
+    if (
+      needsConfirm &&
+      typeof window !== "undefined" &&
+      !window.confirm(
+        `Retry paid ${job.modality} job estimated at ${formatUsd(job.estimated_cost_cents)}?`,
+      )
+    ) {
+      return;
+    }
+    setBusyJobs((prev) => ({ ...prev, [job.id]: true }));
     setError(null);
     try {
-      const res = await api.retryJob(jobId, true);
+      const res = await api.retryJob(job.id, needsConfirm);
+      if (!mountedRef.current) return;
       if (res.job.status === "failed") {
         setError(res.job.error_message ?? "Retry failed");
       } else {
@@ -283,17 +346,29 @@ export function ProductionOfficeRoom({
         await onMediaGenerated();
       }
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (mountedRef.current) {
+        setBusyJobs((prev) => ({ ...prev, [job.id]: false }));
+      }
     }
   };
 
   const handleCancelJob = async (jobId: string) => {
+    if (busyJobs[jobId]) return;
+    setBusyJobs((prev) => ({ ...prev, [jobId]: true }));
     setError(null);
     try {
       await api.cancelJob(jobId);
       await loadAll();
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (mountedRef.current) {
+        setBusyJobs((prev) => ({ ...prev, [jobId]: false }));
+      }
     }
   };
 
@@ -310,12 +385,16 @@ export function ProductionOfficeRoom({
     try {
       const cents = Math.round(parsed * 100);
       const updated = await api.updateBudgetLimit(cents);
+      if (!mountedRef.current) return;
       setBudget(updated);
+      setBudgetDollars((updated.limit_cents / 100).toFixed(2));
+      setBudgetDirty(false);
       setNotice(`Studio budget cap updated to ${formatUsd(updated.limit_cents)}.`);
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setSavingBudget(false);
+      if (mountedRef.current) setSavingBudget(false);
     }
   };
 
@@ -338,10 +417,16 @@ export function ProductionOfficeRoom({
     return combined;
   };
 
-  const budgetPct =
-    budget && budget.limit_cents > 0
-      ? Math.min(100, Math.round((budget.total_spent_cents / budget.limit_cents) * 100))
-      : 0;
+  const effectiveSpent = budget
+    ? budget.total_spent_cents + budget.pending_estimated_cents
+    : 0;
+  const budgetPct = !budget
+    ? 0
+    : budget.limit_cents > 0
+      ? Math.min(100, Math.round((effectiveSpent / budget.limit_cents) * 100))
+      : effectiveSpent > 0
+        ? 100
+        : 0;
 
   return (
     <div data-testid="production-office-room" className="space-y-7">
@@ -439,7 +524,7 @@ export function ProductionOfficeRoom({
             {overview.providers.map((provider) => {
               const pid = provider.capabilities.provider_id;
               const testRes = testResults[pid];
-              const isBusy = busyProvider === pid;
+              const isBusy = (busyProviders[pid] ?? 0) > 0;
               return (
                 <div
                   key={pid}
@@ -867,9 +952,45 @@ export function ProductionOfficeRoom({
                   }}
                 />
 
+                {sandboxEstimate?.warning && (
+                  <div
+                    data-testid="sandbox-budget-warning"
+                    className="rounded-xl px-3 py-2 text-xs"
+                    style={{
+                      background: sandboxEstimate.within_budget
+                        ? "var(--rm-accent-soft)"
+                        : "rgba(239, 68, 68, 0.12)",
+                      color: sandboxEstimate.within_budget
+                        ? "var(--rm-accent)"
+                        : "var(--rm-danger)",
+                    }}
+                  >
+                    {sandboxEstimate.warning}
+                    {sandboxEstimate.within_budget &&
+                      sandboxEstimate.requires_confirmation && (
+                        <label className="mt-2 flex items-center gap-2 font-medium">
+                          <input
+                            type="checkbox"
+                            checked={paidConfirmed}
+                            onChange={(e) => setPaidConfirmed(e.target.checked)}
+                          />
+                          Authorize estimated spend (
+                          {formatUsd(sandboxEstimate.estimated_cost_cents)})
+                        </label>
+                      )}
+                  </div>
+                )}
+
                 <button
                   type="button"
-                  disabled={runningSandbox || !sandboxPrompt.trim()}
+                  disabled={
+                    runningSandbox ||
+                    !sandboxPrompt.trim() ||
+                    Boolean(sandboxEstimate && !sandboxEstimate.within_budget) ||
+                    Boolean(
+                      sandboxEstimate?.requires_confirmation && !paidConfirmed,
+                    )
+                  }
                   onClick={() => void handleRunSandbox()}
                   data-testid="sandbox-generate-btn"
                   className="flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold disabled:opacity-40"
@@ -1062,8 +1183,9 @@ export function ProductionOfficeRoom({
                       job.status === "cancelled") && (
                       <button
                         type="button"
-                        onClick={() => void handleRetryJob(job.id)}
-                        className="flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium"
+                        disabled={Boolean(busyJobs[job.id])}
+                        onClick={() => void handleRetryJob(job)}
+                        className="flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium disabled:opacity-40"
                         style={{
                           background: "var(--rm-accent-soft)",
                           color: "var(--rm-accent)",
@@ -1076,8 +1198,9 @@ export function ProductionOfficeRoom({
                     {(job.status === "queued" || job.status === "running") && (
                       <button
                         type="button"
+                        disabled={Boolean(busyJobs[job.id])}
                         onClick={() => void handleCancelJob(job.id)}
-                        className="flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium"
+                        className="flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium disabled:opacity-40"
                         style={{
                           background: "var(--rm-surface)",
                           color: "var(--rm-danger)",
@@ -1190,7 +1313,10 @@ export function ProductionOfficeRoom({
                 step="0.50"
                 min="0"
                 value={budgetDollars}
-                onChange={(e) => setBudgetDollars(e.target.value)}
+                onChange={(e) => {
+                  setBudgetDirty(true);
+                  setBudgetDollars(e.target.value);
+                }}
                 data-testid="budget-limit-input"
                 className="w-full rounded-xl px-3.5 py-2.5 font-mono text-sm outline-none"
                 style={{

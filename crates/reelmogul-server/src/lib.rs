@@ -539,22 +539,45 @@ async fn dispatch_api(
         },
         "test_provider_connection" => match serde_json::from_value::<TestProviderArgs>(args) {
             Ok(parsed) => {
-                let base_url = match parsed.base_url {
-                    Some(u) => u,
-                    None => store
-                        .get_provider_config(&parsed.provider_id)
-                        .map(|c| c.base_url)
-                        .unwrap_or_default(),
-                };
-                let api_key = if parsed.provider_id == "demo" {
-                    None
-                } else {
-                    state.secrets.get_secret(&parsed.provider_id).ok().flatten()
-                };
-                api_result(
-                    test_provider_connection(&parsed.provider_id, &base_url, api_key.as_deref())
+                let store_lookup = Arc::clone(&store);
+                let secrets_lookup = Arc::clone(&state.secrets);
+                let pid = parsed.provider_id.clone();
+                let override_url = parsed.base_url.clone();
+                let prep = tokio::task::spawn_blocking(move || {
+                    let saved_cfg = store_lookup.get_provider_config(&pid)?;
+                    let effective_url = override_url
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&saved_cfg.base_url)
+                        .to_string();
+                    let allow_key = pid == "gemini"
+                        || effective_url == saved_cfg.base_url
+                        || effective_url.starts_with("https://");
+                    let api_key = if pid == "demo" || !allow_key {
+                        None
+                    } else {
+                        secrets_lookup.get_secret(&pid)?
+                    };
+                    Ok::<_, CoreError>((effective_url, api_key))
+                })
+                .await;
+
+                match prep {
+                    Ok(Ok((base_url, api_key))) => api_result(
+                        test_provider_connection(
+                            &parsed.provider_id,
+                            &base_url,
+                            api_key.as_deref(),
+                        )
                         .await,
-                )
+                    ),
+                    Ok(Err(err)) => api_result::<(), _>(Err(err)),
+                    Err(err) => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "err": format!("task join error: {err}") })),
+                    ),
+                }
             }
             Err(err) => bad_args(err),
         },

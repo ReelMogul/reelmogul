@@ -76,16 +76,16 @@ impl StudioStore {
         migrate(&mut conn)?;
 
         // Crash-recovery reconciliation: any generation job left in 'running'
-        // status from a previous terminated process becomes failed & retryable.
+        // or 'queued' status from a previous terminated process becomes failed & retryable.
         let reconciled_at = unix_millis().to_string();
-        let _ = conn.execute(
+        conn.execute(
             "UPDATE generation_jobs
              SET status = 'failed',
                  error_message = 'Interrupted by studio restart — click Retry to run again',
                  completed_at_ms = ?1
-             WHERE status = 'running'",
+             WHERE status IN ('queued', 'running')",
             params![reconciled_at],
-        );
+        )?;
 
         Ok(Self {
             data_dir,

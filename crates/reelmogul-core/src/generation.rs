@@ -6,7 +6,7 @@
 
 use std::fs;
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
@@ -15,7 +15,8 @@ use crate::project::MediaAsset;
 use crate::providers::{
     DEFAULT_GEMINI_BASE_URL, DEFAULT_OPENAI_COMPAT_BASE_URL, GeneratedOutput, GenerationRequest,
     Modality, ProviderCapabilities, ReferenceImageInput, default_model_for,
-    estimate_generation_cost_cents, execute_generation, provider_catalog, validate_provider_id,
+    estimate_generation_cost_cents, execute_generation, provider_catalog, sanitize_base_url,
+    validate_provider_id,
 };
 use crate::secrets::{SecretStatus, SecretStore};
 use crate::storage::{StudioStore, next_id, next_staging_path, unix_millis};
@@ -299,15 +300,13 @@ impl StudioStore {
         enabled: bool,
     ) -> Result<ProviderConfig, CoreError> {
         let provider_id = validate_provider_id(provider_id)?;
-        let clean_url = base_url.trim().to_string();
-        if provider_id == "openai_compat"
-            && !clean_url.is_empty()
-            && !(clean_url.starts_with("http://") || clean_url.starts_with("https://"))
-        {
-            return Err(CoreError::InvalidInput(
-                "base URL must start with http:// or https://".to_string(),
-            ));
-        }
+        let clean_url = if provider_id == "openai_compat" {
+            sanitize_base_url(base_url, DEFAULT_OPENAI_COMPAT_BASE_URL)?
+        } else if provider_id == "gemini" {
+            DEFAULT_GEMINI_BASE_URL.to_string()
+        } else {
+            String::new()
+        };
 
         let updated_at_ms = unix_millis().to_string();
         let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
@@ -367,6 +366,16 @@ impl StudioStore {
         model_id: &str,
     ) -> Result<ModalityRoute, CoreError> {
         let provider_id = validate_provider_id(provider_id)?;
+        let supported = provider_catalog()
+            .into_iter()
+            .find(|p| p.provider_id == provider_id)
+            .is_some_and(|p| p.supported_modalities.contains(&modality));
+        if !supported {
+            return Err(CoreError::InvalidInput(format!(
+                "provider '{provider_id}' does not support modality '{}'",
+                modality.as_str()
+            )));
+        }
         let clean_model = if model_id.trim().is_empty() {
             default_model_for(provider_id, modality).to_string()
         } else {
@@ -412,57 +421,7 @@ impl StudioStore {
     /// Returns studio spend, pending estimated spend, budget limit, and job counts.
     pub fn get_budget_summary(&self) -> Result<BudgetSummary, CoreError> {
         let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
-        let limit_cents: u32 = conn
-            .query_row(
-                "SELECT value FROM studio_settings WHERE key = 'budget_limit_cents'",
-                [],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?
-            .and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or(DEFAULT_BUDGET_LIMIT_CENTS);
-
-        let total_spent: i64 = conn.query_row(
-            "SELECT COALESCE(SUM(actual_cost_cents), 0) FROM generation_jobs WHERE status = 'completed'",
-            [],
-            |r| r.get(0),
-        )?;
-        let pending_est: i64 = conn.query_row(
-            "SELECT COALESCE(SUM(estimated_cost_cents), 0) FROM generation_jobs WHERE status IN ('queued', 'running')",
-            [],
-            |r| r.get(0),
-        )?;
-        let completed_jobs: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM generation_jobs WHERE status = 'completed'",
-            [],
-            |r| r.get(0),
-        )?;
-        let failed_jobs: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM generation_jobs WHERE status = 'failed'",
-            [],
-            |r| r.get(0),
-        )?;
-        let active_jobs: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM generation_jobs WHERE status IN ('queued', 'running')",
-            [],
-            |r| r.get(0),
-        )?;
-
-        let total_spent_cents = u32::try_from(total_spent.max(0)).unwrap_or(u32::MAX);
-        let pending_estimated_cents = u32::try_from(pending_est.max(0)).unwrap_or(u32::MAX);
-        let remaining_cents = limit_cents
-            .saturating_sub(total_spent_cents)
-            .saturating_sub(pending_estimated_cents);
-
-        Ok(BudgetSummary {
-            limit_cents,
-            total_spent_cents,
-            pending_estimated_cents,
-            remaining_cents,
-            completed_jobs: u32::try_from(completed_jobs.max(0)).unwrap_or(u32::MAX),
-            failed_jobs: u32::try_from(failed_jobs.max(0)).unwrap_or(u32::MAX),
-            active_jobs: u32::try_from(active_jobs.max(0)).unwrap_or(u32::MAX),
-        })
+        query_budget_summary(&conn)
     }
 
     /// Updates the studio spending cap in US cents.
@@ -596,24 +555,14 @@ impl StudioStore {
             req.model_override.as_deref(),
         )?;
         let config = self.get_provider_config(&provider_id)?;
+        if !config.enabled {
+            return Err(CoreError::Provider(format!(
+                "provider '{provider_id}' is currently disabled in Production Office"
+            )));
+        }
         let dur = req.duration_secs.unwrap_or(2.0);
         let per_item_cents =
             estimate_generation_cost_cents(&provider_id, &config.base_url, req.modality, dur);
-        let budget = self.get_budget_summary()?;
-        let estimate =
-            evaluate_batch_budget(1, per_item_cents, &budget, CONFIRM_PAID_THRESHOLD_CENTS);
-        if !estimate.within_budget {
-            return Err(CoreError::BudgetExceeded(
-                estimate
-                    .warning
-                    .unwrap_or_else(|| "studio budget exceeded".to_string()),
-            ));
-        }
-        if estimate.requires_confirmation && !req.confirm_paid {
-            return Err(CoreError::BudgetExceeded(estimate.warning.unwrap_or_else(
-                || "explicit confirmation required for paid job".to_string(),
-            )));
-        }
 
         let stored_params = StoredJobParams {
             negative_prompt: req.negative_prompt.clone(),
@@ -623,12 +572,30 @@ impl StudioStore {
         };
         let params_json = serde_json::to_string(&stored_params)?;
 
+        // Atomically verify budget cap and insert the 'running' job inside a single
+        // IMMEDIATE SQLite transaction so concurrent paid jobs cannot overspend.
         let job_id = {
             let now_ms = unix_millis();
             let now_str = now_ms.to_string();
-            let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
-            let id = next_id(&conn, "job", now_ms)?;
-            conn.execute(
+            let mut conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let budget = query_budget_summary(&tx)?;
+            let estimate =
+                evaluate_batch_budget(1, per_item_cents, &budget, CONFIRM_PAID_THRESHOLD_CENTS);
+            if !estimate.within_budget {
+                return Err(CoreError::BudgetExceeded(
+                    estimate
+                        .warning
+                        .unwrap_or_else(|| "studio budget exceeded".to_string()),
+                ));
+            }
+            if estimate.requires_confirmation && !req.confirm_paid {
+                return Err(CoreError::BudgetExceeded(estimate.warning.unwrap_or_else(
+                    || "explicit confirmation required for paid job".to_string(),
+                )));
+            }
+            let id = next_id(&tx, "job", now_ms)?;
+            tx.execute(
                 "INSERT INTO generation_jobs (
                     id, project_id, target_kind, target_id, modality, provider_id, model_id,
                     prompt, params_json, status, estimated_cost_cents, created_at_ms, started_at_ms
@@ -647,6 +614,7 @@ impl StudioStore {
                     now_str,
                 ],
             )?;
+            tx.commit()?;
             id
         };
 
@@ -654,7 +622,11 @@ impl StudioStore {
         let api_key = if provider_id == "demo" {
             None
         } else {
-            secrets.get_secret(&provider_id)?
+            let secrets_clone = secrets.clone();
+            let pid_clone = provider_id.clone();
+            tokio::task::spawn_blocking(move || secrets_clone.get_secret(&pid_clone))
+                .await
+                .map_err(|e| CoreError::Provider(format!("secret lookup failed: {e}")))??
         };
 
         let provider_req = GenerationRequest {
@@ -680,6 +652,15 @@ impl StudioStore {
         )
         .await;
 
+        // If user cancelled the job while generation was in-flight, respect cancellation
+        // and avoid importing unwanted media or overwriting status back to completed/failed.
+        if self.get_job(&job_id)?.status != JobStatus::Running {
+            return Ok(GenerationJobResult {
+                job: self.get_job(&job_id)?,
+                output_asset: None,
+            });
+        }
+
         let completed_at_ms = unix_millis().to_string();
         match exec_res {
             Ok(GeneratedOutput::Text { text, model }) => {
@@ -688,7 +669,7 @@ impl StudioStore {
                     "UPDATE generation_jobs
                      SET status = 'completed', model_id = ?2, actual_cost_cents = ?3,
                          output_text = ?4, error_message = NULL, completed_at_ms = ?5
-                     WHERE id = ?1",
+                     WHERE id = ?1 AND status = 'running'",
                     params![
                         job_id,
                         model,
@@ -737,11 +718,11 @@ impl StudioStore {
                 match asset_res {
                     Ok(asset) => {
                         let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
-                        conn.execute(
+                        let updated = conn.execute(
                             "UPDATE generation_jobs
                              SET status = 'completed', model_id = ?2, actual_cost_cents = ?3,
                                  output_asset_id = ?4, error_message = NULL, completed_at_ms = ?5
-                             WHERE id = ?1",
+                             WHERE id = ?1 AND status = 'running'",
                             params![
                                 job_id,
                                 model,
@@ -753,7 +734,7 @@ impl StudioStore {
                         drop(conn);
                         Ok(GenerationJobResult {
                             job: self.get_job(&job_id)?,
-                            output_asset: Some(asset),
+                            output_asset: if updated > 0 { Some(asset) } else { None },
                         })
                     }
                     Err(err) => {
@@ -763,7 +744,7 @@ impl StudioStore {
                             "UPDATE generation_jobs
                              SET status = 'failed', actual_cost_cents = 0,
                                  error_message = ?2, completed_at_ms = ?3
-                             WHERE id = ?1",
+                             WHERE id = ?1 AND status = 'running'",
                             params![job_id, safe_err, completed_at_ms],
                         )?;
                         drop(conn);
@@ -781,7 +762,7 @@ impl StudioStore {
                     "UPDATE generation_jobs
                      SET status = 'failed', actual_cost_cents = 0,
                          error_message = ?2, completed_at_ms = ?3
-                     WHERE id = ?1",
+                     WHERE id = ?1 AND status = 'running'",
                     params![job_id, safe_err, completed_at_ms],
                 )?;
                 drop(conn);
@@ -896,6 +877,60 @@ impl StudioStore {
         }
         Ok(refs)
     }
+}
+
+fn query_budget_summary(conn: &rusqlite::Connection) -> Result<BudgetSummary, CoreError> {
+    let limit_cents: u32 = conn
+        .query_row(
+            "SELECT value FROM studio_settings WHERE key = 'budget_limit_cents'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(DEFAULT_BUDGET_LIMIT_CENTS);
+
+    let total_spent: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(actual_cost_cents), 0) FROM generation_jobs WHERE status = 'completed'",
+        [],
+        |r| r.get(0),
+    )?;
+    let pending_est: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(estimated_cost_cents), 0) FROM generation_jobs WHERE status IN ('queued', 'running')",
+        [],
+        |r| r.get(0),
+    )?;
+    let completed_jobs: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM generation_jobs WHERE status = 'completed'",
+        [],
+        |r| r.get(0),
+    )?;
+    let failed_jobs: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM generation_jobs WHERE status = 'failed'",
+        [],
+        |r| r.get(0),
+    )?;
+    let active_jobs: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM generation_jobs WHERE status IN ('queued', 'running')",
+        [],
+        |r| r.get(0),
+    )?;
+
+    let total_spent_cents = u32::try_from(total_spent.max(0)).unwrap_or(u32::MAX);
+    let pending_estimated_cents = u32::try_from(pending_est.max(0)).unwrap_or(u32::MAX);
+    let remaining_cents = limit_cents
+        .saturating_sub(total_spent_cents)
+        .saturating_sub(pending_estimated_cents);
+
+    Ok(BudgetSummary {
+        limit_cents,
+        total_spent_cents,
+        pending_estimated_cents,
+        remaining_cents,
+        completed_jobs: u32::try_from(completed_jobs.max(0)).unwrap_or(u32::MAX),
+        failed_jobs: u32::try_from(failed_jobs.max(0)).unwrap_or(u32::MAX),
+        active_jobs: u32::try_from(active_jobs.max(0)).unwrap_or(u32::MAX),
+    })
 }
 
 fn sanitize_error_message(msg: &str, secret: Option<&str>) -> String {

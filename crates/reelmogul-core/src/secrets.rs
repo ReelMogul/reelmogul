@@ -15,12 +15,18 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
 use crate::CoreError;
+
+static SECRETS_FILE_LOCK: Mutex<()> = Mutex::new(());
+static SECRETS_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Environment variable pointing to an explicit `secrets.env` file.
 /// When set, `SecretStore` operates exclusively against that file and never
@@ -280,6 +286,10 @@ fn read_env_file(path: &Path) -> Result<BTreeMap<String, String>, CoreError> {
 }
 
 fn write_env_key(path: &Path, key: &str, value: Option<&str>) -> Result<(), CoreError> {
+    let _guard = SECRETS_FILE_LOCK
+        .lock()
+        .map_err(|_| CoreError::LockPoisoned)?;
+
     let mut map = read_env_file(path).unwrap_or_default();
     match value {
         Some(v) => {
@@ -292,6 +302,11 @@ fn write_env_key(path: &Path, key: &str, value: Option<&str>) -> Result<(), Core
 
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
 
     let mut out = String::from("# ReelMogul Studio local API keys (mode 0600, never committed)\n");
@@ -299,14 +314,38 @@ fn write_env_key(path: &Path, key: &str, value: Option<&str>) -> Result<(), Core
         out.push_str(&format!("{k}={v}\n"));
     }
 
-    let tmp = path.with_extension("env.tmp");
-    fs::write(&tmp, &out)?;
+    let seq = SECRETS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp = path.with_extension(format!("env.{pid}.{seq}.tmp"));
+
     #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?
+    };
+    #[cfg(not(unix))]
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+
+    if let Err(err) = file
+        .write_all(out.as_bytes())
+        .and_then(|()| file.sync_all())
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
     }
-    fs::rename(&tmp, path)?;
+    drop(file);
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err.into());
+    }
     Ok(())
 }
 
