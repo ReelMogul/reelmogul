@@ -20,6 +20,7 @@ pub mod providers;
 pub mod secrets;
 pub mod storage;
 
+pub use assembly::{AnimaticShotInput, compile_animatic_mp4, validate_animatic_plan};
 pub use cas::{
     BlobSlice, CasStore, ParsedRange, StoredBlob, parse_byte_range, parse_byte_range_rfc9110,
     read_blob_range, validate_sha256,
