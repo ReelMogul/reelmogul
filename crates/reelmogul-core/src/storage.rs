@@ -8,19 +8,23 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
+use crate::cas::CasStore;
 use crate::error::CoreError;
-use crate::project::{PingInfo, Project};
+use crate::media::{self, MediaKind};
+use crate::project::{MediaAsset, PingInfo, Project, StudioSettings};
 
 /// Environment variable overriding the studio storage root directory.
 pub const DATA_DIR_ENV: &str = "REELMOGUL_DATA_DIR";
 
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 
-/// Thread-safe native studio metadata store backed by SQLite (WAL + FULL sync).
+/// Thread-safe native studio metadata store backed by SQLite (WAL + FULL sync)
+/// and a SHA-256 content-addressable blob store.
 pub struct StudioStore {
     data_dir: PathBuf,
+    cas: CasStore,
     conn: Mutex<Connection>,
 }
 
@@ -37,6 +41,9 @@ impl StudioStore {
         let data_dir = data_dir.as_ref().to_path_buf();
         fs::create_dir_all(&data_dir)?;
 
+        let cas = CasStore::open(&data_dir)?;
+        let _ = cas.clean_staging();
+
         let db_path = data_dir.join("studio.sqlite");
         let mut conn = Connection::open(&db_path)?;
 
@@ -50,6 +57,7 @@ impl StudioStore {
 
         Ok(Self {
             data_dir,
+            cas,
             conn: Mutex::new(conn),
         })
     }
@@ -59,45 +67,164 @@ impl StudioStore {
         &self.data_dir
     }
 
-    /// Returns engine status and current persisted project count.
+    /// Returns a reference to the underlying SHA-256 content-addressable store.
+    pub fn cas(&self) -> &CasStore {
+        &self.cas
+    }
+
+    /// Resolves the on-disk path and MIME type for a stored blob digest.
+    pub fn resolve_blob(&self, sha256: &str) -> Result<(PathBuf, String), CoreError> {
+        let path = self.cas.blob_path(sha256)?;
+        if !path.is_file() {
+            return Err(CoreError::NotFound(format!("blob {sha256}")));
+        }
+
+        let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let mime: Option<String> = conn
+            .query_row(
+                "SELECT mime_type FROM media_assets WHERE blob_sha256 = ?1 LIMIT 1",
+                params![sha256],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        if let Some(mime) = mime {
+            return Ok((path, mime));
+        }
+
+        let is_thumb: bool = conn
+            .query_row(
+                "SELECT 1 FROM media_assets WHERE thumbnail_sha256 = ?1 LIMIT 1",
+                params![sha256],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+
+        if is_thumb {
+            return Ok((path, "image/jpeg".to_string()));
+        }
+
+        Ok((path, "application/octet-stream".to_string()))
+    }
+
+    /// Returns engine status and current persisted project/asset counts.
     pub fn ping(&self) -> Result<PingInfo, CoreError> {
         let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM projects", [], |row| row.get(0))?;
-        let project_count = u32::try_from(count).unwrap_or(u32::MAX);
+        let project_count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM projects", [], |row| row.get(0))?;
+        let asset_count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM media_assets", [], |row| row.get(0))?;
 
         Ok(PingInfo {
             status: "ok".to_string(),
             version: crate::version().to_string(),
             data_dir: self.data_dir.display().to_string(),
-            project_count,
+            project_count: u32::try_from(project_count).unwrap_or(u32::MAX),
+            asset_count: u32::try_from(asset_count).unwrap_or(u32::MAX),
         })
+    }
+
+    /// Loads persisted studio preferences, falling back to defaults for unset keys.
+    pub fn get_settings(&self) -> Result<StudioSettings, CoreError> {
+        let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let mut settings = StudioSettings::default();
+        let mut stmt = conn.prepare("SELECT key, value FROM studio_settings")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (k, v) = row?;
+            match k.as_str() {
+                "theme" if v == "dark" || v == "light" => settings.theme = v,
+                "ai_mode" if matches!(v.as_str(), "demo" | "gemini" | "openai_compat" | "none") => {
+                    settings.ai_mode = v;
+                }
+                "onboarding_completed" => settings.onboarding_completed = v == "true",
+                _ => {}
+            }
+        }
+        Ok(settings)
+    }
+
+    /// Validates and persists studio preferences.
+    pub fn update_settings(&self, next: StudioSettings) -> Result<StudioSettings, CoreError> {
+        if next.theme != "dark" && next.theme != "light" {
+            return Err(CoreError::InvalidInput(format!(
+                "unsupported theme: {}",
+                next.theme
+            )));
+        }
+        if !matches!(
+            next.ai_mode.as_str(),
+            "demo" | "gemini" | "openai_compat" | "none"
+        ) {
+            return Err(CoreError::InvalidInput(format!(
+                "unsupported ai_mode: {}",
+                next.ai_mode
+            )));
+        }
+
+        let mut conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        for (k, v) in [
+            ("theme", next.theme.as_str()),
+            ("ai_mode", next.ai_mode.as_str()),
+            (
+                "onboarding_completed",
+                if next.onboarding_completed {
+                    "true"
+                } else {
+                    "false"
+                },
+            ),
+        ] {
+            tx.execute(
+                "INSERT INTO studio_settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![k, v],
+            )?;
+        }
+        tx.commit()?;
+        Ok(next)
     }
 
     /// Creates and persists a new project with a validated non-empty name.
     pub fn create_project(&self, name: &str) -> Result<Project, CoreError> {
+        self.create_project_with_description(name, "")
+    }
+
+    /// Creates and persists a new project with name and optional premise/description.
+    pub fn create_project_with_description(
+        &self,
+        name: &str,
+        description: &str,
+    ) -> Result<Project, CoreError> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err(CoreError::InvalidInput(
                 "project name must not be empty".to_string(),
             ));
         }
+        let desc = description.trim().to_string();
 
         let now_ms = unix_millis();
         let created_at_ms = now_ms.to_string();
 
         let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
-        let entropy: String =
-            conn.query_row("SELECT lower(hex(randomblob(8)))", [], |row| row.get(0))?;
-        let id = format!("proj-{now_ms}-{entropy}");
+        let id = next_id(&conn, "proj", now_ms)?;
 
         conn.execute(
-            "INSERT INTO projects (id, name, created_at_ms) VALUES (?1, ?2, ?3)",
-            params![id, trimmed, created_at_ms],
+            "INSERT INTO projects (id, name, description, cover_asset_id, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, NULL, ?4, ?4)",
+            params![id, trimmed, desc, created_at_ms],
         )?;
 
         Ok(Project {
             id,
             name: trimmed.to_string(),
+            description: desc,
+            cover_asset_id: None,
             created_at_ms,
         })
     }
@@ -105,13 +232,17 @@ impl StudioStore {
     /// Lists all persisted projects ordered from oldest to newest.
     pub fn list_projects(&self) -> Result<Vec<Project>, CoreError> {
         let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
-        let mut stmt =
-            conn.prepare("SELECT id, name, created_at_ms FROM projects ORDER BY rowid ASC")?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, description, cover_asset_id, created_at_ms
+             FROM projects ORDER BY rowid ASC",
+        )?;
         let rows = stmt.query_map([], |row| {
             Ok(Project {
                 id: row.get(0)?,
                 name: row.get(1)?,
-                created_at_ms: row.get(2)?,
+                description: row.get(2)?,
+                cover_asset_id: row.get(3)?,
+                created_at_ms: row.get(4)?,
             })
         })?;
 
@@ -121,6 +252,194 @@ impl StudioStore {
         }
         Ok(projects)
     }
+
+    /// Streams a file from `src_path` into the SHA-256 CAS, probes media metadata,
+    /// generates a preview thumbnail for image/video files, and commits a `MediaAsset`.
+    pub fn import_media_file(
+        &self,
+        src_path: impl AsRef<Path>,
+        project_id: Option<&str>,
+        source: &str,
+        provenance_json: &str,
+    ) -> Result<MediaAsset, CoreError> {
+        let src_path = src_path.as_ref();
+        if !src_path.is_file() {
+            return Err(CoreError::NotFound(format!(
+                "media file not found: {}",
+                src_path.display()
+            )));
+        }
+
+        let filename = src_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("asset.bin")
+            .to_string();
+
+        let stored = self.cas.ingest_file(src_path)?;
+        let blob_path = self.cas.blob_path(&stored.sha256)?;
+        let probe = media::probe_media(&blob_path, &filename)?;
+
+        let thumbnail_sha256 = if matches!(probe.kind, MediaKind::Image | MediaKind::Video) {
+            let thumb_tmp = self
+                .data_dir
+                .join("staging")
+                .join(format!("thumb-{}.jpg", &stored.sha256[..12]));
+            let res = media::generate_thumbnail(&blob_path, &thumb_tmp)
+                .and_then(|()| self.cas.ingest_file(&thumb_tmp))
+                .map(|b| b.sha256);
+            let _ = fs::remove_file(&thumb_tmp);
+            res.ok()
+        } else {
+            None
+        };
+
+        let now_ms = unix_millis();
+        let created_at_ms = now_ms.to_string();
+        let byte_size = stored.byte_size.to_string();
+
+        let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let id = next_id(&conn, "asset", now_ms)?;
+
+        conn.execute(
+            "INSERT INTO media_assets (
+                id, project_id, blob_sha256, thumbnail_sha256, kind, mime_type,
+                filename, byte_size, width, height, duration_ms, source,
+                provenance_json, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![
+                id,
+                project_id,
+                stored.sha256,
+                thumbnail_sha256,
+                probe.kind.as_str(),
+                probe.mime_type,
+                filename,
+                i64::try_from(stored.byte_size).unwrap_or(i64::MAX),
+                probe.width,
+                probe.height,
+                probe.duration_ms,
+                source,
+                provenance_json,
+                created_at_ms,
+            ],
+        )?;
+
+        Ok(MediaAsset {
+            id,
+            project_id: project_id.map(str::to_string),
+            blob_sha256: stored.sha256,
+            thumbnail_sha256,
+            kind: probe.kind,
+            mime_type: probe.mime_type,
+            filename,
+            byte_size,
+            width: probe.width,
+            height: probe.height,
+            duration_ms: probe.duration_ms,
+            source: source.to_string(),
+            created_at_ms,
+        })
+    }
+
+    /// Generates a deterministic 2-second H.264+AAC demo clip via FFmpeg and
+    /// ingests it into the CAS & SQLite catalog (zero API keys required).
+    pub fn create_demo_video_asset(
+        &self,
+        project_id: Option<&str>,
+        label: &str,
+        color_hex: &str,
+    ) -> Result<MediaAsset, CoreError> {
+        let slug: String = label
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let slug = slug.trim_matches('-');
+        let filename = if slug.is_empty() {
+            "demo-clip.mp4".to_string()
+        } else {
+            format!("{slug}.mp4")
+        };
+
+        let tmp = self.data_dir.join("staging").join(&filename);
+        let gen_res = media::generate_demo_video(&tmp, color_hex, 2.0, 440);
+        let asset_res = gen_res.and_then(|()| {
+            self.import_media_file(
+                &tmp,
+                project_id,
+                "demo",
+                &serde_json::json!({ "generator": "procedural-demo", "label": label }).to_string(),
+            )
+        });
+        let _ = fs::remove_file(&tmp);
+        asset_res
+    }
+
+    /// Lists media assets, optionally filtered to a single project (`Some(id)`),
+    /// or all studio assets (`None`).
+    pub fn list_media_assets(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<Vec<MediaAsset>, CoreError> {
+        let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let mut assets = Vec::new();
+
+        if let Some(pid) = project_id {
+            let mut stmt = conn.prepare(
+                "SELECT id, project_id, blob_sha256, thumbnail_sha256, kind, mime_type,
+                        filename, byte_size, width, height, duration_ms, source, created_at_ms
+                 FROM media_assets WHERE project_id = ?1 ORDER BY rowid DESC",
+            )?;
+            let rows = stmt.query_map(params![pid], map_media_asset_row)?;
+            for r in rows {
+                assets.push(r??);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, project_id, blob_sha256, thumbnail_sha256, kind, mime_type,
+                        filename, byte_size, width, height, duration_ms, source, created_at_ms
+                 FROM media_assets ORDER BY rowid DESC",
+            )?;
+            let rows = stmt.query_map([], map_media_asset_row)?;
+            for r in rows {
+                assets.push(r??);
+            }
+        }
+
+        Ok(assets)
+    }
+}
+
+fn map_media_asset_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<MediaAsset, CoreError>> {
+    let kind_str: String = row.get(4)?;
+    let byte_size: i64 = row.get(7)?;
+    Ok(MediaKind::parse(&kind_str).map(|kind| MediaAsset {
+        id: row.get(0).unwrap_or_default(),
+        project_id: row.get(1).unwrap_or(None),
+        blob_sha256: row.get(2).unwrap_or_default(),
+        thumbnail_sha256: row.get(3).unwrap_or(None),
+        kind,
+        mime_type: row.get(5).unwrap_or_default(),
+        filename: row.get(6).unwrap_or_default(),
+        byte_size: byte_size.max(0).to_string(),
+        width: row.get(8).unwrap_or(None),
+        height: row.get(9).unwrap_or(None),
+        duration_ms: row.get(10).unwrap_or(None),
+        source: row.get(11).unwrap_or_default(),
+        created_at_ms: row.get(12).unwrap_or_default(),
+    }))
+}
+
+fn next_id(conn: &Connection, prefix: &str, now_ms: u128) -> Result<String, CoreError> {
+    let entropy: String =
+        conn.query_row("SELECT lower(hex(randomblob(8)))", [], |row| row.get(0))?;
+    Ok(format!("{prefix}-{now_ms}-{entropy}"))
 }
 
 fn migrate(conn: &mut Connection) -> Result<(), CoreError> {
@@ -134,7 +453,7 @@ fn migrate(conn: &mut Connection) -> Result<(), CoreError> {
         });
     }
 
-    if current < SCHEMA_VERSION {
+    if current < 1 {
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS projects (
                  id TEXT PRIMARY KEY,
@@ -142,6 +461,41 @@ fn migrate(conn: &mut Connection) -> Result<(), CoreError> {
                  created_at_ms TEXT NOT NULL
              );
              PRAGMA user_version = 1;",
+        )?;
+    }
+
+    if current < 2 {
+        tx.execute_batch(
+            "ALTER TABLE projects ADD COLUMN description TEXT NOT NULL DEFAULT '';
+             ALTER TABLE projects ADD COLUMN cover_asset_id TEXT;
+             ALTER TABLE projects ADD COLUMN updated_at_ms TEXT NOT NULL DEFAULT '';
+
+             CREATE TABLE IF NOT EXISTS studio_settings (
+                 key TEXT PRIMARY KEY,
+                 value TEXT NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS media_assets (
+                 id TEXT PRIMARY KEY,
+                 project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+                 blob_sha256 TEXT NOT NULL,
+                 thumbnail_sha256 TEXT,
+                 kind TEXT NOT NULL,
+                 mime_type TEXT NOT NULL,
+                 filename TEXT NOT NULL,
+                 byte_size INTEGER NOT NULL,
+                 width INTEGER,
+                 height INTEGER,
+                 duration_ms INTEGER,
+                 source TEXT NOT NULL,
+                 provenance_json TEXT NOT NULL DEFAULT '{}',
+                 created_at_ms TEXT NOT NULL
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_media_assets_project ON media_assets(project_id);
+             CREATE INDEX IF NOT EXISTS idx_media_assets_blob ON media_assets(blob_sha256);
+
+             PRAGMA user_version = 2;",
         )?;
     }
 
@@ -212,6 +566,7 @@ mod tests {
         assert_eq!(info.status, "ok");
         assert_eq!(info.version, crate::version());
         assert_eq!(info.project_count, 0);
+        assert_eq!(info.asset_count, 0);
         assert_eq!(info.data_dir, dir.path().display().to_string());
     }
 
@@ -222,21 +577,97 @@ mod tests {
         let created = {
             let store = StudioStore::open_in_dir(dir.path()).expect("open store");
             let p1 = store
-                .create_project("  Frontier Station  ")
+                .create_project_with_description("  Frontier Station  ", "70s orbital mystery")
                 .expect("create p1");
             let p2 = store.create_project("Noir Detective").expect("create p2");
             assert_eq!(p1.name, "Frontier Station");
+            assert_eq!(p1.description, "70s orbital mystery");
             assert_ne!(p1.id, p2.id);
             vec![p1, p2]
         };
 
-        // Reopen on the same directory to verify SQLite durability across restart.
         let reopened = StudioStore::open_in_dir(dir.path()).expect("reopen store");
         let listed = reopened.list_projects().expect("list");
         assert_eq!(listed, created);
 
         let info = reopened.ping().expect("ping");
         assert_eq!(info.project_count, 2);
+    }
+
+    #[test]
+    fn settings_persist_and_validate() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = StudioStore::open_in_dir(dir.path()).expect("open store");
+        let defaults = store.get_settings().expect("defaults");
+        assert_eq!(defaults.theme, "dark");
+        assert!(!defaults.onboarding_completed);
+
+        let updated = store
+            .update_settings(StudioSettings {
+                theme: "light".to_string(),
+                ai_mode: "gemini".to_string(),
+                onboarding_completed: true,
+            })
+            .expect("update settings");
+        assert_eq!(updated.theme, "light");
+
+        let reopened = StudioStore::open_in_dir(dir.path()).expect("reopen");
+        assert_eq!(reopened.get_settings().expect("reload"), updated);
+
+        assert!(
+            reopened
+                .update_settings(StudioSettings {
+                    theme: "neon".to_string(),
+                    ..updated
+                })
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn imports_demo_video_into_cas_with_thumbnail_and_resolves_blob() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = StudioStore::open_in_dir(dir.path()).expect("open store");
+        let proj = store.create_project("Orbital").expect("project");
+
+        let asset = store
+            .create_demo_video_asset(Some(&proj.id), "Scene 01 Test", "#f59e0b")
+            .expect("create demo video");
+
+        assert_eq!(asset.kind, MediaKind::Video);
+        assert_eq!(asset.mime_type, "video/mp4");
+        assert_eq!(asset.width, Some(640));
+        assert_eq!(asset.height, Some(360));
+        assert!(asset.thumbnail_sha256.is_some());
+        assert!(store.cas().verify_blob(&asset.blob_sha256).expect("verify"));
+
+        let (blob_path, mime) = store.resolve_blob(&asset.blob_sha256).expect("resolve");
+        assert!(blob_path.is_file());
+        assert_eq!(mime, "video/mp4");
+
+        let listed = store.list_media_assets(Some(&proj.id)).expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, asset.id);
+    }
+
+    #[test]
+    fn upgrades_v1_database_cleanly_to_v2() {
+        let dir = TempDir::new().expect("temp dir");
+        let db_path = dir.path().join("studio.sqlite");
+        {
+            let conn = Connection::open(&db_path).expect("raw sqlite");
+            conn.execute_batch(
+                "CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, created_at_ms TEXT NOT NULL);
+                 INSERT INTO projects (id, name, created_at_ms) VALUES ('p1', 'Legacy Film', '1000');
+                 PRAGMA user_version = 1;",
+            )
+            .expect("seed v1");
+        }
+        let store = StudioStore::open_in_dir(dir.path()).expect("migrate v1->v2");
+        let projects = store.list_projects().expect("list");
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].name, "Legacy Film");
+        assert_eq!(projects[0].description, "");
     }
 
     #[test]

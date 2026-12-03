@@ -8,15 +8,19 @@
 //! servers, or agent interfaces.
 
 pub mod assembly;
+pub mod cas;
 pub mod error;
 pub mod generation;
 pub mod library;
+pub mod media;
 pub mod project;
 pub mod providers;
 pub mod storage;
 
+pub use cas::{CasStore, StoredBlob, parse_byte_range, validate_sha256};
 pub use error::CoreError;
-pub use project::{PingInfo, Project};
+pub use media::{MediaKind, MediaProbe};
+pub use project::{MediaAsset, PingInfo, Project, StudioSettings};
 pub use storage::{DATA_DIR_ENV, StudioStore};
 
 /// Returns the crate version string.

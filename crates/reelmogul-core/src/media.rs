@@ -1,0 +1,445 @@
+// Copyright 2026 Bloq Inc.
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Native FFmpeg/FFprobe resolution, media probing, thumbnail extraction, and
+//! deterministic procedural media generation for offline tests & Demo mode.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde::{Deserialize, Serialize};
+use specta::Type;
+
+use crate::error::CoreError;
+
+/// High-level media category for an ingested asset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaKind {
+    Image,
+    Video,
+    Audio,
+}
+
+impl MediaKind {
+    /// Returns the canonical database string representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Video => "video",
+            Self::Audio => "audio",
+        }
+    }
+
+    /// Parses a stored database kind string.
+    pub fn parse(s: &str) -> Result<Self, CoreError> {
+        match s {
+            "image" => Ok(Self::Image),
+            "video" => Ok(Self::Video),
+            "audio" => Ok(Self::Audio),
+            other => Err(CoreError::InvalidInput(format!(
+                "unknown media kind: {other}"
+            ))),
+        }
+    }
+}
+
+/// Metadata extracted by probing an imported or generated media file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaProbe {
+    pub kind: MediaKind,
+    pub mime_type: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub duration_ms: Option<u32>,
+    pub has_audio: bool,
+}
+
+/// Resolves the `ffmpeg` binary: env override → bundled sidecar → `PATH`.
+pub fn resolve_ffmpeg() -> PathBuf {
+    resolve_tool("REELMOGUL_FFMPEG_PATH", "ffmpeg")
+}
+
+/// Resolves the `ffprobe` binary: env override → bundled sidecar → `PATH`.
+pub fn resolve_ffprobe() -> PathBuf {
+    resolve_tool("REELMOGUL_FFPROBE_PATH", "ffprobe")
+}
+
+fn resolve_tool(env_var: &str, name: &str) -> PathBuf {
+    if let Ok(val) = std::env::var(env_var) {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sidecar_name = if cfg!(windows) {
+            format!("{name}.exe")
+        } else {
+            name.to_string()
+        };
+        let candidate = dir.join(&sidecar_name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+
+    PathBuf::from(name)
+}
+
+/// Maps a filename extension to `(MediaKind, mime_type)`.
+pub fn infer_media_type(filename: &str) -> Option<(MediaKind, &'static str)> {
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())?
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some((MediaKind::Image, "image/png")),
+        "jpg" | "jpeg" => Some((MediaKind::Image, "image/jpeg")),
+        "webp" => Some((MediaKind::Image, "image/webp")),
+        "gif" => Some((MediaKind::Image, "image/gif")),
+        "mp4" | "m4v" => Some((MediaKind::Video, "video/mp4")),
+        "webm" => Some((MediaKind::Video, "video/webm")),
+        "mov" => Some((MediaKind::Video, "video/quicktime")),
+        "mkv" => Some((MediaKind::Video, "video/x-matroska")),
+        "wav" => Some((MediaKind::Audio, "audio/wav")),
+        "mp3" => Some((MediaKind::Audio, "audio/mpeg")),
+        "aac" | "m4a" => Some((MediaKind::Audio, "audio/mp4")),
+        "ogg" => Some((MediaKind::Audio, "audio/ogg")),
+        "flac" => Some((MediaKind::Audio, "audio/flac")),
+        _ => None,
+    }
+}
+
+#[derive(Deserialize)]
+struct FfprobeOutput {
+    #[serde(default)]
+    streams: Vec<FfprobeStream>,
+    format: Option<FfprobeFormat>,
+}
+
+#[derive(Deserialize)]
+struct FfprobeStream {
+    codec_type: Option<String>,
+    codec_name: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    duration: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FfprobeFormat {
+    duration: Option<String>,
+}
+
+/// Probes `path` via `ffprobe` (with filename extension hint) to determine
+/// media kind, MIME type, resolution, duration, and audio presence.
+pub fn probe_media(path: &Path, filename_hint: &str) -> Result<MediaProbe, CoreError> {
+    let inferred = infer_media_type(filename_hint);
+
+    let output = Command::new(resolve_ffprobe())
+        .args([
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+        ])
+        .arg(path)
+        .output();
+
+    let output = match output {
+        Ok(out) if out.status.success() => out,
+        Ok(out) => {
+            if let Some((kind, mime)) = inferred {
+                return Ok(MediaProbe {
+                    kind,
+                    mime_type: mime.to_string(),
+                    width: None,
+                    height: None,
+                    duration_ms: None,
+                    has_audio: kind == MediaKind::Audio,
+                });
+            }
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(CoreError::MediaTool(format!(
+                "ffprobe failed: {}",
+                stderr.trim()
+            )));
+        }
+        Err(err) => {
+            if let Some((kind, mime)) = inferred {
+                return Ok(MediaProbe {
+                    kind,
+                    mime_type: mime.to_string(),
+                    width: None,
+                    height: None,
+                    duration_ms: None,
+                    has_audio: kind == MediaKind::Audio,
+                });
+            }
+            return Err(CoreError::MediaTool(format!(
+                "failed to launch ffprobe: {err}"
+            )));
+        }
+    };
+
+    let parsed: FfprobeOutput = serde_json::from_slice(&output.stdout)?;
+    let video_stream = parsed
+        .streams
+        .iter()
+        .find(|s| s.codec_type.as_deref() == Some("video"));
+    let audio_stream = parsed
+        .streams
+        .iter()
+        .find(|s| s.codec_type.as_deref() == Some("audio"));
+
+    let width = video_stream.and_then(|s| s.width);
+    let height = video_stream.and_then(|s| s.height);
+    let duration_secs = parsed
+        .format
+        .as_ref()
+        .and_then(|f| f.duration.as_deref())
+        .or_else(|| video_stream.and_then(|s| s.duration.as_deref()))
+        .or_else(|| audio_stream.and_then(|s| s.duration.as_deref()))
+        .and_then(|d| d.parse::<f64>().ok())
+        .filter(|d| d.is_finite() && *d >= 0.0);
+    let duration_ms = duration_secs.map(|d| (d * 1000.0).round() as u32);
+
+    let is_still_codec = video_stream
+        .and_then(|s| s.codec_name.as_deref())
+        .is_some_and(|c| matches!(c, "png" | "mjpeg" | "webp" | "bmp" | "gif"));
+
+    let (kind, mime_type) = if let Some((k, m)) = inferred {
+        (k, m.to_string())
+    } else if video_stream.is_some() && !is_still_codec {
+        (MediaKind::Video, "video/mp4".to_string())
+    } else if video_stream.is_some() {
+        (MediaKind::Image, "image/png".to_string())
+    } else if audio_stream.is_some() {
+        (MediaKind::Audio, "audio/wav".to_string())
+    } else {
+        return Err(CoreError::InvalidInput(format!(
+            "unsupported media file: {filename_hint}"
+        )));
+    };
+
+    Ok(MediaProbe {
+        kind,
+        mime_type,
+        width,
+        height,
+        duration_ms: if kind == MediaKind::Image {
+            None
+        } else {
+            duration_ms
+        },
+        has_audio: audio_stream.is_some(),
+    })
+}
+
+/// Extracts a 480px-wide JPEG thumbnail for an image or video file via FFmpeg.
+pub fn generate_thumbnail(src: &Path, dst: &Path) -> Result<(), CoreError> {
+    let output = Command::new(resolve_ffmpeg())
+        .args(["-y", "-v", "error", "-i"])
+        .arg(src)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale='min(480,iw)':-2",
+            "-q:v",
+            "4",
+        ])
+        .arg(dst)
+        .output()
+        .map_err(|e| CoreError::MediaTool(format!("failed to run ffmpeg: {e}")))?;
+
+    if !output.status.success() {
+        return Err(CoreError::MediaTool(format!(
+            "ffmpeg thumbnail failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+/// Generates a deterministic H.264 + AAC MP4 test/demo clip (with `+faststart`
+/// for clean Range seeking in WebKitGTK, WKWebView, WebView2, and Chromium).
+pub fn generate_demo_video(
+    dst: &Path,
+    color_hex: &str,
+    duration_secs: f32,
+    freq_hz: u32,
+) -> Result<(), CoreError> {
+    let dur = duration_secs.clamp(0.5, 30.0);
+    let color_clean = sanitize_hex_color(color_hex);
+    let video_src = format!("testsrc2=size=640x360:rate=24:duration={dur:.2}");
+    let tint_filter = format!("drawbox=x=0:y=0:w=iw:h=44:color=0x{color_clean}@0.85:t=fill");
+    let audio_src = format!("sine=frequency={freq_hz}:sample_rate=44100:duration={dur:.2}");
+
+    let output = Command::new(resolve_ffmpeg())
+        .args(["-y", "-v", "error", "-f", "lavfi", "-i", &video_src])
+        .args(["-f", "lavfi", "-i", &audio_src])
+        .args([
+            "-vf",
+            &tint_filter,
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-preset",
+            "ultrafast",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "96k",
+            "-movflags",
+            "+faststart",
+            "-shortest",
+        ])
+        .arg(dst)
+        .output()
+        .map_err(|e| CoreError::MediaTool(format!("failed to run ffmpeg: {e}")))?;
+
+    if !output.status.success() {
+        return Err(CoreError::MediaTool(format!(
+            "ffmpeg demo video failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+/// Generates a deterministic cinema still PNG via FFmpeg.
+pub fn generate_demo_image(
+    dst: &Path,
+    color_hex: &str,
+    width: u32,
+    height: u32,
+) -> Result<(), CoreError> {
+    let w = width.clamp(64, 1920);
+    let h = height.clamp(64, 1080);
+    let color_clean = sanitize_hex_color(color_hex);
+    let src = format!("color=c=0x{color_clean}:s={w}x{h}:d=0.1");
+    let vf = "drawbox=x=iw*0.08:y=ih*0.12:w=iw*0.84:h=ih*0.76:color=white@0.18:t=3";
+
+    let output = Command::new(resolve_ffmpeg())
+        .args(["-y", "-v", "error", "-f", "lavfi", "-i", &src])
+        .args(["-vf", vf, "-frames:v", "1"])
+        .arg(dst)
+        .output()
+        .map_err(|e| CoreError::MediaTool(format!("failed to run ffmpeg: {e}")))?;
+
+    if !output.status.success() {
+        return Err(CoreError::MediaTool(format!(
+            "ffmpeg demo image failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+/// Generates a deterministic WAV audio clip via FFmpeg.
+pub fn generate_demo_audio(dst: &Path, freq_hz: u32, duration_secs: f32) -> Result<(), CoreError> {
+    let dur = duration_secs.clamp(0.5, 30.0);
+    let src = format!("sine=frequency={freq_hz}:sample_rate=44100:duration={dur:.2}");
+
+    let output = Command::new(resolve_ffmpeg())
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            &src,
+            "-c:a",
+            "pcm_s16le",
+        ])
+        .arg(dst)
+        .output()
+        .map_err(|e| CoreError::MediaTool(format!("failed to run ffmpeg: {e}")))?;
+
+    if !output.status.success() {
+        return Err(CoreError::MediaTool(format!(
+            "ffmpeg demo audio failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+fn sanitize_hex_color(input: &str) -> String {
+    let stripped = input.trim().trim_start_matches('#');
+    if stripped.len() == 6 && stripped.bytes().all(|b| b.is_ascii_hexdigit()) {
+        stripped.to_ascii_lowercase()
+    } else {
+        "1f2937".to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn infers_media_types_from_extensions() {
+        assert_eq!(
+            infer_media_type("still.PNG"),
+            Some((MediaKind::Image, "image/png"))
+        );
+        assert_eq!(
+            infer_media_type("take_01.mp4"),
+            Some((MediaKind::Video, "video/mp4"))
+        );
+        assert_eq!(
+            infer_media_type("dialogue.wav"),
+            Some((MediaKind::Audio, "audio/wav"))
+        );
+        assert_eq!(infer_media_type("notes.txt"), None);
+    }
+
+    #[test]
+    fn generates_and_probes_demo_video_and_thumbnail() {
+        let dir = TempDir::new().expect("temp dir");
+        let mp4 = dir.path().join("demo.mp4");
+        generate_demo_video(&mp4, "#f59e0b", 1.5, 440).expect("generate demo video");
+
+        let probe = probe_media(&mp4, "demo.mp4").expect("probe demo video");
+        assert_eq!(probe.kind, MediaKind::Video);
+        assert_eq!(probe.mime_type, "video/mp4");
+        assert_eq!(probe.width, Some(640));
+        assert_eq!(probe.height, Some(360));
+        assert!(probe.has_audio);
+        assert!(probe.duration_ms.unwrap_or(0) >= 1200);
+
+        let thumb = dir.path().join("thumb.jpg");
+        generate_thumbnail(&mp4, &thumb).expect("generate thumbnail");
+        let thumb_probe = probe_media(&thumb, "thumb.jpg").expect("probe thumb");
+        assert_eq!(thumb_probe.kind, MediaKind::Image);
+        assert_eq!(thumb_probe.width, Some(480));
+    }
+
+    #[test]
+    fn generates_and_probes_demo_image_and_audio() {
+        let dir = TempDir::new().expect("temp dir");
+        let png = dir.path().join("still.png");
+        generate_demo_image(&png, "#1e293b", 640, 360).expect("demo image");
+        let img_probe = probe_media(&png, "still.png").expect("probe image");
+        assert_eq!(img_probe.kind, MediaKind::Image);
+        assert_eq!(img_probe.width, Some(640));
+        assert_eq!(img_probe.height, Some(360));
+
+        let wav = dir.path().join("line.wav");
+        generate_demo_audio(&wav, 330, 1.0).expect("demo audio");
+        let aud_probe = probe_media(&wav, "line.wav").expect("probe audio");
+        assert_eq!(aud_probe.kind, MediaKind::Audio);
+        assert!(aud_probe.has_audio);
+    }
+}

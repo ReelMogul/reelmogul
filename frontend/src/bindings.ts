@@ -6,8 +6,8 @@ import type { InvokeOptions } from "@tauri-apps/api/core";
 /** Commands */
 export const commands = {
 	ping: (options?: InvokeOptions) => __TAURI_INVOKE<PingInfo>("ping", undefined, options),
-	createProject: (name: string, options?: InvokeOptions) => __TAURI_INVOKE<Project>("create_project", { name }, options),
-	listProjects: (options?: InvokeOptions) => __TAURI_INVOKE<Project[]>("list_projects", undefined, options),
+	createProject: (name: string, options?: InvokeOptions) => __TAURI_INVOKE<Project_Serialize>("create_project", { name }, options),
+	listProjects: (options?: InvokeOptions) => __TAURI_INVOKE<Project_Serialize[]>("list_projects", undefined, options),
 };
 
 /* Types */
@@ -21,14 +21,37 @@ export type PingInfo = {
 	data_dir: string,
 	/**  Current number of persisted projects. */
 	project_count: number,
+	/**  Current number of persisted media assets across studio & projects. */
+	asset_count: number,
 };
 
 /**  Summary of a persisted ReelMogul project. */
-export type Project = {
+export type Project = Project_Serialize | Project_Deserialize;
+
+/**  Summary of a persisted ReelMogul project. */
+export type Project_Deserialize = {
 	/**  Stable project identifier. */
 	id: string,
 	/**  Human-readable project name. */
 	name: string,
+	/**  Short premise / logline for the production universe. */
+	description: string,
+	/**  Optional poster/cover media asset ID. */
+	cover_asset_id?: string | null,
+	/**  Creation timestamp (Unix milliseconds as string for lossless JS/TS interop). */
+	created_at_ms: string,
+};
+
+/**  Summary of a persisted ReelMogul project. */
+export type Project_Serialize = {
+	/**  Stable project identifier. */
+	id: string,
+	/**  Human-readable project name. */
+	name: string,
+	/**  Short premise / logline for the production universe. */
+	description: string,
+	/**  Optional poster/cover media asset ID. */
+	cover_asset_id: string | null,
 	/**  Creation timestamp (Unix milliseconds as string for lossless JS/TS interop). */
 	created_at_ms: string,
 };

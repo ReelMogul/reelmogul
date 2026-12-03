@@ -16,9 +16,11 @@ rust-version = "1.92"
 
 [workspace.dependencies]
 axum = "0.8"
+hex = "0.4"
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.11"
 specta = { version = "=2.0.0-rc.28", features = ["derive", "function"] }
 specta-typescript = "0.0.15"
 # Pinned to 2.12.x while tauri-plugin-wdio-webdriver 1.5.x depends on gtk 0.18
