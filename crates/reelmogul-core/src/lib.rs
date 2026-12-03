@@ -9,6 +9,7 @@
 
 pub mod assembly;
 pub mod cas;
+pub mod direction;
 pub mod error;
 pub mod generation;
 pub mod library;
@@ -21,6 +22,11 @@ pub mod storage;
 pub use cas::{
     BlobSlice, CasStore, ParsedRange, StoredBlob, parse_byte_range, parse_byte_range_rfc9110,
     read_blob_range, validate_sha256,
+};
+pub use direction::{
+    CreativeDirection, DirectionScope, EffectiveDirection, ProjectBible, StylePreset,
+    UpsertCreativeDirectionRequest, UpsertProjectBibleRequest, compute_stale_targets,
+    resolve_effective_direction, style_presets,
 };
 pub use error::CoreError;
 pub use generation::{
