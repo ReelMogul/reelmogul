@@ -18,14 +18,14 @@ use crate::project::{MediaAsset, PingInfo, Project, StudioSettings};
 /// Environment variable overriding the studio storage root directory.
 pub const DATA_DIR_ENV: &str = "REELMOGUL_DATA_DIR";
 
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 
 /// Thread-safe native studio metadata store backed by SQLite (WAL + FULL sync)
 /// and a SHA-256 content-addressable blob store.
 pub struct StudioStore {
-    data_dir: PathBuf,
-    cas: CasStore,
-    conn: Mutex<Connection>,
+    pub(crate) data_dir: PathBuf,
+    pub(crate) cas: CasStore,
+    pub(crate) conn: Mutex<Connection>,
 }
 
 /// Maximum decoded size accepted by base64 media upload (48 MiB).
@@ -33,7 +33,7 @@ pub const MAX_BASE64_UPLOAD_BYTES: usize = 48 * 1024 * 1024;
 
 static STAGING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn next_staging_path(data_dir: &Path, prefix: &str, ext: &str) -> PathBuf {
+pub(crate) fn next_staging_path(data_dir: &Path, prefix: &str, ext: &str) -> PathBuf {
     let seq = STAGING_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let pid = std::process::id();
     let clean_ext = ext.trim_start_matches('.');
@@ -74,6 +74,18 @@ impl StudioStore {
         conn.pragma_update(None, "foreign_keys", "ON")?;
 
         migrate(&mut conn)?;
+
+        // Crash-recovery reconciliation: any generation job left in 'running'
+        // status from a previous terminated process becomes failed & retryable.
+        let reconciled_at = unix_millis().to_string();
+        let _ = conn.execute(
+            "UPDATE generation_jobs
+             SET status = 'failed',
+                 error_message = 'Interrupted by studio restart — click Retry to run again',
+                 completed_at_ms = ?1
+             WHERE status = 'running'",
+            params![reconciled_at],
+        );
 
         Ok(Self {
             data_dir,
@@ -302,7 +314,7 @@ impl StudioStore {
         self.import_media_file_as(src_path, filename, project_id, source, provenance_json)
     }
 
-    fn import_media_file_as(
+    pub(crate) fn import_media_file_as(
         &self,
         src_path: &Path,
         display_filename: &str,
@@ -554,7 +566,7 @@ fn map_media_asset_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Media
     }))
 }
 
-fn next_id(conn: &Connection, prefix: &str, now_ms: u128) -> Result<String, CoreError> {
+pub(crate) fn next_id(conn: &Connection, prefix: &str, now_ms: u128) -> Result<String, CoreError> {
     let entropy: String =
         conn.query_row("SELECT lower(hex(randomblob(8)))", [], |row| row.get(0))?;
     Ok(format!("{prefix}-{now_ms}-{entropy}"))
@@ -619,6 +631,51 @@ fn migrate(conn: &mut Connection) -> Result<(), CoreError> {
         )?;
     }
 
+    if current < 3 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS provider_configs (
+                 provider_id TEXT PRIMARY KEY,
+                 base_url TEXT NOT NULL DEFAULT '',
+                 enabled INTEGER NOT NULL DEFAULT 1,
+                 updated_at_ms TEXT NOT NULL DEFAULT ''
+             );
+
+             CREATE TABLE IF NOT EXISTS modality_routes (
+                 modality TEXT PRIMARY KEY,
+                 provider_id TEXT NOT NULL,
+                 model_id TEXT NOT NULL,
+                 updated_at_ms TEXT NOT NULL DEFAULT ''
+             );
+
+             CREATE TABLE IF NOT EXISTS generation_jobs (
+                 id TEXT PRIMARY KEY,
+                 project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+                 target_kind TEXT NOT NULL,
+                 target_id TEXT,
+                 modality TEXT NOT NULL,
+                 provider_id TEXT NOT NULL,
+                 model_id TEXT NOT NULL,
+                 prompt TEXT NOT NULL,
+                 params_json TEXT NOT NULL DEFAULT '{}',
+                 status TEXT NOT NULL,
+                 estimated_cost_cents INTEGER NOT NULL DEFAULT 0,
+                 actual_cost_cents INTEGER,
+                 output_asset_id TEXT REFERENCES media_assets(id) ON DELETE SET NULL,
+                 output_text TEXT,
+                 error_message TEXT,
+                 created_at_ms TEXT NOT NULL,
+                 started_at_ms TEXT,
+                 completed_at_ms TEXT
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_jobs_project ON generation_jobs(project_id);
+             CREATE INDEX IF NOT EXISTS idx_jobs_status ON generation_jobs(status);
+             CREATE INDEX IF NOT EXISTS idx_jobs_created ON generation_jobs(created_at_ms);
+
+             PRAGMA user_version = 3;",
+        )?;
+    }
+
     tx.commit()?;
     Ok(())
 }
@@ -665,7 +722,7 @@ fn resolve_default_data_dir() -> Result<PathBuf, CoreError> {
     Err(CoreError::DataDirUnavailable)
 }
 
-fn unix_millis() -> u128 {
+pub(crate) fn unix_millis() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()

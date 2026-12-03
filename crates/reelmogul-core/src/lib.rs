@@ -23,6 +23,11 @@ pub use cas::{
     read_blob_range, validate_sha256,
 };
 pub use error::CoreError;
+pub use generation::{
+    BudgetSummary, CONFIRM_PAID_THRESHOLD_CENTS, CostEstimate, DEFAULT_BUDGET_LIMIT_CENTS,
+    GenerationJob, GenerationJobResult, JobStatus, ModalityRoute, ProviderConfig, ProviderOverview,
+    ProviderStatus, SubmitJobRequest, evaluate_batch_budget,
+};
 pub use media::{MediaKind, MediaProbe};
 pub use project::{MediaAsset, PingInfo, Project, StudioSettings};
 pub use providers::{
