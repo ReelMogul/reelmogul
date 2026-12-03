@@ -18,8 +18,8 @@ use axum::middleware::{self, Next};
 use axum::routing::{get, post};
 use axum::{Json, response::IntoResponse};
 use reelmogul_core::{
-    BlobSlice, CoreError, ParsedRange, StudioSettings, StudioStore, parse_byte_range_rfc9110,
-    read_blob_range,
+    BlobSlice, CoreError, Modality, ParsedRange, SecretStore, StudioSettings, StudioStore,
+    SubmitJobRequest, parse_byte_range_rfc9110, read_blob_range, test_provider_connection,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -45,6 +45,7 @@ pub struct ServerConnection {
 #[derive(Clone)]
 struct AppServerState {
     store: Arc<StudioStore>,
+    secrets: Arc<SecretStore>,
     token: String,
     media_base_url: String,
     allowed_hosts: Arc<Vec<String>>,
@@ -93,6 +94,96 @@ struct CreateDemoVideoArgs {
 struct ListMediaAssetsArgs {
     #[serde(default)]
     project_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetProviderSecretArgs {
+    provider_id: String,
+    api_key: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProviderIdArgs {
+    provider_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateProviderConfigArgs {
+    provider_id: String,
+    base_url: String,
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateModalityRouteArgs {
+    modality: Modality,
+    provider_id: String,
+    model_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TestProviderArgs {
+    provider_id: String,
+    #[serde(default)]
+    base_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateBudgetLimitArgs {
+    limit_cents: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EstimateJobCostArgs {
+    modality: Modality,
+    #[serde(default = "default_item_count")]
+    item_count: u32,
+    #[serde(default = "default_duration_secs")]
+    duration_secs: f32,
+    #[serde(default)]
+    provider_override: Option<String>,
+}
+
+fn default_item_count() -> u32 {
+    1
+}
+
+fn default_duration_secs() -> f32 {
+    2.0
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListJobsArgs {
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default = "default_jobs_limit")]
+    limit: u32,
+}
+
+fn default_jobs_limit() -> u32 {
+    50
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RetryJobArgs {
+    job_id: String,
+    #[serde(default)]
+    confirm_paid: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JobIdArgs {
+    job_id: String,
 }
 
 fn constant_time_eq(a: &str, b: &str) -> bool {
@@ -394,10 +485,136 @@ async fn dispatch_api(
             }
             Err(err) => bad_args(err),
         },
+        "get_provider_overview" => {
+            let secrets = Arc::clone(&state.secrets);
+            run_blocking(move || store.get_provider_overview(&secrets)).await
+        }
+        "set_provider_secret" => match serde_json::from_value::<SetProviderSecretArgs>(args) {
+            Ok(parsed) => {
+                let secrets = Arc::clone(&state.secrets);
+                run_blocking(move || secrets.set_secret(&parsed.provider_id, &parsed.api_key)).await
+            }
+            Err(err) => bad_args(err),
+        },
+        "delete_provider_secret" => match serde_json::from_value::<ProviderIdArgs>(args) {
+            Ok(parsed) => {
+                let secrets = Arc::clone(&state.secrets);
+                run_blocking(move || secrets.delete_secret(&parsed.provider_id)).await
+            }
+            Err(err) => bad_args(err),
+        },
+        "update_provider_config" => {
+            match serde_json::from_value::<UpdateProviderConfigArgs>(args) {
+                Ok(parsed) => {
+                    run_blocking(move || {
+                        store.update_provider_config(
+                            &parsed.provider_id,
+                            &parsed.base_url,
+                            parsed.enabled,
+                        )
+                    })
+                    .await
+                }
+                Err(err) => bad_args(err),
+            }
+        }
+        "update_modality_route" => match serde_json::from_value::<UpdateModalityRouteArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || {
+                    store.update_modality_route(
+                        parsed.modality,
+                        &parsed.provider_id,
+                        &parsed.model_id,
+                    )
+                })
+                .await
+            }
+            Err(err) => bad_args(err),
+        },
+        "apply_provider_preset_routes" => match serde_json::from_value::<ProviderIdArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || store.apply_provider_preset_routes(&parsed.provider_id)).await
+            }
+            Err(err) => bad_args(err),
+        },
+        "test_provider_connection" => match serde_json::from_value::<TestProviderArgs>(args) {
+            Ok(parsed) => {
+                let base_url = match parsed.base_url {
+                    Some(u) => u,
+                    None => store
+                        .get_provider_config(&parsed.provider_id)
+                        .map(|c| c.base_url)
+                        .unwrap_or_default(),
+                };
+                let api_key = if parsed.provider_id == "demo" {
+                    None
+                } else {
+                    state.secrets.get_secret(&parsed.provider_id).ok().flatten()
+                };
+                api_result(
+                    test_provider_connection(&parsed.provider_id, &base_url, api_key.as_deref())
+                        .await,
+                )
+            }
+            Err(err) => bad_args(err),
+        },
+        "get_budget_summary" => run_blocking(move || store.get_budget_summary()).await,
+        "update_budget_limit" => match serde_json::from_value::<UpdateBudgetLimitArgs>(args) {
+            Ok(parsed) => run_blocking(move || store.update_budget_limit(parsed.limit_cents)).await,
+            Err(err) => bad_args(err),
+        },
+        "estimate_job_cost" => match serde_json::from_value::<EstimateJobCostArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || {
+                    store.estimate_job_cost(
+                        parsed.modality,
+                        parsed.item_count,
+                        parsed.duration_secs,
+                        parsed.provider_override.as_deref(),
+                    )
+                })
+                .await
+            }
+            Err(err) => bad_args(err),
+        },
+        "list_jobs" => match serde_json::from_value::<ListJobsArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || store.list_jobs(parsed.project_id.as_deref(), parsed.limit))
+                    .await
+            }
+            Err(err) => bad_args(err),
+        },
+        "submit_generation_job" => match serde_json::from_value::<SubmitJobRequest>(args) {
+            Ok(parsed) => api_result(store.run_generation_job(&state.secrets, parsed).await),
+            Err(err) => bad_args(err),
+        },
+        "retry_job" => match serde_json::from_value::<RetryJobArgs>(args) {
+            Ok(parsed) => api_result(
+                store
+                    .retry_job(&state.secrets, &parsed.job_id, parsed.confirm_paid)
+                    .await,
+            ),
+            Err(err) => bad_args(err),
+        },
+        "cancel_job" => match serde_json::from_value::<JobIdArgs>(args) {
+            Ok(parsed) => run_blocking(move || store.cancel_job(&parsed.job_id)).await,
+            Err(err) => bad_args(err),
+        },
         other => (
             StatusCode::NOT_FOUND,
             Json(json!({ "err": format!("unknown API command: {other}") })),
         ),
+    }
+}
+
+fn api_result<T, E>(res: Result<T, E>) -> (StatusCode, Json<Value>)
+where
+    T: serde::Serialize,
+    E: std::fmt::Display,
+{
+    match res {
+        Ok(value) => (StatusCode::OK, Json(json!({ "ok": value }))),
+        Err(err) => (StatusCode::OK, Json(json!({ "err": err.to_string() }))),
     }
 }
 
@@ -466,6 +683,7 @@ pub fn build_router(
     ]);
     let state = AppServerState {
         store,
+        secrets: Arc::new(SecretStore::open_default()),
         token,
         media_base_url,
         allowed_hosts,
@@ -528,7 +746,12 @@ pub fn bind_loopback(
 mod tests {
     use std::path::PathBuf;
 
-    use reelmogul_core::{MediaAsset, MediaKind, PingInfo, Project, StudioSettings};
+    use reelmogul_core::{
+        BudgetSummary, CostEstimate, GenerationJob, GenerationJobResult, JobStatus, MediaAsset,
+        MediaKind, ModalityRoute, PingInfo, Project, ProviderCapabilities, ProviderConfig,
+        ProviderModelInfo, ProviderOverview, ProviderStatus, ProviderTestResult, SecretStatus,
+        StudioSettings,
+    };
     use specta::Types;
     use specta_typescript::Typescript;
     use tempfile::TempDir;
@@ -676,7 +899,22 @@ mod tests {
             .register::<Project>()
             .register::<MediaAsset>()
             .register::<MediaKind>()
-            .register::<StudioSettings>();
+            .register::<StudioSettings>()
+            .register::<Modality>()
+            .register::<ProviderModelInfo>()
+            .register::<ProviderCapabilities>()
+            .register::<ProviderConfig>()
+            .register::<ModalityRoute>()
+            .register::<SecretStatus>()
+            .register::<ProviderStatus>()
+            .register::<ProviderOverview>()
+            .register::<ProviderTestResult>()
+            .register::<BudgetSummary>()
+            .register::<CostEstimate>()
+            .register::<JobStatus>()
+            .register::<GenerationJob>()
+            .register::<SubmitJobRequest>()
+            .register::<GenerationJobResult>();
 
         let body = Typescript::default()
             .export(&types, specta_serde::Format)

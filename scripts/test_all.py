@@ -92,6 +92,7 @@ def main() -> int:
     try:
         tauri_env = {
             "REELMOGUL_DATA_DIR": tier3_data_dir,
+            "REELMOGUL_SECRETS_FILE": str(Path(tier3_data_dir) / "secrets.env"),
             "REELMOGUL_TAURI_BIN": str(tier3_binary),
             "WEBKIT_DISABLE_DMABUF_RENDERER": "1",
             "WEBKIT_DMABUF_RENDERER_FORCE_SHM": "1",

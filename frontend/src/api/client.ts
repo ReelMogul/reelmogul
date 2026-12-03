@@ -4,11 +4,22 @@
 import { invoke } from "@tauri-apps/api/core";
 import { setMediaBaseUrl } from "../lib/mediaUrl";
 import type {
+  BudgetSummary,
+  CostEstimate,
+  GenerationJob,
+  GenerationJobResult,
   MediaAsset,
+  Modality,
+  ModalityRoute,
   PingInfo,
   Project,
+  ProviderConfig,
+  ProviderOverview,
+  ProviderTestResult,
+  SecretStatus,
   ServerConnection,
   StudioSettings,
+  SubmitJobRequest,
 } from "./types";
 
 declare global {
@@ -105,4 +116,62 @@ export const api = {
     callApi<MediaAsset>("create_demo_video", { projectId, label, colorHex }),
   listMediaAssets: (projectId: string | null) =>
     callApi<MediaAsset[]>("list_media_assets", { projectId }),
+  getProviderOverview: () =>
+    callApi<ProviderOverview>("get_provider_overview"),
+  setProviderSecret: (providerId: string, apiKey: string) =>
+    callApi<SecretStatus>("set_provider_secret", { providerId, apiKey }),
+  deleteProviderSecret: (providerId: string) =>
+    callApi<SecretStatus>("delete_provider_secret", { providerId }),
+  updateProviderConfig: (
+    providerId: string,
+    baseUrl: string,
+    enabled: boolean,
+  ) =>
+    callApi<ProviderConfig>("update_provider_config", {
+      providerId,
+      baseUrl,
+      enabled,
+    }),
+  updateModalityRoute: (
+    modality: Modality,
+    providerId: string,
+    modelId: string,
+  ) =>
+    callApi<ModalityRoute>("update_modality_route", {
+      modality,
+      providerId,
+      modelId,
+    }),
+  applyProviderPresetRoutes: (providerId: string) =>
+    callApi<ModalityRoute[]>("apply_provider_preset_routes", { providerId }),
+  testProviderConnection: (providerId: string, baseUrl?: string) =>
+    callApi<ProviderTestResult>("test_provider_connection", {
+      providerId,
+      ...(baseUrl !== undefined ? { baseUrl } : {}),
+    }),
+  getBudgetSummary: () => callApi<BudgetSummary>("get_budget_summary"),
+  updateBudgetLimit: (limitCents: number) =>
+    callApi<BudgetSummary>("update_budget_limit", { limitCents }),
+  estimateJobCost: (
+    modality: Modality,
+    itemCount = 1,
+    durationSecs = 2.0,
+    providerOverride?: string | null,
+  ) =>
+    callApi<CostEstimate>("estimate_job_cost", {
+      modality,
+      itemCount,
+      durationSecs,
+      ...(providerOverride ? { providerOverride } : {}),
+    }),
+  listJobs: (projectId: string | null = null, limit = 50) =>
+    callApi<GenerationJob[]>("list_jobs", { projectId, limit }),
+  submitGenerationJob: (req: SubmitJobRequest) =>
+    callApi<GenerationJobResult>(
+      "submit_generation_job",
+      req as unknown as Record<string, unknown>,
+    ),
+  retryJob: (jobId: string, confirmPaid = false) =>
+    callApi<GenerationJobResult>("retry_job", { jobId, confirmPaid }),
+  cancelJob: (jobId: string) => callApi<GenerationJob>("cancel_job", { jobId }),
 };

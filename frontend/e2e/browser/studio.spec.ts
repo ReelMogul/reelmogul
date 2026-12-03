@@ -82,6 +82,7 @@ function startServer(
     env: {
       ...process.env,
       REELMOGUL_DATA_DIR: dataDir,
+      REELMOGUL_SECRETS_FILE: path.join(dataDir, "secrets.env"),
       REELMOGUL_SERVER_PORT: String(port),
       REELMOGUL_SERVER_TOKEN: token,
       REELMOGUL_ALLOWED_ORIGIN: "http://127.0.0.1:1420",
@@ -266,6 +267,158 @@ test("Phase 1 Tier 2: Welcome Sheet, Apple shell, theme, CAS media upload + Rang
     await expect(page.getByTestId("asset-count")).toHaveText("2");
     await expect(page.getByTestId("project-name")).toHaveText(
       "Frontier Station",
+    );
+
+    expect(consoleErrors, "unexpected browser console errors").toEqual([]);
+    expect(pageErrors, "unexpected uncaught page errors").toEqual([]);
+  } finally {
+    await stopProcess(server);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 2 Tier 2: Production Office providers, masked secrets, routing, durable jobs, and budget cap", async ({
+  page,
+}) => {
+  const dataDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "reelmogul-tier2-p2-"),
+  );
+  const serverPort = await allocateFreePort();
+  const serverToken = crypto.randomBytes(32).toString("hex");
+  const serverUrl = `http://127.0.0.1:${serverPort}`;
+  fs.mkdirSync(ARTIFACTS_DIR, { recursive: true });
+
+  let server: ChildProcess | null = startServer(
+    dataDir,
+    serverPort,
+    serverToken,
+  );
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  page.on("pageerror", (err) => pageErrors.push(err.message));
+
+  try {
+    await waitForHealth(serverUrl, server);
+    await page.addInitScript(
+      (conn: { base_url: string; token: string; media_base_url: string }) => {
+        (
+          window as unknown as {
+            __REELMOGUL_SERVER__: {
+              base_url: string;
+              token: string;
+              media_base_url: string;
+            };
+          }
+        ).__REELMOGUL_SERVER__ = conn;
+      },
+      {
+        base_url: serverUrl,
+        token: serverToken,
+        media_base_url: `${serverUrl}/m/${serverToken}`,
+      },
+    );
+
+    await page.goto("/");
+    await expect(page.getByTestId("welcome-modal")).toBeVisible();
+    await page.getByTestId("welcome-start-btn").click();
+    await expect(page.getByTestId("welcome-modal")).toHaveCount(0);
+
+    // Navigate to Production Office
+    await page.getByTestId("nav-room-production-office").click();
+    await expect(page.getByTestId("production-office-room")).toBeVisible();
+
+    // 1. Save a fake Gemini key into isolated secrets.env -> verify masked preview (never raw key!)
+    await page
+      .getByTestId("secret-input-gemini")
+      .fill("AIzaSyFakeSecretTestKey9876");
+    await page.getByTestId("save-secret-gemini").click();
+    await expect(page.getByTestId("secret-status-gemini")).toContainText(
+      "AIza••••9876",
+    );
+    await expect(page.getByTestId("secret-status-gemini")).not.toContainText(
+      "FakeSecretTestKey",
+    );
+
+    // 2. Test Built-in Demo provider connection & discover models
+    await page.getByTestId("test-provider-demo").click();
+    await expect(page.getByTestId("test-result-demo")).toContainText(
+      "Built-in offline FFmpeg",
+    );
+    await expect(page.getByTestId("test-result-demo")).toContainText(
+      "demo-image-v1",
+    );
+
+    // 3. Run Quick Test Bench Image generation -> verify durable job + rendered PNG
+    await page.getByTestId("sandbox-modality-image").click();
+    await expect(page.getByTestId("sandbox-cost-estimate")).toContainText(
+      "$0.00",
+    );
+    await page.getByTestId("sandbox-generate-btn").click();
+    const genImg = page.getByTestId("sandbox-result-image");
+    await expect(genImg).toBeVisible({ timeout: 15_000 });
+    await expect
+      .poll(
+        async () =>
+          await genImg.evaluate(
+            (el) => el instanceof HTMLImageElement && el.naturalWidth > 0,
+          ),
+      )
+      .toBe(true);
+
+    // 4. Run Quick Test Bench Text generation
+    await page.getByTestId("sandbox-modality-text").click();
+    await page.getByTestId("sandbox-generate-btn").click();
+    await expect(page.getByTestId("sandbox-result-text")).toContainText(
+      "STUDIO SYNTHESIS",
+    );
+
+    // Capture Production Office Dark Mode screenshot
+    await page.screenshot({
+      path: path.join(ARTIFACTS_DIR, "phase2-office-dark.png"),
+      fullPage: false,
+    });
+
+    // 5. Verify both jobs appear in Jobs Queue tab
+    await page.getByTestId("office-tab-jobs").click();
+    await expect(page.getByTestId("job-row")).toHaveCount(2);
+
+    // 6. Update Monthly Spend Cap in Budget tab
+    await page.getByTestId("office-tab-budget").click();
+    await page.getByTestId("budget-limit-input").fill("12.50");
+    await page.getByTestId("save-budget-btn").click();
+    await expect(page.getByTestId("budget-cap-display")).toContainText(
+      "$12.50",
+    );
+
+    // Delete stored Gemini key cleanly
+    await page.getByTestId("office-tab-providers").click();
+    await page.getByTestId("delete-secret-gemini").click();
+    await expect(page.getByTestId("provider-badge-gemini")).toHaveText(
+      "No Key",
+    );
+
+    // Capture Light Mode screenshot of Production Office
+    await page.getByTestId("theme-toggle").click();
+    await page.screenshot({
+      path: path.join(ARTIFACTS_DIR, "phase2-office-light.png"),
+      fullPage: false,
+    });
+
+    // 7. Restart reelmogul-server and verify Jobs + Budget Cap persist across restart
+    await stopProcess(server);
+    server = startServer(dataDir, serverPort, serverToken);
+    await waitForHealth(serverUrl, server);
+
+    await page.reload();
+    await page.getByTestId("nav-room-production-office").click();
+    await page.getByTestId("office-tab-jobs").click();
+    await expect(page.getByTestId("job-row")).toHaveCount(2);
+    await page.getByTestId("office-tab-budget").click();
+    await expect(page.getByTestId("budget-cap-display")).toContainText(
+      "$12.50",
     );
 
     expect(consoleErrors, "unexpected browser console errors").toEqual([]);

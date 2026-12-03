@@ -13,6 +13,7 @@ import { Sidebar } from "./components/Sidebar";
 import { WelcomeModal } from "./components/WelcomeModal";
 import { setMediaBaseUrl } from "./lib/mediaUrl";
 import { ROOMS, type RoomId } from "./lib/rooms";
+import { ProductionOfficeRoom } from "./rooms/ProductionOfficeRoom";
 import { StudioRoom } from "./rooms/StudioRoom";
 
 function formatError(err: unknown): string {
@@ -213,6 +214,11 @@ export default function App() {
               onUploadMediaFile={handleUploadMediaFile}
               onReportError={setError}
               error={error}
+            />
+          ) : activeRoom === "production-office" ? (
+            <ProductionOfficeRoom
+              activeProjectId={activeProjectId}
+              onMediaGenerated={refresh}
             />
           ) : (
             <section
