@@ -10,6 +10,7 @@
 pub mod assembly;
 pub mod cas;
 pub mod direction;
+pub mod director;
 pub mod error;
 pub mod generation;
 pub mod library;
@@ -34,6 +35,7 @@ pub use direction::{
     UpsertCreativeDirectionRequest, UpsertProjectBibleRequest, compute_stale_targets,
     resolve_effective_direction, style_presets,
 };
+pub use director::{ApplyDirectorProposalResult, DirectorProposal, ProposedChange};
 pub use error::CoreError;
 pub use generation::{
     BudgetSummary, CONFIRM_PAID_THRESHOLD_CENTS, CostEstimate, DEFAULT_BUDGET_LIMIT_CENTS,
