@@ -8,8 +8,36 @@ repository.workspace = true
 homepage.workspace = true
 rust-version.workspace = true
 
+[lib]
+name = "reelmogul_desktop_lib"
+path = "src/lib.rs"
+
+[[bin]]
+name = "reelmogul-desktop"
+path = "src/main.rs"
+
+[features]
+default = []
+custom-protocol = ["tauri/custom-protocol"]
+test-webdriver = ["dep:tauri-plugin-wdio", "dep:tauri-plugin-wdio-webdriver"]
+
+[build-dependencies]
+tauri-build.workspace = true
+
 [dependencies]
 reelmogul-core = { path = "../reelmogul-core" }
+serde.workspace = true
+specta.workspace = true
+specta-typescript.workspace = true
+tauri.workspace = true
+tauri-plugin-wdio = { workspace = true, optional = true }
+tauri-plugin-wdio-webdriver = { workspace = true, optional = true }
+tauri-specta.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tauri = { version = "~2.12", features = ["test"] }
+tempfile.workspace = true
 
 [lints]
 workspace = true

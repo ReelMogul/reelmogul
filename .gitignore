@@ -7,9 +7,13 @@ node_modules/
 dist/
 .vite/
 *.tsbuildinfo
+playwright-report/
+test-results/
+test-artifacts/
+logs/
 
 # Tauri / Desktop build artifacts
-gen/schemas/
+**/gen/schemas/
 *.AppImage
 *.dmg
 *.msi

@@ -5,11 +5,16 @@
 //! servers, or agent interfaces.
 
 pub mod assembly;
+pub mod error;
 pub mod generation;
 pub mod library;
 pub mod project;
 pub mod providers;
 pub mod storage;
+
+pub use error::CoreError;
+pub use project::{PingInfo, Project};
+pub use storage::{DATA_DIR_ENV, StudioStore};
 
 /// Returns the crate version string.
 pub const fn version() -> &'static str {
