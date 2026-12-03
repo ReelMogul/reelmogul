@@ -12,6 +12,7 @@ pub mod cas;
 pub mod direction;
 pub mod director;
 pub mod error;
+pub mod export;
 pub mod generation;
 pub mod library;
 pub mod media;
@@ -37,6 +38,10 @@ pub use direction::{
 };
 pub use director::{ApplyDirectorProposalResult, DirectorProposal, ProposedChange};
 pub use error::CoreError;
+pub use export::{
+    ARCHIVE_FORMAT_VERSION, ImportLibraryResult, ImportProjectResult, MAX_ARCHIVE_ENTRIES,
+    MAX_ARCHIVE_UNCOMPRESSED_BYTES,
+};
 pub use generation::{
     BudgetSummary, CONFIRM_PAID_THRESHOLD_CENTS, CostEstimate, DEFAULT_BUDGET_LIMIT_CENTS,
     GenerationJob, GenerationJobResult, JobStatus, ModalityRoute, ProviderConfig, ProviderOverview,
