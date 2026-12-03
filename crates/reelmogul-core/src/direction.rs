@@ -408,6 +408,87 @@ impl StudioStore {
         )?;
         let saved = query_creative_direction(&tx, &req.project_id, req.scope_kind, &scope_id)?
             .ok_or_else(|| CoreError::NotFound("creative direction".to_string()))?;
+
+        // Selective downstream staleness when an existing Creative Direction layer is edited:
+        // marks ONLY shots/takes/assemblies inside the edited scope (never auto-regenerates paid takes).
+        if saved.revision > 1 {
+            let reason = format!(
+                "{} Creative Direction updated (rev {})",
+                req.scope_kind.as_str(),
+                saved.revision
+            );
+            match req.scope_kind {
+                DirectionScope::Project => {
+                    tx.execute(
+                        "UPDATE shots SET is_stale = 1, stale_reason = ?2
+                         WHERE video_id IN (SELECT id FROM videos WHERE project_id = ?1)",
+                        params![req.project_id, reason],
+                    )?;
+                    tx.execute(
+                        "UPDATE takes SET is_stale = 1, stale_reason = ?2
+                         WHERE video_id IN (SELECT id FROM videos WHERE project_id = ?1)",
+                        params![req.project_id, reason],
+                    )?;
+                    tx.execute(
+                        "UPDATE assemblies SET is_stale = 1, stale_reason = ?2, updated_at_ms = ?3
+                         WHERE master_asset_id IS NOT NULL
+                           AND video_id IN (SELECT id FROM videos WHERE project_id = ?1)",
+                        params![req.project_id, reason, now_str],
+                    )?;
+                }
+                DirectionScope::Video => {
+                    tx.execute(
+                        "UPDATE shots SET is_stale = 1, stale_reason = ?2 WHERE video_id = ?1",
+                        params![scope_id, reason],
+                    )?;
+                    tx.execute(
+                        "UPDATE takes SET is_stale = 1, stale_reason = ?2 WHERE video_id = ?1",
+                        params![scope_id, reason],
+                    )?;
+                    crate::takes::mark_video_assembly_stale(&tx, &scope_id, &reason, &now_str)?;
+                }
+                DirectionScope::Scene => {
+                    tx.execute(
+                        "UPDATE shots SET is_stale = 1, stale_reason = ?2 WHERE scene_id = ?1",
+                        params![scope_id, reason],
+                    )?;
+                    tx.execute(
+                        "UPDATE takes SET is_stale = 1, stale_reason = ?2
+                         WHERE shot_id IN (SELECT id FROM shots WHERE scene_id = ?1)",
+                        params![scope_id, reason],
+                    )?;
+                    if let Some(vid) = tx
+                        .query_row(
+                            "SELECT video_id FROM scenes WHERE id = ?1",
+                            params![scope_id],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?
+                    {
+                        crate::takes::mark_video_assembly_stale(&tx, &vid, &reason, &now_str)?;
+                    }
+                }
+                DirectionScope::Shot => {
+                    tx.execute(
+                        "UPDATE shots SET is_stale = 1, stale_reason = ?2 WHERE id = ?1",
+                        params![scope_id, reason],
+                    )?;
+                    if let Some(vid) = tx
+                        .query_row(
+                            "SELECT video_id FROM shots WHERE id = ?1",
+                            params![scope_id],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?
+                    {
+                        crate::takes::mark_shot_downstream_stale(
+                            &tx, &scope_id, &vid, &reason, &now_str,
+                        )?;
+                    }
+                }
+            }
+        }
+
         tx.commit()?;
         Ok(saved)
     }

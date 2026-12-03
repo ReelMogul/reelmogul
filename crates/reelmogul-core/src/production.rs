@@ -1025,6 +1025,15 @@ impl StudioStore {
             return Err(CoreError::NotFound(format!("shot {}", req.shot_id)));
         }
         let shot = load_shot(&tx, &req.shot_id)?;
+        // Selective staleness: editing this shot invalidates ONLY this shot's takes
+        // and its parent video's master assembly — untouched shots stay fresh!
+        crate::takes::mark_shot_downstream_stale(
+            &tx,
+            &shot.id,
+            &shot.video_id,
+            "Shot specs or dialogue edited",
+            &now_str,
+        )?;
         tx.commit()?;
         Ok(shot)
     }
@@ -1273,7 +1282,23 @@ impl StudioStore {
             |r| r.get(0),
         )?;
 
-        // Phase 5 tables (`takes`, `assemblies`) may not exist yet in schema v5; query cleanly when added.
+        let selected_takes: i64 = conn.query_row(
+            "SELECT COUNT(DISTINCT t.shot_id)
+             FROM takes t
+             JOIN videos v ON v.id = t.video_id
+             WHERE v.project_id = ?1 AND t.modality = 'video' AND t.is_selected = 1",
+            params![project_id],
+            |r| r.get(0),
+        )?;
+        let master_exports: i64 = conn.query_row(
+            "SELECT COUNT(*)
+             FROM assemblies a
+             JOIN videos v ON v.id = a.video_id
+             WHERE v.project_id = ?1 AND a.master_asset_id IS NOT NULL",
+            params![project_id],
+            |r| r.get(0),
+        )?;
+
         let snapshot = ProjectReadinessSnapshot {
             project_id: project_id.to_string(),
             has_script_and_shots: total_shots > 0,
@@ -1283,8 +1308,8 @@ impl StudioStore {
             total_shots: u32::try_from(total_shots.max(0)).unwrap_or(0),
             storyboarded_shots: u32::try_from(storyboarded_shots.max(0)).unwrap_or(0),
             has_animatic: has_animatic > 0,
-            selected_takes: 0,
-            has_master_export: false,
+            selected_takes: u32::try_from(selected_takes.max(0)).unwrap_or(0),
+            has_master_export: master_exports > 0,
         };
         Ok(evaluate_production_guide(&snapshot))
     }

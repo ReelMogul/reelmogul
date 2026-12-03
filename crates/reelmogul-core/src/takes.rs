@@ -1,0 +1,996 @@
+// Copyright 2026 Bloq Inc.
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Director's Room takes, selective take selection, timeline assembly configuration,
+//! and automatic selective downstream staleness propagation.
+
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+
+use crate::error::CoreError;
+use crate::generation::{GenerationJobResult, SubmitJobRequest};
+use crate::media::MediaKind;
+use crate::providers::Modality;
+use crate::secrets::SecretStore;
+use crate::storage::{StudioStore, next_id, unix_millis};
+
+/// A single generated or uploaded candidate take for a Shot.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, specta::Type)]
+pub struct Take {
+    pub id: String,
+    pub shot_id: String,
+    pub video_id: String,
+    /// `"video"`, `"speech"`, `"music"`, or `"sfx"`.
+    pub modality: String,
+    pub take_number: u32,
+    pub asset_id: String,
+    pub blob_sha256: String,
+    pub thumbnail_sha256: Option<String>,
+    pub mime_type: String,
+    pub job_id: Option<String>,
+    pub is_selected: bool,
+    pub is_stale: bool,
+    pub stale_reason: Option<String>,
+    pub duration_ms: u32,
+    pub trim_in_ms: u32,
+    pub trim_out_ms: Option<u32>,
+    pub notes: String,
+    pub created_at_ms: String,
+}
+
+/// Timeline assembly & audio mix configuration for a Video.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, specta::Type)]
+pub struct AssemblyConfig {
+    pub id: String,
+    pub video_id: String,
+    /// `"cut"` or `"crossfade"`.
+    pub transition_kind: String,
+    pub transition_ms: u32,
+    pub dialogue_gain_db: f64,
+    pub music_gain_db: f64,
+    pub sfx_gain_db: f64,
+    pub music_asset_id: Option<String>,
+    pub music_blob_sha256: Option<String>,
+    pub sfx_asset_id: Option<String>,
+    pub sfx_blob_sha256: Option<String>,
+    pub master_asset_id: Option<String>,
+    pub master_blob_sha256: Option<String>,
+    pub is_stale: bool,
+    pub stale_reason: Option<String>,
+    pub updated_at_ms: String,
+}
+
+/// Request to update a Video's Screening Room assembly settings and audio mix.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, specta::Type)]
+pub struct UpdateAssemblyRequest {
+    pub video_id: String,
+    pub transition_kind: String,
+    pub transition_ms: u32,
+    pub dialogue_gain_db: f64,
+    pub music_gain_db: f64,
+    pub sfx_gain_db: f64,
+    pub music_asset_id: Option<String>,
+    pub sfx_asset_id: Option<String>,
+}
+
+/// Combined result of generating a new Take for a Shot.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, specta::Type)]
+pub struct GeneratedTakeResult {
+    pub take: Take,
+    pub job_result: GenerationJobResult,
+}
+
+/// Validates a take modality string and returns its required `MediaKind`.
+fn expected_media_kind_for_take(modality: &str) -> Result<MediaKind, CoreError> {
+    match modality {
+        "video" => Ok(MediaKind::Video),
+        "speech" | "music" | "sfx" => Ok(MediaKind::Audio),
+        other => Err(CoreError::InvalidInput(format!(
+            "unsupported take modality '{other}' (expected video, speech, music, or sfx)"
+        ))),
+    }
+}
+
+/// Validates transition kind.
+pub(crate) fn normalize_transition_kind(raw: &str) -> Result<&'static str, CoreError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "cut" => Ok("cut"),
+        "crossfade" | "dissolve" => Ok("crossfade"),
+        other => Err(CoreError::InvalidInput(format!(
+            "unsupported transition kind '{other}' (expected cut or crossfade)"
+        ))),
+    }
+}
+
+impl StudioStore {
+    /// Registers an existing media asset as a numbered Take on a Shot.
+    ///
+    /// If `auto_select` is true (or no take is currently selected for `(shot_id, modality)`),
+    /// the new take becomes the selected winner and the video's assembly is flagged stale
+    /// so the user knows to re-assemble (free, zero re-generation).
+    pub fn create_take(
+        &self,
+        shot_id: &str,
+        modality: &str,
+        asset_id: &str,
+        job_id: Option<&str>,
+        notes: &str,
+        auto_select: bool,
+    ) -> Result<Take, CoreError> {
+        let expected_kind = expected_media_kind_for_take(modality)?;
+        let now_ms = unix_millis();
+        let now_str = now_ms.to_string();
+
+        let mut conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let (video_id, shot_duration_ms): (String, i64) = tx
+            .query_row(
+                "SELECT video_id, duration_ms FROM shots WHERE id = ?1",
+                params![shot_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| CoreError::NotFound(format!("shot {shot_id}")))?;
+
+        let (asset_kind_str, asset_dur_ms): (String, Option<i64>) = tx
+            .query_row(
+                "SELECT kind, duration_ms FROM media_assets WHERE id = ?1",
+                params![asset_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| CoreError::NotFound(format!("media asset {asset_id}")))?;
+
+        let actual_kind = MediaKind::parse(&asset_kind_str)?;
+        if actual_kind != expected_kind {
+            return Err(CoreError::InvalidInput(format!(
+                "take modality '{modality}' requires a {} asset (got {})",
+                expected_kind.as_str(),
+                asset_kind_str
+            )));
+        }
+
+        let next_num: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(take_number) + 1, 1)
+             FROM takes WHERE shot_id = ?1 AND modality = ?2",
+            params![shot_id, modality],
+            |r| r.get(0),
+        )?;
+
+        let existing_selected: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM takes WHERE shot_id = ?1 AND modality = ?2 AND is_selected = 1",
+            params![shot_id, modality],
+            |r| r.get(0),
+        )?;
+
+        let will_select = auto_select || existing_selected == 0;
+        if will_select {
+            tx.execute(
+                "UPDATE takes SET is_selected = 0 WHERE shot_id = ?1 AND modality = ?2",
+                params![shot_id, modality],
+            )?;
+        }
+
+        let duration_ms = asset_dur_ms
+            .filter(|&d| d >= 200)
+            .unwrap_or(shot_duration_ms)
+            .clamp(200, 60_000);
+
+        let id = next_id(&tx, "take", now_ms)?;
+        tx.execute(
+            "INSERT INTO takes (
+                id, shot_id, video_id, modality, take_number, asset_id, job_id,
+                is_selected, is_stale, stale_reason, duration_ms, trim_in_ms, trim_out_ms,
+                notes, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, NULL, ?9, 0, NULL, ?10, ?11)",
+            params![
+                id,
+                shot_id,
+                video_id,
+                modality,
+                next_num,
+                asset_id,
+                job_id,
+                i64::from(will_select),
+                duration_ms,
+                notes.trim(),
+                now_str,
+            ],
+        )?;
+
+        if will_select {
+            if modality == "video" {
+                tx.execute(
+                    "UPDATE shots SET is_stale = 0, stale_reason = NULL, updated_at_ms = ?2 WHERE id = ?1",
+                    params![shot_id, now_str],
+                )?;
+            }
+            mark_video_assembly_stale(
+                &tx,
+                &video_id,
+                "New take selected — re-assemble master cut (free)",
+                &now_str,
+            )?;
+        }
+
+        let take = load_take(&tx, &id)?;
+        tx.commit()?;
+        Ok(take)
+    }
+
+    /// Lists all Takes belonging to a Video, ordered by shot, modality, and take number.
+    pub fn list_video_takes(&self, video_id: &str) -> Result<Vec<Take>, CoreError> {
+        let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT t.id
+             FROM takes t
+             JOIN shots s ON s.id = t.shot_id
+             WHERE t.video_id = ?1
+             ORDER BY s.shot_number ASC, t.modality ASC, t.take_number ASC",
+        )?;
+        let ids: Vec<String> = stmt
+            .query_map(params![video_id], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            out.push(load_take(&conn, &id)?);
+        }
+        Ok(out)
+    }
+
+    /// Lists all Takes belonging to a single Shot.
+    pub fn list_shot_takes(&self, shot_id: &str) -> Result<Vec<Take>, CoreError> {
+        let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT id FROM takes WHERE shot_id = ?1 ORDER BY modality ASC, take_number ASC",
+        )?;
+        let ids: Vec<String> = stmt
+            .query_map(params![shot_id], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            out.push(load_take(&conn, &id)?);
+        }
+        Ok(out)
+    }
+
+    /// Atomically stars a Take as the winning take for its `(shot_id, modality)`.
+    /// Marks ONLY the parent video's assembly stale so all other shots' takes remain fresh.
+    pub fn select_take(&self, take_id: &str) -> Result<Take, CoreError> {
+        let now_str = unix_millis().to_string();
+        let mut conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let (shot_id, video_id, modality): (String, String, String) = tx
+            .query_row(
+                "SELECT shot_id, video_id, modality FROM takes WHERE id = ?1",
+                params![take_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .ok_or_else(|| CoreError::NotFound(format!("take {take_id}")))?;
+
+        tx.execute(
+            "UPDATE takes SET is_selected = 0 WHERE shot_id = ?1 AND modality = ?2",
+            params![shot_id, modality],
+        )?;
+        tx.execute(
+            "UPDATE takes SET is_selected = 1 WHERE id = ?1",
+            params![take_id],
+        )?;
+        mark_video_assembly_stale(
+            &tx,
+            &video_id,
+            "Selected take changed — re-assemble master cut (free)",
+            &now_str,
+        )?;
+
+        let take = load_take(&tx, take_id)?;
+        tx.commit()?;
+        Ok(take)
+    }
+
+    /// Updates trim in/out markers or director notes on a Take, marking only the video's assembly stale.
+    pub fn update_take_trim(
+        &self,
+        take_id: &str,
+        trim_in_ms: u32,
+        trim_out_ms: Option<u32>,
+        notes: &str,
+    ) -> Result<Take, CoreError> {
+        if let Some(out) = trim_out_ms
+            && out < trim_in_ms.saturating_add(200)
+        {
+            return Err(CoreError::InvalidInput(
+                "trim_out_ms must be at least 200ms after trim_in_ms".to_string(),
+            ));
+        }
+
+        let now_str = unix_millis().to_string();
+        let mut conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let (video_id, duration_ms): (String, i64) = tx
+            .query_row(
+                "SELECT video_id, duration_ms FROM takes WHERE id = ?1",
+                params![take_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| CoreError::NotFound(format!("take {take_id}")))?;
+
+        let max_dur = u32::try_from(duration_ms.max(200)).unwrap_or(60_000);
+        let safe_in = trim_in_ms.min(max_dur.saturating_sub(200));
+        let safe_out = trim_out_ms.map(|o| o.clamp(safe_in.saturating_add(200), max_dur));
+
+        tx.execute(
+            "UPDATE takes SET trim_in_ms = ?2, trim_out_ms = ?3, notes = ?4 WHERE id = ?1",
+            params![
+                take_id,
+                i64::from(safe_in),
+                safe_out.map(i64::from),
+                notes.trim(),
+            ],
+        )?;
+        mark_video_assembly_stale(
+            &tx,
+            &video_id,
+            "Take trim adjusted — re-assemble master cut (free)",
+            &now_str,
+        )?;
+
+        let take = load_take(&tx, take_id)?;
+        tx.commit()?;
+        Ok(take)
+    }
+
+    /// Loads or initializes the Screening Room `AssemblyConfig` for a Video.
+    pub fn get_or_create_assembly(&self, video_id: &str) -> Result<AssemblyConfig, CoreError> {
+        let now_ms = unix_millis();
+        let now_str = now_ms.to_string();
+        let mut conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let video_exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM videos WHERE id = ?1",
+                params![video_id],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !video_exists {
+            return Err(CoreError::NotFound(format!("video {video_id}")));
+        }
+
+        let existing_id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM assemblies WHERE video_id = ?1",
+                params![video_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        if existing_id.is_none() {
+            let id = next_id(&tx, "asm", now_ms)?;
+            tx.execute(
+                "INSERT INTO assemblies (id, video_id, updated_at_ms) VALUES (?1, ?2, ?3)",
+                params![id, video_id, now_str],
+            )?;
+        }
+
+        let cfg = load_assembly(&tx, video_id)?;
+        tx.commit()?;
+        Ok(cfg)
+    }
+
+    /// Updates Screening Room transition settings, audio mix gains, and background music/SFX tracks.
+    pub fn update_assembly(&self, req: UpdateAssemblyRequest) -> Result<AssemblyConfig, CoreError> {
+        let transition_kind = normalize_transition_kind(&req.transition_kind)?;
+        let transition_ms = req.transition_ms.clamp(100, 1500);
+        let dialogue_gain_db = req.dialogue_gain_db.clamp(-40.0, 12.0);
+        let music_gain_db = req.music_gain_db.clamp(-40.0, 12.0);
+        let sfx_gain_db = req.sfx_gain_db.clamp(-40.0, 12.0);
+        let now_ms = unix_millis();
+        let now_str = now_ms.to_string();
+
+        let mut conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let video_exists: bool = tx
+            .query_row(
+                "SELECT 1 FROM videos WHERE id = ?1",
+                params![req.video_id],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !video_exists {
+            return Err(CoreError::NotFound(format!("video {}", req.video_id)));
+        }
+
+        for (label, maybe_asset) in [
+            ("music", req.music_asset_id.as_deref()),
+            ("sfx", req.sfx_asset_id.as_deref()),
+        ] {
+            if let Some(aid) = maybe_asset {
+                let kind: Option<String> = tx
+                    .query_row(
+                        "SELECT kind FROM media_assets WHERE id = ?1",
+                        params![aid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match kind.as_deref() {
+                    Some("audio") => {}
+                    Some(other) => {
+                        return Err(CoreError::InvalidInput(format!(
+                            "{label} track must be an audio asset (got {other})"
+                        )));
+                    }
+                    None => {
+                        return Err(CoreError::NotFound(format!("media asset {aid}")));
+                    }
+                }
+            }
+        }
+
+        let id = next_id(&tx, "asm", now_ms)?;
+        tx.execute(
+            "INSERT INTO assemblies (
+                id, video_id, transition_kind, transition_ms,
+                dialogue_gain_db, music_gain_db, sfx_gain_db,
+                music_asset_id, sfx_asset_id, is_stale, stale_reason, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, 'Mix or transition updated — re-assemble master cut (free)', ?10)
+             ON CONFLICT(video_id) DO UPDATE SET
+                transition_kind = excluded.transition_kind,
+                transition_ms = excluded.transition_ms,
+                dialogue_gain_db = excluded.dialogue_gain_db,
+                music_gain_db = excluded.music_gain_db,
+                sfx_gain_db = excluded.sfx_gain_db,
+                music_asset_id = excluded.music_asset_id,
+                sfx_asset_id = excluded.sfx_asset_id,
+                is_stale = CASE WHEN assemblies.master_asset_id IS NOT NULL THEN 1 ELSE 0 END,
+                stale_reason = CASE WHEN assemblies.master_asset_id IS NOT NULL
+                    THEN 'Mix or transition updated — re-assemble master cut (free)' ELSE NULL END,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                id,
+                req.video_id,
+                transition_kind,
+                i64::from(transition_ms),
+                dialogue_gain_db,
+                music_gain_db,
+                sfx_gain_db,
+                req.music_asset_id,
+                req.sfx_asset_id,
+                now_str,
+            ],
+        )?;
+
+        let cfg = load_assembly(&tx, &req.video_id)?;
+        tx.commit()?;
+        Ok(cfg)
+    }
+
+    /// Generates a new `"video"` or `"speech"` Take for a Shot through the durable
+    /// provider + budget guard pipeline, using the shot's storyboard still, locked
+    /// Cast/Location references, and Effective Creative Direction.
+    pub async fn generate_shot_take(
+        &self,
+        secrets: &SecretStore,
+        shot_id: &str,
+        modality: &str,
+        confirm_paid: bool,
+    ) -> Result<GeneratedTakeResult, CoreError> {
+        let gen_modality = match modality {
+            "video" => Modality::Video,
+            "speech" => Modality::Speech,
+            other => {
+                return Err(CoreError::InvalidInput(format!(
+                    "generate_shot_take supports 'video' or 'speech' (got '{other}')"
+                )));
+            }
+        };
+
+        let (shot, project_id, base_prompt, neg_prompt, mut ref_asset_ids) = {
+            let (pid, prompt, neg, refs) = self.build_shot_generation_context(shot_id)?;
+            let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+            let shot = crate::production::load_shot(&conn, shot_id)?;
+            (shot, pid, prompt, neg, refs)
+        };
+
+        let (prompt, duration_secs, target_kind) = match gen_modality {
+            Modality::Video => {
+                // Anchor video motion generation on the shot's storyboard still first!
+                if let Some(ref still_id) = shot.still_asset_id
+                    && !ref_asset_ids.contains(still_id)
+                {
+                    ref_asset_ids.insert(0, still_id.clone());
+                    ref_asset_ids.truncate(6);
+                }
+                let secs = ((shot.duration_ms as f32) / 1000.0).clamp(1.0, 10.0);
+                (base_prompt, Some(secs), "shot_take_video")
+            }
+            Modality::Speech => {
+                let line = if !shot.dialogue_line.trim().is_empty() {
+                    if shot.dialogue_speaker.trim().is_empty() {
+                        shot.dialogue_line.clone()
+                    } else {
+                        format!(
+                            "Spoken by {}: {}",
+                            shot.dialogue_speaker.trim(),
+                            shot.dialogue_line.trim()
+                        )
+                    }
+                } else {
+                    format!("Narration for {}: {}", shot.title, shot.description)
+                };
+                let secs = ((shot.duration_ms as f32) / 1000.0).clamp(1.0, 15.0);
+                ref_asset_ids.clear();
+                (line, Some(secs), "shot_take_speech")
+            }
+            _ => unreachable!(),
+        };
+
+        let palette = ["#0ea5e9", "#f59e0b", "#8b5cf6", "#10b981", "#ec4899"];
+        let color = palette[(shot.shot_number as usize) % palette.len()].to_string();
+
+        let job_result = self
+            .run_generation_job(
+                secrets,
+                SubmitJobRequest {
+                    project_id: Some(project_id),
+                    target_kind: target_kind.to_string(),
+                    target_id: Some(shot.id.clone()),
+                    modality: gen_modality,
+                    prompt,
+                    negative_prompt: neg_prompt,
+                    reference_asset_ids: ref_asset_ids,
+                    provider_override: None,
+                    model_override: None,
+                    duration_secs,
+                    color_hex: Some(color),
+                    confirm_paid,
+                },
+            )
+            .await?;
+
+        let asset = job_result.output_asset.as_ref().ok_or_else(|| {
+            CoreError::Provider(
+                job_result
+                    .job
+                    .error_message
+                    .clone()
+                    .unwrap_or_else(|| "take generation produced no media asset".to_string()),
+            )
+        })?;
+
+        let take = self.create_take(
+            &shot.id,
+            modality,
+            &asset.id,
+            Some(&job_result.job.id),
+            &format!("Generated via {}", job_result.job.model_id),
+            true,
+        )?;
+
+        Ok(GeneratedTakeResult { take, job_result })
+    }
+
+    /// Generates a `"music"` or `"sfx"` audio track and attaches it directly to the Video's Assembly.
+    pub async fn generate_video_audio_track(
+        &self,
+        secrets: &SecretStore,
+        video_id: &str,
+        modality: &str,
+        prompt: &str,
+        confirm_paid: bool,
+    ) -> Result<(AssemblyConfig, GenerationJobResult), CoreError> {
+        let gen_modality = match modality {
+            "music" => Modality::Music,
+            "sfx" => Modality::Sfx,
+            other => {
+                return Err(CoreError::InvalidInput(format!(
+                    "generate_video_audio_track supports 'music' or 'sfx' (got '{other}')"
+                )));
+            }
+        };
+
+        let detail = self.get_video_detail(video_id)?;
+        let current_asm = self.get_or_create_assembly(video_id)?;
+        let eff =
+            self.get_effective_direction(&detail.video.project_id, Some(video_id), None, None)?;
+
+        let clean_prompt = if prompt.trim().is_empty() {
+            if !eff.audio_mood.is_empty() {
+                format!(
+                    "{} track for '{}': {}",
+                    modality, detail.video.title, eff.audio_mood
+                )
+            } else {
+                format!("Cinematic {} bed for '{}'", modality, detail.video.title)
+            }
+        } else {
+            prompt.trim().to_string()
+        };
+
+        let total_ms: u64 = detail
+            .shots
+            .iter()
+            .map(|s| u64::from(s.duration_ms))
+            .sum::<u64>()
+            .max(2000);
+        let dur_secs = ((total_ms as f32) / 1000.0).clamp(2.0, 20.0);
+
+        let job_result = self
+            .run_generation_job(
+                secrets,
+                SubmitJobRequest {
+                    project_id: Some(detail.video.project_id),
+                    target_kind: format!("assembly_{modality}"),
+                    target_id: Some(video_id.to_string()),
+                    modality: gen_modality,
+                    prompt: clean_prompt,
+                    negative_prompt: None,
+                    reference_asset_ids: Vec::new(),
+                    provider_override: None,
+                    model_override: None,
+                    duration_secs: Some(dur_secs),
+                    color_hex: None,
+                    confirm_paid,
+                },
+            )
+            .await?;
+
+        let asset = job_result.output_asset.as_ref().ok_or_else(|| {
+            CoreError::Provider(
+                job_result
+                    .job
+                    .error_message
+                    .clone()
+                    .unwrap_or_else(|| "audio track generation produced no asset".to_string()),
+            )
+        })?;
+
+        let updated = self.update_assembly(UpdateAssemblyRequest {
+            video_id: video_id.to_string(),
+            transition_kind: current_asm.transition_kind,
+            transition_ms: current_asm.transition_ms,
+            dialogue_gain_db: current_asm.dialogue_gain_db,
+            music_gain_db: current_asm.music_gain_db,
+            sfx_gain_db: current_asm.sfx_gain_db,
+            music_asset_id: if modality == "music" {
+                Some(asset.id.clone())
+            } else {
+                current_asm.music_asset_id
+            },
+            sfx_asset_id: if modality == "sfx" {
+                Some(asset.id.clone())
+            } else {
+                current_asm.sfx_asset_id
+            },
+        })?;
+
+        Ok((updated, job_result))
+    }
+}
+
+/// Marks a video's assembly stale if it already has a master export.
+pub(crate) fn mark_video_assembly_stale(
+    conn: &Connection,
+    video_id: &str,
+    reason: &str,
+    now_str: &str,
+) -> Result<(), CoreError> {
+    conn.execute(
+        "UPDATE assemblies
+         SET is_stale = 1, stale_reason = ?2, updated_at_ms = ?3
+         WHERE video_id = ?1 AND master_asset_id IS NOT NULL",
+        params![video_id, reason, now_str],
+    )?;
+    Ok(())
+}
+
+/// Marks ONLY a specific shot's existing takes + its parent video's assembly stale.
+pub(crate) fn mark_shot_downstream_stale(
+    conn: &Connection,
+    shot_id: &str,
+    video_id: &str,
+    reason: &str,
+    now_str: &str,
+) -> Result<(), CoreError> {
+    conn.execute(
+        "UPDATE takes SET is_stale = 1, stale_reason = ?2 WHERE shot_id = ?1",
+        params![shot_id, reason],
+    )?;
+    mark_video_assembly_stale(conn, video_id, reason, now_str)?;
+    Ok(())
+}
+
+pub(crate) fn load_take(conn: &Connection, take_id: &str) -> Result<Take, CoreError> {
+    struct RawTake {
+        id: String,
+        shot_id: String,
+        video_id: String,
+        modality: String,
+        take_number: i64,
+        asset_id: String,
+        blob_sha256: String,
+        thumbnail_sha256: Option<String>,
+        mime_type: String,
+        job_id: Option<String>,
+        is_selected: i64,
+        is_stale: i64,
+        stale_reason: Option<String>,
+        duration_ms: i64,
+        trim_in_ms: i64,
+        trim_out_ms: Option<i64>,
+        notes: String,
+        created_at_ms: String,
+    }
+
+    let raw = conn
+        .query_row(
+            "SELECT t.id, t.shot_id, t.video_id, t.modality, t.take_number, t.asset_id,
+                    m.blob_sha256, m.thumbnail_sha256, m.mime_type, t.job_id,
+                    t.is_selected, t.is_stale, t.stale_reason, t.duration_ms,
+                    t.trim_in_ms, t.trim_out_ms, t.notes, t.created_at_ms
+             FROM takes t
+             JOIN media_assets m ON m.id = t.asset_id
+             WHERE t.id = ?1",
+            params![take_id],
+            |r| {
+                Ok(RawTake {
+                    id: r.get(0)?,
+                    shot_id: r.get(1)?,
+                    video_id: r.get(2)?,
+                    modality: r.get(3)?,
+                    take_number: r.get(4)?,
+                    asset_id: r.get(5)?,
+                    blob_sha256: r.get(6)?,
+                    thumbnail_sha256: r.get(7)?,
+                    mime_type: r.get(8)?,
+                    job_id: r.get(9)?,
+                    is_selected: r.get(10)?,
+                    is_stale: r.get(11)?,
+                    stale_reason: r.get(12)?,
+                    duration_ms: r.get(13)?,
+                    trim_in_ms: r.get(14)?,
+                    trim_out_ms: r.get(15)?,
+                    notes: r.get(16)?,
+                    created_at_ms: r.get(17)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| CoreError::NotFound(format!("take {take_id}")))?;
+
+    Ok(Take {
+        id: raw.id,
+        shot_id: raw.shot_id,
+        video_id: raw.video_id,
+        modality: raw.modality,
+        take_number: u32::try_from(raw.take_number.max(1)).unwrap_or(1),
+        asset_id: raw.asset_id,
+        blob_sha256: raw.blob_sha256,
+        thumbnail_sha256: raw.thumbnail_sha256,
+        mime_type: raw.mime_type,
+        job_id: raw.job_id,
+        is_selected: raw.is_selected != 0,
+        is_stale: raw.is_stale != 0,
+        stale_reason: raw.stale_reason,
+        duration_ms: u32::try_from(raw.duration_ms.max(200)).unwrap_or(2500),
+        trim_in_ms: u32::try_from(raw.trim_in_ms.max(0)).unwrap_or(0),
+        trim_out_ms: raw.trim_out_ms.and_then(|v| u32::try_from(v).ok()),
+        notes: raw.notes,
+        created_at_ms: raw.created_at_ms,
+    })
+}
+
+pub(crate) fn load_assembly(
+    conn: &Connection,
+    video_id: &str,
+) -> Result<AssemblyConfig, CoreError> {
+    struct RawAsm {
+        id: String,
+        video_id: String,
+        transition_kind: String,
+        transition_ms: i64,
+        dialogue_gain_db: f64,
+        music_gain_db: f64,
+        sfx_gain_db: f64,
+        music_asset_id: Option<String>,
+        music_blob_sha256: Option<String>,
+        sfx_asset_id: Option<String>,
+        sfx_blob_sha256: Option<String>,
+        master_asset_id: Option<String>,
+        master_blob_sha256: Option<String>,
+        is_stale: i64,
+        stale_reason: Option<String>,
+        updated_at_ms: String,
+    }
+
+    let raw = conn
+        .query_row(
+            "SELECT a.id, a.video_id, a.transition_kind, a.transition_ms,
+                    a.dialogue_gain_db, a.music_gain_db, a.sfx_gain_db,
+                    a.music_asset_id, mm.blob_sha256,
+                    a.sfx_asset_id, ms.blob_sha256,
+                    a.master_asset_id, mv.blob_sha256,
+                    a.is_stale, a.stale_reason, a.updated_at_ms
+             FROM assemblies a
+             LEFT JOIN media_assets mm ON mm.id = a.music_asset_id
+             LEFT JOIN media_assets ms ON ms.id = a.sfx_asset_id
+             LEFT JOIN media_assets mv ON mv.id = a.master_asset_id
+             WHERE a.video_id = ?1",
+            params![video_id],
+            |r| {
+                Ok(RawAsm {
+                    id: r.get(0)?,
+                    video_id: r.get(1)?,
+                    transition_kind: r.get(2)?,
+                    transition_ms: r.get(3)?,
+                    dialogue_gain_db: r.get(4)?,
+                    music_gain_db: r.get(5)?,
+                    sfx_gain_db: r.get(6)?,
+                    music_asset_id: r.get(7)?,
+                    music_blob_sha256: r.get(8)?,
+                    sfx_asset_id: r.get(9)?,
+                    sfx_blob_sha256: r.get(10)?,
+                    master_asset_id: r.get(11)?,
+                    master_blob_sha256: r.get(12)?,
+                    is_stale: r.get(13)?,
+                    stale_reason: r.get(14)?,
+                    updated_at_ms: r.get(15)?,
+                })
+            },
+        )
+        .optional()?
+        .ok_or_else(|| CoreError::NotFound(format!("assembly for video {video_id}")))?;
+
+    Ok(AssemblyConfig {
+        id: raw.id,
+        video_id: raw.video_id,
+        transition_kind: raw.transition_kind,
+        transition_ms: u32::try_from(raw.transition_ms.clamp(100, 1500)).unwrap_or(300),
+        dialogue_gain_db: raw.dialogue_gain_db,
+        music_gain_db: raw.music_gain_db,
+        sfx_gain_db: raw.sfx_gain_db,
+        music_asset_id: raw.music_asset_id,
+        music_blob_sha256: raw.music_blob_sha256,
+        sfx_asset_id: raw.sfx_asset_id,
+        sfx_blob_sha256: raw.sfx_blob_sha256,
+        master_asset_id: raw.master_asset_id,
+        master_blob_sha256: raw.master_blob_sha256,
+        is_stale: raw.is_stale != 0,
+        stale_reason: raw.stale_reason,
+        updated_at_ms: raw.updated_at_ms,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::production::{CreateVideoRequest, UpdateShotRequest};
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn take_selection_and_selective_staleness_never_invalidate_untouched_shots() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = StudioStore::open_in_dir(dir.path()).expect("store");
+        let proj = store
+            .create_project("Selective Staleness")
+            .expect("project");
+
+        let video = store
+            .create_video(CreateVideoRequest {
+                project_id: proj.id.clone(),
+                title: "Ep 1".to_string(),
+                synopsis: String::new(),
+                script_text: "INT. BRIDGE - NIGHT\n\nAmber consoles glow.\n\nMARA\nHold the door.\n\nEXT. AIRLOCK - NIGHT\n\nSteel hatch shudders.".to_string(),
+            })
+            .expect("video");
+        let detail = store
+            .analyze_and_populate_video(&video.id, true)
+            .expect("analyze")
+            .detail;
+        assert!(detail.shots.len() >= 2);
+        let shot1 = &detail.shots[0];
+        let shot2 = &detail.shots[1];
+
+        // Generate 2 video takes for Shot 1 and 1 video take for Shot 2 (Demo $0)
+        let secrets = SecretStore::isolated_file(dir.path().join("secrets.env"));
+        let t1a = store
+            .generate_shot_take(&secrets, &shot1.id, "video", false)
+            .await
+            .expect("shot1 take 1")
+            .take;
+        let t1b = store
+            .generate_shot_take(&secrets, &shot1.id, "video", false)
+            .await
+            .expect("shot1 take 2")
+            .take;
+        let t2a = store
+            .generate_shot_take(&secrets, &shot2.id, "video", false)
+            .await
+            .expect("shot2 take 1")
+            .take;
+
+        assert_eq!(t1a.take_number, 1);
+        assert_eq!(t1b.take_number, 2);
+        assert!(t1b.is_selected);
+
+        // Swap back to Take 1 on Shot 1
+        let swapped = store.select_take(&t1a.id).expect("select take 1");
+        assert!(swapped.is_selected);
+
+        // Assemble master cut so assembly exists and is fresh
+        let (_master, asm) = store
+            .assemble_video_master(&video.id)
+            .expect("assemble master");
+        assert!(!asm.is_stale);
+        assert!(asm.master_asset_id.is_some());
+
+        // Now edit ONLY Shot 1's dialogue -> ONLY Shot 1's takes & assembly go stale; Shot 2 stays fresh!
+        store
+            .update_shot(UpdateShotRequest {
+                shot_id: shot1.id.clone(),
+                title: shot1.title.clone(),
+                description: shot1.description.clone(),
+                dialogue_speaker: "Mara".to_string(),
+                dialogue_line: "Seal the outer hatch immediately!".to_string(),
+                framing: shot1.framing.clone(),
+                camera_movement: shot1.camera_movement.clone(),
+                lens_mm: shot1.lens_mm,
+                lighting_note: shot1.lighting_note.clone(),
+                duration_ms: shot1.duration_ms,
+                linked_element_ids: shot1.linked_element_ids.clone(),
+                linked_collection_ids: shot1.linked_collection_ids.clone(),
+            })
+            .expect("update shot 1");
+
+        let shot1_takes = store.list_shot_takes(&shot1.id).expect("shot1 takes");
+        assert!(shot1_takes.iter().all(|t| t.is_stale));
+        let shot2_takes = store.list_shot_takes(&shot2.id).expect("shot2 takes");
+        assert_eq!(shot2_takes.len(), 1);
+        assert_eq!(shot2_takes[0].id, t2a.id);
+        assert!(
+            !shot2_takes[0].is_stale,
+            "untouched Shot 2 take must NOT be marked stale!"
+        );
+
+        let asm_after = store.get_or_create_assembly(&video.id).expect("assembly");
+        assert!(asm_after.is_stale);
+
+        // Verify Production Guide sees partial takes (2 of 3) + master export, then complete once all shots have takes!
+        let guide = store.get_production_guide(&proj.id).expect("guide");
+        assert!(
+            guide
+                .steps
+                .iter()
+                .any(|s| s.id == "shoot" && s.status != "complete" && s.summary.contains("2/"))
+        );
+        assert!(
+            guide
+                .steps
+                .iter()
+                .any(|s| s.id == "screen" && s.status == "complete")
+        );
+
+        for remaining in detail.shots.iter().skip(2) {
+            store
+                .generate_shot_take(&secrets, &remaining.id, "video", false)
+                .await
+                .expect("remaining shot take");
+        }
+        let guide2 = store.get_production_guide(&proj.id).expect("guide 2");
+        assert!(
+            guide2
+                .steps
+                .iter()
+                .any(|s| s.id == "shoot" && s.status == "complete")
+        );
+    }
+}

@@ -19,8 +19,12 @@ pub mod project;
 pub mod providers;
 pub mod secrets;
 pub mod storage;
+pub mod takes;
 
-pub use assembly::{AnimaticShotInput, compile_animatic_mp4, validate_animatic_plan};
+pub use assembly::{
+    AnimaticShotInput, MasterAssemblyPlan, MasterShotInput, compile_animatic_mp4,
+    compile_master_mp4, validate_animatic_plan,
+};
 pub use cas::{
     BlobSlice, CasStore, ParsedRange, StoredBlob, parse_byte_range, parse_byte_range_rfc9110,
     read_blob_range, validate_sha256,
@@ -55,6 +59,7 @@ pub use providers::{
 };
 pub use secrets::{SECRETS_FILE_ENV, SecretStatus, SecretStore};
 pub use storage::{DATA_DIR_ENV, StudioStore};
+pub use takes::{AssemblyConfig, GeneratedTakeResult, Take, UpdateAssemblyRequest};
 
 /// Returns the crate version string.
 pub const fn version() -> &'static str {

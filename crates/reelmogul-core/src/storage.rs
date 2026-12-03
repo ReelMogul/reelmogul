@@ -18,7 +18,7 @@ use crate::project::{MediaAsset, PingInfo, Project, StudioSettings};
 /// Environment variable overriding the studio storage root directory.
 pub const DATA_DIR_ENV: &str = "REELMOGUL_DATA_DIR";
 
-const SCHEMA_VERSION: i32 = 5;
+const SCHEMA_VERSION: i32 = 6;
 
 /// Thread-safe native studio metadata store backed by SQLite (WAL + FULL sync)
 /// and a SHA-256 content-addressable blob store.
@@ -851,6 +851,50 @@ fn migrate(conn: &mut Connection) -> Result<(), CoreError> {
              CREATE INDEX IF NOT EXISTS idx_shots_scene ON shots(scene_id, shot_number);
 
              PRAGMA user_version = 5;",
+        )?;
+    }
+
+    if current < 6 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS takes (
+                 id TEXT PRIMARY KEY,
+                 shot_id TEXT NOT NULL REFERENCES shots(id) ON DELETE CASCADE,
+                 video_id TEXT NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+                 modality TEXT NOT NULL,
+                 take_number INTEGER NOT NULL,
+                 asset_id TEXT NOT NULL REFERENCES media_assets(id) ON DELETE CASCADE,
+                 job_id TEXT REFERENCES generation_jobs(id) ON DELETE SET NULL,
+                 is_selected INTEGER NOT NULL DEFAULT 0,
+                 is_stale INTEGER NOT NULL DEFAULT 0,
+                 stale_reason TEXT,
+                 duration_ms INTEGER NOT NULL DEFAULT 2500,
+                 trim_in_ms INTEGER NOT NULL DEFAULT 0,
+                 trim_out_ms INTEGER,
+                 notes TEXT NOT NULL DEFAULT '',
+                 created_at_ms TEXT NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS assemblies (
+                 id TEXT PRIMARY KEY,
+                 video_id TEXT NOT NULL UNIQUE REFERENCES videos(id) ON DELETE CASCADE,
+                 transition_kind TEXT NOT NULL DEFAULT 'cut',
+                 transition_ms INTEGER NOT NULL DEFAULT 300,
+                 dialogue_gain_db REAL NOT NULL DEFAULT 0.0,
+                 music_gain_db REAL NOT NULL DEFAULT -14.0,
+                 sfx_gain_db REAL NOT NULL DEFAULT -8.0,
+                 music_asset_id TEXT REFERENCES media_assets(id) ON DELETE SET NULL,
+                 sfx_asset_id TEXT REFERENCES media_assets(id) ON DELETE SET NULL,
+                 master_asset_id TEXT REFERENCES media_assets(id) ON DELETE SET NULL,
+                 is_stale INTEGER NOT NULL DEFAULT 0,
+                 stale_reason TEXT,
+                 updated_at_ms TEXT NOT NULL
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_takes_shot ON takes(shot_id, modality, take_number);
+             CREATE INDEX IF NOT EXISTS idx_takes_video ON takes(video_id, is_selected);
+             CREATE INDEX IF NOT EXISTS idx_assemblies_video ON assemblies(video_id);
+
+             PRAGMA user_version = 6;",
         )?;
     }
 
