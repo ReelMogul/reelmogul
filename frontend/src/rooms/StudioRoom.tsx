@@ -12,7 +12,7 @@ import {
   Upload,
 } from "lucide-react";
 import { type ChangeEvent, type FormEvent, useRef, useState } from "react";
-import type { MediaAsset, PingInfo, Project } from "../bindings";
+import type { MediaAsset, PingInfo, Project } from "../api/types";
 import { MediaTheater } from "../components/MediaTheater";
 import { blobMediaUrl, fileToBase64, formatDuration } from "../lib/mediaUrl";
 

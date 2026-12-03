@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 import { Film, Image as ImageIcon, Music } from "lucide-react";
-import type { MediaAsset } from "../bindings";
+import type { MediaAsset } from "../api/types";
 import { blobMediaUrl, formatBytes, formatDuration } from "../lib/mediaUrl";
 
 interface MediaTheaterProps {

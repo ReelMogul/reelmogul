@@ -43,11 +43,11 @@ def main() -> int:
     print("\n=== Building Frontend Bundle (Production) ===", flush=True)
     run([NPM, "run", "build"], cwd=FRONTEND_DIR, env={"VITE_ENABLE_WDIO": ""})
 
-    # Build Tier 2 Rust test harness
-    print("\n=== Building Tier 2 Test Harness ===", flush=True)
-    run(["cargo", "build", "-p", "reelmogul-test-harness"], cwd=REPO_ROOT)
+    # Build unified reelmogul-server binary for Tier 2 Playwright E2E
+    print("\n=== Building Tier 2 Server (reelmogul-server) ===", flush=True)
+    run(["cargo", "build", "-p", "reelmogul-server"], cwd=REPO_ROOT)
 
-    # Tier 2: Playwright Headless Chromium + real Rust Axum harness
+    # Tier 2: Playwright Headless Chromium + real reelmogul-server
     print("\n=== Tier 2: Playwright Headless Chromium E2E ===", flush=True)
     run([NPM, "run", "test:e2e:browser"], cwd=FRONTEND_DIR)
 

@@ -15,7 +15,7 @@ import {
   Sun,
   Tv,
 } from "lucide-react";
-import type { PingInfo, Project } from "../bindings";
+import type { PingInfo, Project } from "../api/types";
 import { ROOM_SECTIONS, ROOMS, type RoomId } from "../lib/rooms";
 
 interface SidebarProps {

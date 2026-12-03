@@ -2,13 +2,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import {
-  commands,
-  type MediaAsset,
-  type PingInfo,
-  type Project,
-  type StudioSettings,
-} from "./bindings";
+import { api } from "./api/client";
+import type {
+  MediaAsset,
+  PingInfo,
+  Project,
+  StudioSettings,
+} from "./api/types";
 import { Sidebar } from "./components/Sidebar";
 import { WelcomeModal } from "./components/WelcomeModal";
 import { setMediaBaseUrl } from "./lib/mediaUrl";
@@ -58,10 +58,10 @@ export default function App() {
     try {
       const [pingInfo, projectList, loadedSettings, assetList] =
         await Promise.all([
-          commands.ping(),
-          commands.listProjects(),
-          commands.getSettings(),
-          commands.listMediaAssets(null),
+          api.ping(),
+          api.listProjects(),
+          api.getSettings(),
+          api.listMediaAssets(null),
         ]);
       if (!mountedRef.current || reqId !== requestIdRef.current) return;
       setMediaBaseUrl(pingInfo.media_base_url);
@@ -95,7 +95,7 @@ export default function App() {
   const handleSaveSettings = async (next: StudioSettings) => {
     setError(null);
     try {
-      const saved = await commands.updateSettings(next);
+      const saved = await api.updateSettings(next);
       if (!mountedRef.current) return;
       setSettings(saved);
       setWelcomeOpen(false);
@@ -114,7 +114,7 @@ export default function App() {
     setError(null);
     requestIdRef.current += 1;
     try {
-      const created = await commands.createProject(
+      const created = await api.createProject(
         name,
         description.trim() || null,
       );
@@ -131,7 +131,7 @@ export default function App() {
   const handleGenerateDemoClip = async () => {
     setError(null);
     try {
-      const clip = await commands.createDemoVideo(
+      const clip = await api.createDemoVideo(
         activeProjectId,
         "Demo Slate",
         "#f59e0b",
@@ -151,7 +151,7 @@ export default function App() {
   ) => {
     setError(null);
     try {
-      const uploaded = await commands.importMediaBase64(
+      const uploaded = await api.importMediaBase64(
         filename,
         dataBase64,
         activeProjectId,

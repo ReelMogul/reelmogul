@@ -3,7 +3,7 @@
 
 import { Check, Cpu, FolderOpen, KeyRound, Sparkles, Upload } from "lucide-react";
 import { useState } from "react";
-import type { StudioSettings } from "../bindings";
+import type { StudioSettings } from "../api/types";
 
 interface WelcomeModalProps {
   settings: StudioSettings;

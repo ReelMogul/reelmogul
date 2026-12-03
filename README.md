@@ -12,9 +12,9 @@ ReelMogul runs locally without a mandatory account, subscription, or centralized
 reelmogul/
 ├── Cargo.toml                  # Rust workspace
 ├── crates/
-│   ├── reelmogul-core/         # Portable native studio engine (UI-agnostic, SQLite)
-│   ├── reelmogul-desktop/      # Thin Tauri 2 desktop adapter + tauri-specta bindings
-│   └── reelmogul-test-harness/ # Dev/test-only Axum loopback IPC harness for Playwright E2E
+│   ├── reelmogul-core/         # Portable native studio engine (UI-agnostic, SQLite + SHA-256 CAS)
+│   ├── reelmogul-server/       # Unified local HTTP API + Range media server (embedded & standalone)
+│   └── reelmogul-desktop/      # Thin Tauri 2 desktop shell embedding reelmogul-server in-process
 ├── frontend/                   # TypeScript / React / Vite / Tailwind UI + Playwright & WDIO E2E
 ├── scripts/
 │   └── test_all.py             # Unified 3-tier headless test runner
