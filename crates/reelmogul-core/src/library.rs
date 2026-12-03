@@ -309,65 +309,60 @@ impl StudioStore {
         include_attachments: bool,
         kind: Option<ElementKind>,
     ) -> Result<Vec<LibraryElement>, CoreError> {
-        let ids: Vec<String> = {
-            let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
-            let mut out = Vec::new();
-            match (project_id, include_attachments) {
-                (None, _) => {
-                    let mut stmt = conn.prepare(
-                        "SELECT id FROM library_elements
-                         WHERE scope = 'global' AND (?1 IS NULL OR kind = ?1)
-                         ORDER BY rowid DESC",
-                    )?;
-                    let rows = stmt.query_map(params![kind.map(ElementKind::as_str)], |r| {
-                        r.get::<_, String>(0)
-                    })?;
-                    for r in rows {
-                        out.push(r?);
-                    }
-                }
-                (Some(pid), false) => {
-                    let mut stmt = conn.prepare(
-                        "SELECT id FROM library_elements
-                         WHERE project_id = ?1 AND (?2 IS NULL OR kind = ?2)
-                         ORDER BY rowid DESC",
-                    )?;
-                    let rows = stmt
-                        .query_map(params![pid, kind.map(ElementKind::as_str)], |r| {
-                            r.get::<_, String>(0)
-                        })?;
-                    for r in rows {
-                        out.push(r?);
-                    }
-                }
-                (Some(pid), true) => {
-                    let mut stmt = conn.prepare(
-                        "SELECT id FROM library_elements
-                         WHERE (
-                             project_id = ?1
-                             OR id IN (
-                                 SELECT target_id FROM project_attachments
-                                 WHERE project_id = ?1 AND target_type = 'element'
-                             )
-                         )
-                         AND (?2 IS NULL OR kind = ?2)
-                         ORDER BY rowid DESC",
-                    )?;
-                    let rows = stmt
-                        .query_map(params![pid, kind.map(ElementKind::as_str)], |r| {
-                            r.get::<_, String>(0)
-                        })?;
-                    for r in rows {
-                        out.push(r?);
-                    }
+        let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let mut targets: Vec<(String, Option<u32>)> = Vec::new();
+        match (project_id, include_attachments) {
+            (None, _) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id FROM library_elements
+                     WHERE scope = 'global' AND (?1 IS NULL OR kind = ?1)
+                     ORDER BY rowid DESC",
+                )?;
+                let rows = stmt.query_map(params![kind.map(ElementKind::as_str)], |r| {
+                    r.get::<_, String>(0)
+                })?;
+                for r in rows {
+                    targets.push((r?, None));
                 }
             }
-            out
-        };
+            (Some(pid), false) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id FROM library_elements
+                     WHERE project_id = ?1 AND (?2 IS NULL OR kind = ?2)
+                     ORDER BY rowid DESC",
+                )?;
+                let rows = stmt.query_map(params![pid, kind.map(ElementKind::as_str)], |r| {
+                    r.get::<_, String>(0)
+                })?;
+                for r in rows {
+                    targets.push((r?, None));
+                }
+            }
+            (Some(pid), true) => {
+                let mut stmt = conn.prepare(
+                    "SELECT e.id, pa.pinned_revision
+                     FROM library_elements e
+                     LEFT JOIN project_attachments pa
+                       ON pa.project_id = ?1
+                      AND pa.target_type = 'element'
+                      AND pa.target_id = e.id
+                     WHERE (e.project_id = ?1 OR pa.id IS NOT NULL)
+                       AND (?2 IS NULL OR e.kind = ?2)
+                     ORDER BY e.rowid DESC",
+                )?;
+                let rows = stmt.query_map(params![pid, kind.map(ElementKind::as_str)], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
+                })?;
+                for r in rows {
+                    let (id, pinned) = r?;
+                    targets.push((id, pinned.map(|v| u32::try_from(v.max(1)).unwrap_or(1))));
+                }
+            }
+        }
 
-        let mut elements = Vec::with_capacity(ids.len());
-        for id in ids {
-            elements.push(self.get_library_element(&id)?);
+        let mut elements = Vec::with_capacity(targets.len());
+        for (id, pinned_rev) in targets {
+            elements.push(load_library_element(&conn, &id, pinned_rev)?);
         }
         Ok(elements)
     }
@@ -604,6 +599,7 @@ impl StudioStore {
         element_id: &str,
         element_asset_id: &str,
     ) -> Result<LibraryElement, CoreError> {
+        let now_str = unix_millis().to_string();
         {
             let mut conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -635,6 +631,10 @@ impl StudioStore {
                     "element asset {element_asset_id}"
                 )));
             }
+            tx.execute(
+                "UPDATE library_elements SET updated_at_ms = ?2 WHERE id = ?1",
+                params![element_id, now_str],
+            )?;
             tx.commit()?;
         }
         self.get_library_element(element_id)
@@ -680,50 +680,47 @@ impl StudioStore {
         project_id: Option<&str>,
         include_attachments: bool,
     ) -> Result<Vec<Collection>, CoreError> {
-        let ids: Vec<String> = {
-            let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
-            let mut out = Vec::new();
-            match (project_id, include_attachments) {
-                (None, _) => {
-                    let mut stmt = conn.prepare(
-                        "SELECT id FROM collections WHERE scope = 'global' ORDER BY rowid DESC",
-                    )?;
-                    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-                    for r in rows {
-                        out.push(r?);
-                    }
-                }
-                (Some(pid), false) => {
-                    let mut stmt = conn.prepare(
-                        "SELECT id FROM collections WHERE project_id = ?1 ORDER BY rowid DESC",
-                    )?;
-                    let rows = stmt.query_map(params![pid], |r| r.get::<_, String>(0))?;
-                    for r in rows {
-                        out.push(r?);
-                    }
-                }
-                (Some(pid), true) => {
-                    let mut stmt = conn.prepare(
-                        "SELECT id FROM collections
-                         WHERE project_id = ?1
-                            OR id IN (
-                                SELECT target_id FROM project_attachments
-                                WHERE project_id = ?1 AND target_type = 'collection'
-                            )
-                         ORDER BY rowid DESC",
-                    )?;
-                    let rows = stmt.query_map(params![pid], |r| r.get::<_, String>(0))?;
-                    for r in rows {
-                        out.push(r?);
-                    }
+        let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let mut ids = Vec::new();
+        match (project_id, include_attachments) {
+            (None, _) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id FROM collections WHERE scope = 'global' ORDER BY rowid DESC",
+                )?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                for r in rows {
+                    ids.push(r?);
                 }
             }
-            out
-        };
+            (Some(pid), false) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id FROM collections WHERE project_id = ?1 ORDER BY rowid DESC",
+                )?;
+                let rows = stmt.query_map(params![pid], |r| r.get::<_, String>(0))?;
+                for r in rows {
+                    ids.push(r?);
+                }
+            }
+            (Some(pid), true) => {
+                let mut stmt = conn.prepare(
+                    "SELECT id FROM collections
+                     WHERE project_id = ?1
+                        OR id IN (
+                            SELECT target_id FROM project_attachments
+                            WHERE project_id = ?1 AND target_type = 'collection'
+                        )
+                     ORDER BY rowid DESC",
+                )?;
+                let rows = stmt.query_map(params![pid], |r| r.get::<_, String>(0))?;
+                for r in rows {
+                    ids.push(r?);
+                }
+            }
+        }
 
         let mut collections = Vec::with_capacity(ids.len());
         for id in ids {
-            collections.push(self.get_collection(&id)?);
+            collections.push(load_collection(&conn, &id)?);
         }
         Ok(collections)
     }
@@ -731,82 +728,10 @@ impl StudioStore {
     /// Fetches a single Collection with its resolved items and up to 4 mosaic cover SHAs.
     pub fn get_collection(&self, collection_id: &str) -> Result<Collection, CoreError> {
         let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
-        let (id, scope, project_id, name, description, created_at_ms, updated_at_ms): (
-            String,
-            String,
-            Option<String>,
-            String,
-            String,
-            String,
-            String,
-        ) = conn
-            .query_row(
-                "SELECT id, scope, project_id, name, description, created_at_ms, updated_at_ms
-                 FROM collections WHERE id = ?1",
-                params![collection_id],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                    ))
-                },
-            )
-            .optional()?
-            .ok_or_else(|| CoreError::NotFound(format!("collection {collection_id}")))?;
-
-        let mut stmt = conn.prepare(
-            "SELECT id, item_type, item_id, sort_order
-             FROM collection_items WHERE collection_id = ?1 ORDER BY sort_order ASC, rowid ASC",
-        )?;
-        let raw_items: Vec<(String, String, String, i64)> = stmt
-            .query_map(params![collection_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let mut items = Vec::with_capacity(raw_items.len());
-        let mut mosaic_shas = Vec::new();
-        for (item_row_id, item_type, item_id, sort_order) in raw_items {
-            let (display_name, preview_sha256) =
-                resolve_target_preview(&conn, &item_type, &item_id)?;
-            if let Some(ref sha) = preview_sha256
-                && mosaic_shas.len() < 4
-                && !mosaic_shas.contains(sha)
-            {
-                mosaic_shas.push(sha.clone());
-            }
-            items.push(CollectionItem {
-                id: item_row_id,
-                collection_id: id.clone(),
-                item_type,
-                item_id,
-                sort_order: u32::try_from(sort_order.max(0)).unwrap_or(0),
-                display_name,
-                preview_sha256,
-            });
-        }
-
-        let item_count = u32::try_from(items.len()).unwrap_or(u32::MAX);
-        Ok(Collection {
-            id,
-            scope,
-            project_id,
-            name,
-            description,
-            item_count,
-            mosaic_shas,
-            items,
-            created_at_ms,
-            updated_at_ms,
-        })
+        load_collection(&conn, collection_id)
     }
 
-    /// Adds a Media Asset or Library Element to a Collection (idempotent).
+    /// Adds a Media Asset or Library Element to a Collection (idempotent, validated).
     pub fn add_collection_item(
         &self,
         collection_id: &str,
@@ -825,25 +750,29 @@ impl StudioStore {
         let now_ms = unix_millis();
         let now_str = now_ms.to_string();
 
-        {
-            let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
-            let count: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM collection_items WHERE collection_id = ?1",
-                params![collection_id],
-                |r| r.get(0),
-            )?;
-            let id = next_id(&conn, "citem", now_ms)?;
-            conn.execute(
-                "INSERT OR IGNORE INTO collection_items (id, collection_id, item_type, item_id, sort_order, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![id, collection_id, item_type, item_id, count, now_str],
-            )?;
-            conn.execute(
-                "UPDATE collections SET updated_at_ms = ?2 WHERE id = ?1",
-                params![collection_id, now_str],
-            )?;
-        }
-        self.get_collection(collection_id)
+        let mut conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_target_exists(&tx, "collection", collection_id)?;
+        ensure_target_exists(&tx, item_type, item_id)?;
+
+        let next_order: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(sort_order) + 1, 0) FROM collection_items WHERE collection_id = ?1",
+            params![collection_id],
+            |r| r.get(0),
+        )?;
+        let id = next_id(&tx, "citem", now_ms)?;
+        tx.execute(
+            "INSERT INTO collection_items (id, collection_id, item_type, item_id, sort_order, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(collection_id, item_type, item_id) DO NOTHING",
+            params![id, collection_id, item_type, item_id, next_order, now_str],
+        )?;
+        tx.execute(
+            "UPDATE collections SET updated_at_ms = ?2 WHERE id = ?1",
+            params![collection_id, now_str],
+        )?;
+        tx.commit()?;
+        load_collection(&conn, collection_id)
     }
 
     /// Removes an item from a Collection.
@@ -853,15 +782,20 @@ impl StudioStore {
         item_type: &str,
         item_id: &str,
     ) -> Result<Collection, CoreError> {
-        {
-            let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
-            conn.execute(
-                "DELETE FROM collection_items
-                 WHERE collection_id = ?1 AND item_type = ?2 AND item_id = ?3",
-                params![collection_id, item_type, item_id],
-            )?;
-        }
-        self.get_collection(collection_id)
+        let now_str = unix_millis().to_string();
+        let mut conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM collection_items
+             WHERE collection_id = ?1 AND item_type = ?2 AND item_id = ?3",
+            params![collection_id, item_type, item_id],
+        )?;
+        tx.execute(
+            "UPDATE collections SET updated_at_ms = ?2 WHERE id = ?1",
+            params![collection_id, now_str],
+        )?;
+        tx.commit()?;
+        load_collection(&conn, collection_id)
     }
 
     /// **Smart Link & Auto-Pin:** Attaches a Global asset, element, or collection
@@ -886,9 +820,12 @@ impl StudioStore {
         let now_ms = unix_millis();
         let now_str = now_ms.to_string();
 
-        let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let mut conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure_target_exists(&tx, target_type, target_id)?;
+
         let pinned_revision: Option<i64> = if target_type == "element" {
-            let (cur_rev, life): (i64, String) = conn
+            let (cur_rev, life): (i64, String) = tx
                 .query_row(
                     "SELECT current_revision, lifecycle FROM library_elements WHERE id = ?1",
                     params![target_id],
@@ -905,8 +842,8 @@ impl StudioStore {
             None
         };
 
-        let id = next_id(&conn, "att", now_ms)?;
-        conn.execute(
+        let id = next_id(&tx, "att", now_ms)?;
+        tx.execute(
             "INSERT INTO project_attachments (id, project_id, target_type, target_id, pinned_revision, created_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(project_id, target_type, target_id) DO UPDATE SET
@@ -914,16 +851,18 @@ impl StudioStore {
             params![id, project_id, target_type, target_id, pinned_revision, now_str],
         )?;
 
-        let row: (String, Option<i64>, String) = conn.query_row(
+        let row: (String, Option<i64>, String) = tx.query_row(
             "SELECT id, pinned_revision, created_at_ms FROM project_attachments
              WHERE project_id = ?1 AND target_type = ?2 AND target_id = ?3",
             params![project_id, target_type, target_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
 
-        let (target_name, preview_sha256) = resolve_target_preview(&conn, target_type, target_id)?;
+        let resolved_pinned = row.1.map(|v| u32::try_from(v.max(1)).unwrap_or(1));
+        let (target_name, preview_sha256) =
+            resolve_target_preview(&tx, target_type, target_id, resolved_pinned)?;
         let target_kind = if target_type == "element" {
-            conn.query_row(
+            tx.query_row(
                 "SELECT kind FROM library_elements WHERE id = ?1",
                 params![target_id],
                 |r| r.get::<_, String>(0),
@@ -932,13 +871,14 @@ impl StudioStore {
         } else {
             None
         };
+        tx.commit()?;
 
         Ok(ProjectAttachment {
             id: row.0,
             project_id: project_id.to_string(),
             target_type: target_type.to_string(),
             target_id: target_id.to_string(),
-            pinned_revision: row.1.map(|v| u32::try_from(v.max(1)).unwrap_or(1)),
+            pinned_revision: resolved_pinned,
             target_name,
             target_kind,
             preview_sha256,
@@ -964,8 +904,9 @@ impl StudioStore {
 
         let mut out = Vec::with_capacity(raw.len());
         for (id, target_type, target_id, pinned_revision, created_at_ms) in raw {
+            let resolved_pinned = pinned_revision.map(|v| u32::try_from(v.max(1)).unwrap_or(1));
             let (target_name, preview_sha256) =
-                resolve_target_preview(&conn, &target_type, &target_id)?;
+                resolve_target_preview(&conn, &target_type, &target_id, resolved_pinned)?;
             let target_kind = if target_type == "element" {
                 conn.query_row(
                     "SELECT kind FROM library_elements WHERE id = ?1",
@@ -981,7 +922,7 @@ impl StudioStore {
                 project_id: project_id.to_string(),
                 target_type,
                 target_id,
-                pinned_revision: pinned_revision.map(|v| u32::try_from(v.max(1)).unwrap_or(1)),
+                pinned_revision: resolved_pinned,
                 target_name,
                 target_kind,
                 preview_sha256,
@@ -1297,10 +1238,111 @@ fn load_library_element(
     })
 }
 
+fn ensure_target_exists(
+    conn: &Connection,
+    target_type: &str,
+    target_id: &str,
+) -> Result<(), CoreError> {
+    let sql = match target_type {
+        "asset" => "SELECT 1 FROM media_assets WHERE id = ?1",
+        "element" => "SELECT 1 FROM library_elements WHERE id = ?1",
+        "collection" => "SELECT 1 FROM collections WHERE id = ?1",
+        other => {
+            return Err(CoreError::InvalidInput(format!(
+                "unknown target type: {other}"
+            )));
+        }
+    };
+    let exists: Option<i64> = conn
+        .query_row(sql, params![target_id], |r| r.get(0))
+        .optional()?;
+    if exists.is_none() {
+        return Err(CoreError::NotFound(format!("{target_type} {target_id}")));
+    }
+    Ok(())
+}
+
+fn load_collection(conn: &Connection, collection_id: &str) -> Result<Collection, CoreError> {
+    let (id, scope, project_id, name, description, created_at_ms, updated_at_ms): (
+        String,
+        String,
+        Option<String>,
+        String,
+        String,
+        String,
+        String,
+    ) = conn
+        .query_row(
+            "SELECT id, scope, project_id, name, description, created_at_ms, updated_at_ms
+             FROM collections WHERE id = ?1",
+            params![collection_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| CoreError::NotFound(format!("collection {collection_id}")))?;
+
+    let mut stmt = conn.prepare(
+        "SELECT id, item_type, item_id, sort_order
+         FROM collection_items WHERE collection_id = ?1 ORDER BY sort_order ASC, rowid ASC",
+    )?;
+    let raw_items: Vec<(String, String, String, i64)> = stmt
+        .query_map(params![collection_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut items = Vec::with_capacity(raw_items.len());
+    let mut mosaic_shas = Vec::new();
+    for (item_row_id, item_type, item_id, sort_order) in raw_items {
+        let (display_name, preview_sha256) =
+            resolve_target_preview(conn, &item_type, &item_id, None)?;
+        if let Some(ref sha) = preview_sha256
+            && mosaic_shas.len() < 4
+            && !mosaic_shas.contains(sha)
+        {
+            mosaic_shas.push(sha.clone());
+        }
+        items.push(CollectionItem {
+            id: item_row_id,
+            collection_id: id.clone(),
+            item_type,
+            item_id,
+            sort_order: u32::try_from(sort_order.max(0)).unwrap_or(0),
+            display_name,
+            preview_sha256,
+        });
+    }
+
+    let item_count = u32::try_from(items.len()).unwrap_or(u32::MAX);
+    Ok(Collection {
+        id,
+        scope,
+        project_id,
+        name,
+        description,
+        item_count,
+        mosaic_shas,
+        items,
+        created_at_ms,
+        updated_at_ms,
+    })
+}
+
 fn resolve_target_preview(
     conn: &Connection,
     target_type: &str,
     target_id: &str,
+    pinned_revision: Option<u32>,
 ) -> Result<(String, Option<String>), CoreError> {
     match target_type {
         "asset" => {
@@ -1317,15 +1359,30 @@ fn resolve_target_preview(
             })
         }
         "element" => {
-            let found: Option<(String, i64)> = conn
-                .query_row(
-                    "SELECT name, current_revision FROM library_elements WHERE id = ?1",
-                    params![target_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let Some((name, cur_rev)) = found else {
-                return Ok((target_id.to_string(), None));
+            let (name, target_rev): (String, i64) = if let Some(pin) = pinned_revision {
+                let snap: Option<String> = conn
+                    .query_row(
+                        "SELECT name FROM element_revisions WHERE element_id = ?1 AND revision_number = ?2",
+                        params![target_id, i64::from(pin)],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match snap {
+                    Some(n) => (n, i64::from(pin)),
+                    None => return Ok((target_id.to_string(), None)),
+                }
+            } else {
+                let found: Option<(String, i64)> = conn
+                    .query_row(
+                        "SELECT name, current_revision FROM library_elements WHERE id = ?1",
+                        params![target_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                match found {
+                    Some(pair) => pair,
+                    None => return Ok((target_id.to_string(), None)),
+                }
             };
             let sha: Option<String> = conn
                 .query_row(
@@ -1334,7 +1391,7 @@ fn resolve_target_preview(
                      JOIN media_assets m ON m.id = ea.asset_id
                      WHERE ea.element_id = ?1 AND ea.revision_number = ?2
                      ORDER BY ea.is_cover DESC, ea.sort_order ASC LIMIT 1",
-                    params![target_id, cur_rev],
+                    params![target_id, target_rev],
                     |r| r.get(0),
                 )
                 .optional()?;
@@ -1426,7 +1483,7 @@ mod tests {
         assert_eq!(mara_v2.assets.len(), 2); // angles cloned forward!
         assert_eq!(mara_v2.revisions.len(), 2);
 
-        // 5. v1 snapshot remains completely intact and Project stays pinned to v1!
+        // 5. v1 snapshot remains completely intact and Project view returns pinned v1!
         let mara_v1 = store
             .get_library_element_revision(&mara.id, 1)
             .expect("fetch immutable v1");
@@ -1434,6 +1491,26 @@ mod tests {
         assert_eq!(mara_v1.lifecycle, ElementLifecycle::Locked);
         let atts = store.list_project_attachments(&proj.id).expect("atts");
         assert_eq!(atts[0].pinned_revision, Some(1));
+        assert_eq!(atts[0].target_name, "Captain Mara");
+
+        let proj_elems = store
+            .list_library_elements(Some(&proj.id), true, None)
+            .expect("project elements");
+        assert_eq!(proj_elems.len(), 1);
+        assert_eq!(proj_elems[0].current_revision, 1);
+        assert_eq!(proj_elems[0].lifecycle, ElementLifecycle::Locked);
+        assert_eq!(proj_elems[0].name, "Captain Mara");
+
+        assert!(
+            store
+                .attach_to_project(&proj.id, "asset", "missing-id")
+                .is_err()
+        );
+        assert!(
+            store
+                .attach_to_project(&proj.id, "collection", "missing-id")
+                .is_err()
+        );
 
         // 6. Collection mosaic groups Global asset + element and attaches to Project
         let coll = store

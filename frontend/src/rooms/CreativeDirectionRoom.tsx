@@ -17,6 +17,7 @@ import type {
   Project,
   StylePreset,
 } from "../api/types";
+import { authorizeGenerationSpend } from "../lib/confirmSpend";
 import { blobMediaUrl } from "../lib/mediaUrl";
 
 interface CreativeDirectionRoomProps {
@@ -59,6 +60,8 @@ export function CreativeDirectionRoom({
 
   const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
+  const activeProjectIdRef = useRef<string | null>(activeProject?.id ?? null);
+  activeProjectIdRef.current = activeProject?.id ?? null;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -67,6 +70,12 @@ export function CreativeDirectionRoom({
     };
   }, []);
 
+  useEffect(() => {
+    setSampleAsset(null);
+    setNotice(null);
+    setError(null);
+  }, [activeProject?.id]);
+
   const loadData = useCallback(async () => {
     const seq = ++loadSeqRef.current;
     try {
@@ -74,7 +83,10 @@ export function CreativeDirectionRoom({
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
       setPresets(presetList);
 
-      if (!activeProject) return;
+      if (!activeProject) {
+        setEffective(null);
+        return;
+      }
       const [dir, eff, bible] = await Promise.all([
         api.getCreativeDirection(activeProject.id, "project", activeProject.id),
         api.getEffectiveDirection(activeProject.id),
@@ -137,14 +149,16 @@ export function CreativeDirectionRoom({
 
   const handleSaveDirection = async () => {
     if (!activeProject || saving) return;
+    const targetProjectId = activeProject.id;
+    const targetProjectName = activeProject.name;
     setSaving(true);
     setError(null);
     setNotice(null);
     try {
       await api.upsertCreativeDirection({
-        projectId: activeProject.id,
+        projectId: targetProjectId,
         scopeKind: "project",
-        scopeId: activeProject.id,
+        scopeId: targetProjectId,
         presetId: selectedPresetId,
         visualStyle,
         lighting,
@@ -155,12 +169,14 @@ export function CreativeDirectionRoom({
         audioMood,
         negativePrompt,
       });
-      const eff = await api.getEffectiveDirection(activeProject.id);
-      if (!mountedRef.current) return;
+      const eff = await api.getEffectiveDirection(targetProjectId);
+      if (!mountedRef.current || activeProjectIdRef.current !== targetProjectId)
+        return;
       setEffective(eff);
-      setNotice(`Saved Creative Direction for ${activeProject.name}.`);
+      setNotice(`Saved Creative Direction for ${targetProjectName}.`);
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || activeProjectIdRef.current !== targetProjectId)
+        return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       if (mountedRef.current) setSaving(false);
@@ -169,12 +185,17 @@ export function CreativeDirectionRoom({
 
   const handleGenerateLookDevSample = async () => {
     if (!activeProject || generatingSample) return;
+    const targetProjectId = activeProject.id;
+    const targetProjectName = activeProject.name;
     setGeneratingSample(true);
     setError(null);
     setNotice(null);
     try {
+      const spend = await authorizeGenerationSpend("image", 1, 1.0);
+      if (!spend.authorized) return;
+
       const prompt = [
-        `Cinematic look-dev hero frame for "${activeProject.name}"`,
+        `Cinematic look-dev hero frame for "${targetProjectName}"`,
         visualStyle && `Style: ${visualStyle}`,
         lighting && `Lighting: ${lighting}`,
         colorPalette && `Palette: ${colorPalette}`,
@@ -188,9 +209,9 @@ export function CreativeDirectionRoom({
       )?.swatch_hex;
 
       const res = await api.submitGenerationJob({
-        projectId: activeProject.id,
+        projectId: targetProjectId,
         targetKind: "lookdev_sample",
-        targetId: activeProject.id,
+        targetId: targetProjectId,
         modality: "image",
         prompt,
         negativePrompt: negativePrompt || null,
@@ -199,18 +220,20 @@ export function CreativeDirectionRoom({
         modelOverride: null,
         durationSecs: null,
         colorHex: presetSwatch ?? "#f59e0b",
-        confirmPaid: false,
+        confirmPaid: spend.confirmPaid,
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || activeProjectIdRef.current !== targetProjectId)
+        return;
       if (res.output_asset) {
         setSampleAsset(res.output_asset);
         setNotice("Generated look-development sample frame.");
         await onMediaGenerated();
-      } else if (res.job.status === "failed") {
+      } else {
         setError(res.job.error_message ?? "Look-dev sample generation failed");
       }
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || activeProjectIdRef.current !== targetProjectId)
+        return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       if (mountedRef.current) setGeneratingSample(false);
@@ -220,22 +243,26 @@ export function CreativeDirectionRoom({
   const handleSaveBible = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeProject || saving) return;
+    const targetProjectId = activeProject.id;
+    const targetProjectName = activeProject.name;
     setSaving(true);
     setError(null);
     setNotice(null);
     try {
       await api.upsertProjectBible({
-        projectId: activeProject.id,
+        projectId: targetProjectId,
         logline,
         worldRules,
         characterRelationships: relationships,
         continuityNotes,
         episodeArc,
       });
-      if (!mountedRef.current) return;
-      setNotice(`Saved Project Bible for ${activeProject.name}.`);
+      if (!mountedRef.current || activeProjectIdRef.current !== targetProjectId)
+        return;
+      setNotice(`Saved Project Bible for ${targetProjectName}.`);
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || activeProjectIdRef.current !== targetProjectId)
+        return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       if (mountedRef.current) setSaving(false);
@@ -452,7 +479,7 @@ export function CreativeDirectionRoom({
                       {f.label}
                     </span>
                     <textarea
-                      rows={2}
+                      rows={3}
                       value={f.val}
                       onChange={(e) => f.set(e.target.value)}
                       data-testid={f.testId}

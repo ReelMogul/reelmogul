@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
@@ -352,56 +352,64 @@ impl StudioStore {
         &self,
         req: UpsertCreativeDirectionRequest,
     ) -> Result<CreativeDirection, CoreError> {
-        let scope_id = if req.scope_id.trim().is_empty() {
-            req.project_id.clone()
-        } else {
-            req.scope_id.trim().to_string()
+        let scope_id = match req.scope_kind {
+            DirectionScope::Project => req.project_id.clone(),
+            _ => {
+                let trimmed = req.scope_id.trim();
+                if trimmed.is_empty() {
+                    return Err(CoreError::InvalidInput(format!(
+                        "scope_id is required for {} creative direction",
+                        req.scope_kind.as_str()
+                    )));
+                }
+                trimmed.to_string()
+            }
         };
         let now_ms = unix_millis();
         let now_str = now_ms.to_string();
 
-        {
-            let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
-            let id = next_id(&conn, "dir", now_ms)?;
-            conn.execute(
-                "INSERT INTO creative_directions (
-                    id, project_id, scope_kind, scope_id, preset_id, visual_style, lighting,
-                    color_palette, camera_grammar, lens_language, pacing, audio_mood,
-                    negative_prompt, revision, updated_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1, ?14)
-                 ON CONFLICT(project_id, scope_kind, scope_id) DO UPDATE SET
-                    preset_id = excluded.preset_id,
-                    visual_style = excluded.visual_style,
-                    lighting = excluded.lighting,
-                    color_palette = excluded.color_palette,
-                    camera_grammar = excluded.camera_grammar,
-                    lens_language = excluded.lens_language,
-                    pacing = excluded.pacing,
-                    audio_mood = excluded.audio_mood,
-                    negative_prompt = excluded.negative_prompt,
-                    revision = creative_directions.revision + 1,
-                    updated_at_ms = excluded.updated_at_ms",
-                params![
-                    id,
-                    req.project_id,
-                    req.scope_kind.as_str(),
-                    scope_id,
-                    req.preset_id,
-                    req.visual_style.trim(),
-                    req.lighting.trim(),
-                    req.color_palette.trim(),
-                    req.camera_grammar.trim(),
-                    req.lens_language.trim(),
-                    req.pacing.trim(),
-                    req.audio_mood.trim(),
-                    req.negative_prompt.trim(),
-                    now_str,
-                ],
-            )?;
-        }
-
-        self.get_creative_direction(&req.project_id, req.scope_kind, &scope_id)?
-            .ok_or_else(|| CoreError::NotFound("creative direction".to_string()))
+        let mut conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let id = next_id(&tx, "dir", now_ms)?;
+        tx.execute(
+            "INSERT INTO creative_directions (
+                id, project_id, scope_kind, scope_id, preset_id, visual_style, lighting,
+                color_palette, camera_grammar, lens_language, pacing, audio_mood,
+                negative_prompt, revision, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1, ?14)
+             ON CONFLICT(project_id, scope_kind, scope_id) DO UPDATE SET
+                preset_id = excluded.preset_id,
+                visual_style = excluded.visual_style,
+                lighting = excluded.lighting,
+                color_palette = excluded.color_palette,
+                camera_grammar = excluded.camera_grammar,
+                lens_language = excluded.lens_language,
+                pacing = excluded.pacing,
+                audio_mood = excluded.audio_mood,
+                negative_prompt = excluded.negative_prompt,
+                revision = creative_directions.revision + 1,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                id,
+                req.project_id,
+                req.scope_kind.as_str(),
+                scope_id,
+                req.preset_id,
+                req.visual_style.trim(),
+                req.lighting.trim(),
+                req.color_palette.trim(),
+                req.camera_grammar.trim(),
+                req.lens_language.trim(),
+                req.pacing.trim(),
+                req.audio_mood.trim(),
+                req.negative_prompt.trim(),
+                now_str,
+            ],
+        )?;
+        let saved = query_creative_direction(&tx, &req.project_id, req.scope_kind, &scope_id)?
+            .ok_or_else(|| CoreError::NotFound("creative direction".to_string()))?;
+        tx.commit()?;
+        Ok(saved)
     }
 
     /// Fetches a specific Creative Direction layer if saved.
@@ -412,25 +420,11 @@ impl StudioStore {
         scope_id: &str,
     ) -> Result<Option<CreativeDirection>, CoreError> {
         let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
-        let row = conn
-            .query_row(
-                "SELECT id, project_id, scope_kind, scope_id, preset_id, visual_style, lighting,
-                        color_palette, camera_grammar, lens_language, pacing, audio_mood,
-                        negative_prompt, revision, updated_at_ms
-                 FROM creative_directions
-                 WHERE project_id = ?1 AND scope_kind = ?2 AND scope_id = ?3",
-                params![project_id, scope_kind.as_str(), scope_id],
-                map_direction_row,
-            )
-            .optional()?;
-        match row {
-            Some(Ok(dir)) => Ok(Some(dir)),
-            Some(Err(err)) => Err(err),
-            None => Ok(None),
-        }
+        query_creative_direction(&conn, project_id, scope_kind, scope_id)
     }
 
-    /// Resolves the inherited Effective Direction across Project -> optional Video -> Scene -> Shot.
+    /// Resolves the inherited Effective Direction across Project -> optional Video -> Scene -> Shot
+    /// inside a single consistent SQLite lock.
     pub fn get_effective_direction(
         &self,
         project_id: &str,
@@ -438,24 +432,28 @@ impl StudioStore {
         scene_id: Option<&str>,
         shot_id: Option<&str>,
     ) -> Result<EffectiveDirection, CoreError> {
+        let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
         let mut layers = Vec::new();
         if let Some(d) =
-            self.get_creative_direction(project_id, DirectionScope::Project, project_id)?
+            query_creative_direction(&conn, project_id, DirectionScope::Project, project_id)?
         {
             layers.push(d);
         }
         if let Some(vid) = video_id
-            && let Some(d) = self.get_creative_direction(project_id, DirectionScope::Video, vid)?
+            && let Some(d) =
+                query_creative_direction(&conn, project_id, DirectionScope::Video, vid)?
         {
             layers.push(d);
         }
         if let Some(sid) = scene_id
-            && let Some(d) = self.get_creative_direction(project_id, DirectionScope::Scene, sid)?
+            && let Some(d) =
+                query_creative_direction(&conn, project_id, DirectionScope::Scene, sid)?
         {
             layers.push(d);
         }
         if let Some(shid) = shot_id
-            && let Some(d) = self.get_creative_direction(project_id, DirectionScope::Shot, shid)?
+            && let Some(d) =
+                query_creative_direction(&conn, project_id, DirectionScope::Shot, shid)?
         {
             layers.push(d);
         }
@@ -465,69 +463,98 @@ impl StudioStore {
     /// Reads the Project Bible, returning an empty template if not yet written.
     pub fn get_project_bible(&self, project_id: &str) -> Result<ProjectBible, CoreError> {
         let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
-        let found: Option<ProjectBible> = conn
-            .query_row(
-                "SELECT project_id, logline, world_rules, character_relationships,
-                        continuity_notes, episode_arc, updated_at_ms
-                 FROM project_bibles WHERE project_id = ?1",
-                params![project_id],
-                |r| {
-                    Ok(ProjectBible {
-                        project_id: r.get(0)?,
-                        logline: r.get(1)?,
-                        world_rules: r.get(2)?,
-                        character_relationships: r.get(3)?,
-                        continuity_notes: r.get(4)?,
-                        episode_arc: r.get(5)?,
-                        updated_at_ms: r.get(6)?,
-                    })
-                },
-            )
-            .optional()?;
-        Ok(found.unwrap_or_else(|| ProjectBible {
-            project_id: project_id.to_string(),
-            logline: String::new(),
-            world_rules: String::new(),
-            character_relationships: String::new(),
-            continuity_notes: String::new(),
-            episode_arc: String::new(),
-            updated_at_ms: String::new(),
-        }))
+        query_project_bible(&conn, project_id)
     }
 
-    /// Saves or updates the Project Bible.
+    /// Saves or updates the Project Bible atomically.
     pub fn upsert_project_bible(
         &self,
         req: UpsertProjectBibleRequest,
     ) -> Result<ProjectBible, CoreError> {
         let now_str = unix_millis().to_string();
-        {
-            let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
-            conn.execute(
-                "INSERT INTO project_bibles (
-                    project_id, logline, world_rules, character_relationships,
-                    continuity_notes, episode_arc, updated_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(project_id) DO UPDATE SET
-                    logline = excluded.logline,
-                    world_rules = excluded.world_rules,
-                    character_relationships = excluded.character_relationships,
-                    continuity_notes = excluded.continuity_notes,
-                    episode_arc = excluded.episode_arc,
-                    updated_at_ms = excluded.updated_at_ms",
-                params![
-                    req.project_id,
-                    req.logline.trim(),
-                    req.world_rules.trim(),
-                    req.character_relationships.trim(),
-                    req.continuity_notes.trim(),
-                    req.episode_arc.trim(),
-                    now_str,
-                ],
-            )?;
-        }
-        self.get_project_bible(&req.project_id)
+        let mut conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO project_bibles (
+                project_id, logline, world_rules, character_relationships,
+                continuity_notes, episode_arc, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(project_id) DO UPDATE SET
+                logline = excluded.logline,
+                world_rules = excluded.world_rules,
+                character_relationships = excluded.character_relationships,
+                continuity_notes = excluded.continuity_notes,
+                episode_arc = excluded.episode_arc,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                req.project_id,
+                req.logline.trim(),
+                req.world_rules.trim(),
+                req.character_relationships.trim(),
+                req.continuity_notes.trim(),
+                req.episode_arc.trim(),
+                now_str,
+            ],
+        )?;
+        let saved = query_project_bible(&tx, &req.project_id)?;
+        tx.commit()?;
+        Ok(saved)
     }
+}
+
+fn query_creative_direction(
+    conn: &Connection,
+    project_id: &str,
+    scope_kind: DirectionScope,
+    scope_id: &str,
+) -> Result<Option<CreativeDirection>, CoreError> {
+    let row = conn
+        .query_row(
+            "SELECT id, project_id, scope_kind, scope_id, preset_id, visual_style, lighting,
+                    color_palette, camera_grammar, lens_language, pacing, audio_mood,
+                    negative_prompt, revision, updated_at_ms
+             FROM creative_directions
+             WHERE project_id = ?1 AND scope_kind = ?2 AND scope_id = ?3",
+            params![project_id, scope_kind.as_str(), scope_id],
+            map_direction_row,
+        )
+        .optional()?;
+    match row {
+        Some(Ok(dir)) => Ok(Some(dir)),
+        Some(Err(err)) => Err(err),
+        None => Ok(None),
+    }
+}
+
+fn query_project_bible(conn: &Connection, project_id: &str) -> Result<ProjectBible, CoreError> {
+    let found: Option<ProjectBible> = conn
+        .query_row(
+            "SELECT project_id, logline, world_rules, character_relationships,
+                    continuity_notes, episode_arc, updated_at_ms
+             FROM project_bibles WHERE project_id = ?1",
+            params![project_id],
+            |r| {
+                Ok(ProjectBible {
+                    project_id: r.get(0)?,
+                    logline: r.get(1)?,
+                    world_rules: r.get(2)?,
+                    character_relationships: r.get(3)?,
+                    continuity_notes: r.get(4)?,
+                    episode_arc: r.get(5)?,
+                    updated_at_ms: r.get(6)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(found.unwrap_or_else(|| ProjectBible {
+        project_id: project_id.to_string(),
+        logline: String::new(),
+        world_rules: String::new(),
+        character_relationships: String::new(),
+        continuity_notes: String::new(),
+        episode_arc: String::new(),
+        updated_at_ms: String::new(),
+    }))
 }
 
 fn map_direction_row(

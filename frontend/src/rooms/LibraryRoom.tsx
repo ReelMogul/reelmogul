@@ -32,6 +32,7 @@ import type {
   Project,
   ProjectAttachment,
 } from "../api/types";
+import { authorizeGenerationSpend } from "../lib/confirmSpend";
 import { blobMediaUrl, fileToBase64 } from "../lib/mediaUrl";
 
 interface LibraryRoomProps {
@@ -99,6 +100,7 @@ export function LibraryRoom({
   const [angleLabel, setAngleLabel] = useState("Profile");
   const [anglePrompt, setAnglePrompt] = useState("");
   const [generatingAngle, setGeneratingAngle] = useState(false);
+  const [uploadingAngle, setUploadingAngle] = useState(false);
 
   const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
@@ -110,8 +112,19 @@ export function LibraryRoom({
     };
   }, []);
 
+  useEffect(() => {
+    if (!activeProject && scope === "project") {
+      setScope("global");
+    }
+  }, [activeProject, scope]);
+
   const scopedProjectId =
     scope === "project" && activeProject ? activeProject.id : null;
+
+  useEffect(() => {
+    setSelectedElemId(null);
+    setSelectedCollId(null);
+  }, [scopedProjectId]);
 
   const loadLibrary = useCallback(async () => {
     const seq = ++loadSeqRef.current;
@@ -136,6 +149,9 @@ export function LibraryRoom({
     }
   }, [scopedProjectId, activeProject]);
 
+  const loadLibraryRef = useRef(loadLibrary);
+  loadLibraryRef.current = loadLibrary;
+
   useEffect(() => {
     void loadLibrary();
   }, [loadLibrary]);
@@ -150,11 +166,26 @@ export function LibraryRoom({
       setEditName(selectedElement.name);
       setEditDesc(selectedElement.description);
       setEditNotes(selectedElement.prompt_notes);
+    }
+  }, [
+    selectedElement?.id,
+    selectedElement?.current_revision,
+    selectedElement?.updated_at_ms,
+  ]);
+
+  useEffect(() => {
+    if (selectedElement) {
       setAnglePrompt(
         `${selectedElement.name} — ${angleLabel} reference view, ${selectedElement.prompt_notes || selectedElement.description}`.trim(),
       );
     }
-  }, [selectedElement?.id, selectedElement?.current_revision, angleLabel]);
+  }, [
+    selectedElement?.id,
+    selectedElement?.name,
+    selectedElement?.prompt_notes,
+    selectedElement?.description,
+    angleLabel,
+  ]);
 
   const handleUploadMedia = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -176,7 +207,7 @@ export function LibraryRoom({
       );
       if (!mountedRef.current) return;
       setNotice(`Imported "${uploaded.filename}" into ${scope} Library.`);
-      await loadLibrary();
+      await loadLibraryRef.current();
       await onAssetsChanged();
     } catch (err) {
       if (!mountedRef.current) return;
@@ -192,6 +223,8 @@ export function LibraryRoom({
     setError(null);
     setNotice(null);
     try {
+      const spend = await authorizeGenerationSpend("image", 1, 1.0);
+      if (!spend.authorized) return;
       const res = await api.submitGenerationJob({
         projectId: scopedProjectId,
         targetKind: "library_media",
@@ -204,17 +237,19 @@ export function LibraryRoom({
         modelOverride: null,
         durationSecs: null,
         colorHex: null,
-        confirmPaid: false,
+        confirmPaid: spend.confirmPaid,
       });
       if (!mountedRef.current) return;
-      if (res.job.status === "failed") {
-        setError(res.job.error_message ?? "Image generation failed");
-      } else {
+      if (res.output_asset) {
         setNotice(
-          `Generated "${res.output_asset?.filename ?? "image"}" in ${scope} Library.`,
+          `Generated "${res.output_asset.filename}" in ${scope} Library.`,
+        );
+      } else {
+        setError(
+          res.job.error_message ?? "Image generation did not produce an asset",
         );
       }
-      await loadLibrary();
+      await loadLibraryRef.current();
       await onAssetsChanged();
     } catch (err) {
       if (!mountedRef.current) return;
@@ -333,6 +368,8 @@ export function LibraryRoom({
     setError(null);
     setNotice(null);
     try {
+      const spend = await authorizeGenerationSpend("image", 1, 1.0);
+      if (!spend.authorized) return;
       const refIds = selectedElement.assets.slice(0, 3).map((a) => a.asset_id);
       const res = await api.submitGenerationJob({
         projectId: selectedElement.project_id,
@@ -348,8 +385,9 @@ export function LibraryRoom({
         modelOverride: null,
         durationSecs: null,
         colorHex: null,
-        confirmPaid: false,
+        confirmPaid: spend.confirmPaid,
       });
+      if (!mountedRef.current) return;
       if (res.output_asset) {
         await api.addElementAsset(
           selectedElement.id,
@@ -357,15 +395,17 @@ export function LibraryRoom({
           angleLabel || "Reference",
           selectedElement.assets.length === 0,
         );
+        if (!mountedRef.current) return;
         setNotice(
           `Added "${angleLabel}" reference angle to ${selectedElement.name}.`,
         );
-      } else if (res.job.status === "failed") {
+      } else {
         setError(res.job.error_message ?? "Failed to generate angle");
       }
-      await loadLibrary();
+      await loadLibraryRef.current();
       await onAssetsChanged();
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       if (mountedRef.current) setGeneratingAngle(false);
@@ -375,7 +415,12 @@ export function LibraryRoom({
   const handleUploadElementAngle = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = "";
-    if (!file || !selectedElement) return;
+    if (!file || !selectedElement || uploadingAngle) return;
+    if (file.size > MAX_UPLOAD_BYTES) {
+      setError(`File "${file.name}" exceeds the 48 MiB upload limit.`);
+      return;
+    }
+    setUploadingAngle(true);
     setError(null);
     setNotice(null);
     try {
@@ -385,19 +430,24 @@ export function LibraryRoom({
         b64,
         selectedElement.project_id,
       );
+      if (!mountedRef.current) return;
       await api.addElementAsset(
         selectedElement.id,
         uploaded.id,
         angleLabel || "Uploaded",
         selectedElement.assets.length === 0,
       );
+      if (!mountedRef.current) return;
       setNotice(
         `Uploaded "${angleLabel || file.name}" angle to ${selectedElement.name}.`,
       );
-      await loadLibrary();
+      await loadLibraryRef.current();
       await onAssetsChanged();
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (mountedRef.current) setUploadingAngle(false);
     }
   };
 
@@ -405,9 +455,11 @@ export function LibraryRoom({
     setError(null);
     try {
       await api.setElementCover(elementId, elementAssetId);
+      if (!mountedRef.current) return;
       setNotice("Updated primary cover reference.");
-      await loadLibrary();
+      await loadLibraryRef.current();
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
     }
   };
@@ -429,13 +481,15 @@ export function LibraryRoom({
         targetType,
         targetId,
       );
+      if (!mountedRef.current) return;
       setNotice(
         att.pinned_revision != null
           ? `Smart-linked "${label}" to ${activeProject.name} (Auto-Pinned v${att.pinned_revision}).`
           : `Smart-linked "${label}" to ${activeProject.name} (live-tracking draft).`,
       );
-      await loadLibrary();
+      await loadLibraryRef.current();
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
     }
   };
@@ -852,7 +906,7 @@ export function LibraryRoom({
                         "Group character looks, location stills, and inspiration media into one reusable album."}
                     </p>
                   </div>
-                  {activeProject && (
+                  {activeProject && selectedCollection.project_id === null && (
                     <button
                       type="button"
                       data-testid="attach-collection-btn"
@@ -1210,7 +1264,7 @@ export function LibraryRoom({
                         Lock v{selectedElement.current_revision}
                       </button>
                     )}
-                    {activeProject && (
+                    {activeProject && selectedElement.project_id === null && (
                       <button
                         type="button"
                         data-testid="attach-element-btn"

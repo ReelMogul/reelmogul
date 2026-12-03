@@ -512,7 +512,13 @@ impl StudioStore {
             let mut stmt = conn.prepare(
                 "SELECT id, project_id, blob_sha256, thumbnail_sha256, kind, mime_type,
                         filename, byte_size, width, height, duration_ms, source, created_at_ms
-                 FROM media_assets WHERE project_id = ?1 ORDER BY rowid DESC",
+                 FROM media_assets
+                 WHERE project_id = ?1
+                    OR id IN (
+                        SELECT target_id FROM project_attachments
+                        WHERE project_id = ?1 AND target_type = 'asset'
+                    )
+                 ORDER BY rowid DESC",
             )?;
             let rows = stmt.query_map(params![pid], map_media_asset_row)?;
             for r in rows {
@@ -776,8 +782,10 @@ fn migrate(conn: &mut Connection) -> Result<(), CoreError> {
 
              CREATE INDEX IF NOT EXISTS idx_elements_scope ON library_elements(scope, project_id);
              CREATE INDEX IF NOT EXISTS idx_element_assets_rev ON element_assets(element_id, revision_number);
+             CREATE INDEX IF NOT EXISTS idx_element_assets_asset ON element_assets(asset_id);
              CREATE INDEX IF NOT EXISTS idx_collections_scope ON collections(scope, project_id);
              CREATE INDEX IF NOT EXISTS idx_attachments_project ON project_attachments(project_id);
+             CREATE INDEX IF NOT EXISTS idx_attachments_target ON project_attachments(target_type, target_id);
              CREATE INDEX IF NOT EXISTS idx_directions_project ON creative_directions(project_id, scope_kind, scope_id);
 
              PRAGMA user_version = 4;",
