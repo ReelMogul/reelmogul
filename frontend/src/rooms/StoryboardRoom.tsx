@@ -83,6 +83,7 @@ export function StoryboardRoom({
   const [uploadingStill, setUploadingStill] = useState(false);
   const [renderingAnimatic, setRenderingAnimatic] = useState(false);
   const [savingShot, setSavingShot] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -110,9 +111,11 @@ export function StoryboardRoom({
         setSelectedVideoId(null);
         setDetail(null);
         setElements([]);
+        setLoading(false);
         return;
       }
       const seq = ++loadSeqRef.current;
+      setLoading(true);
       try {
         const [vidList, elemList] = await Promise.all([
           api.listVideos(activeProject.id),
@@ -141,6 +144,10 @@ export function StoryboardRoom({
       } catch (err) {
         if (!mountedRef.current || seq !== loadSeqRef.current) return;
         setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (mountedRef.current && seq === loadSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [activeProject, selectedVideoId],
@@ -574,7 +581,14 @@ export function StoryboardRoom({
         </section>
       )}
 
-      {!detail || detail.shots.length === 0 ? (
+      {loading && !detail ? (
+        <div
+          className="rm-card rounded-2xl p-10 text-center text-sm"
+          style={{ color: "var(--rm-text-muted)" }}
+        >
+          Loading storyboard shots...
+        </div>
+      ) : !detail || detail.shots.length === 0 ? (
         <div
           className="rm-card rounded-2xl p-10 text-center text-sm"
           style={{ color: "var(--rm-text-muted)" }}

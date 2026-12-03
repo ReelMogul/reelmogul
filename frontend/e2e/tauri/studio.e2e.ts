@@ -48,6 +48,24 @@ describe("Tier 3: Real Compiled Tauri 2 Binary E2E", () => {
       const videoEl = await $('[data-testid="theater-video"]');
       await videoEl.waitForDisplayed({ timeout: 10_000 });
 
+      // Walk all 8 rooms inside real compiled Tauri 2 WebKitGTK WebView
+      const rooms: Array<[string, string]> = [
+        ["library", "library-room"],
+        ["creative-direction", "creative-direction-room"],
+        ["writers-room", "writers-room"],
+        ["storyboard", "storyboard-room"],
+        ["directors-room", "directors-room"],
+        ["screening-room", "screening-room"],
+        ["production-office", "production-office-room"],
+        ["studio", "studio-room"],
+      ];
+      for (const [roomId, roomTestId] of rooms) {
+        const navBtn = await $(`[data-testid="nav-room-${roomId}"]`);
+        await navBtn.click();
+        const panel = await $(`[data-testid="${roomTestId}"]`);
+        await panel.waitForDisplayed({ timeout: 10_000 });
+      }
+
       await browser.saveScreenshot(
         path.join(ARTIFACTS_DIR, "tier3-tauri-persisted.png"),
       );

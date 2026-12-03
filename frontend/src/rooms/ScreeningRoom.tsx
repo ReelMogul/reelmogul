@@ -95,12 +95,14 @@ export function ScreeningRoom({
   >(null);
   const [exportingArchive, setExportingArchive] = useState(false);
   const [importingArchive, setImportingArchive] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   const importInputRef = useRef<HTMLInputElement | null>(null);
   const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
+  const skipNextNoticeResetRef = useRef(false);
   const activeProjectId = activeProject?.id ?? null;
   const activeProjectIdRef = useRef<string | null>(activeProjectId);
   activeProjectIdRef.current = activeProjectId;
@@ -124,10 +126,12 @@ export function ScreeningRoom({
         setDetail(null);
         setTakes([]);
         setAssembly(null);
+        setLoading(false);
         return;
       }
       const seq = ++loadSeqRef.current;
       const pid = activeProjectId;
+      setLoading(true);
       try {
         const vidList = await api.listVideos(pid);
         if (
@@ -190,6 +194,10 @@ export function ScreeningRoom({
           return;
         }
         setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (mountedRef.current && seq === loadSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [activeProjectId],
@@ -203,7 +211,11 @@ export function ScreeningRoom({
     setTakes([]);
     setAssembly(null);
     setSelectedVideoId(null);
-    setNotice(null);
+    if (skipNextNoticeResetRef.current) {
+      skipNextNoticeResetRef.current = false;
+    } else {
+      setNotice(null);
+    }
     setError(null);
     void loadScreening(null);
   }, [activeProjectId, loadScreening]);
@@ -373,6 +385,7 @@ export function ScreeningRoom({
       setNotice(
         `Imported "${res.project.name}" (${res.imported_videos} video(s), ${res.imported_shots} shot(s), ${res.imported_takes} take(s), ${res.imported_blobs} verified blob(s)).`,
       );
+      skipNextNoticeResetRef.current = true;
       await onProjectImported(res.project.id);
     } catch (err) {
       if (!mountedRef.current) return;
@@ -384,15 +397,55 @@ export function ScreeningRoom({
 
   if (!activeProject) {
     return (
-      <div className="rm-card rounded-2xl p-10 text-center">
+      <div
+        data-testid="screening-room"
+        className="rm-card space-y-4 rounded-2xl p-10 text-center"
+      >
+        <input
+          ref={importInputRef}
+          type="file"
+          accept=".rmproject,.zip,application/zip"
+          onChange={handleImportProject}
+          data-testid="import-rmproject-input"
+          className="hidden"
+        />
         <h1 className="text-xl font-semibold">Screening Room</h1>
         <p
-          className="mt-2 text-sm"
+          className="mx-auto max-w-md text-sm"
           style={{ color: "var(--rm-text-secondary)" }}
         >
-          Select or create a Project in Studio first to assemble and screen your
-          film.
+          Select or create a Project in Studio to assemble and screen your film,
+          or import a portable <code className="font-mono">.rmproject</code>{" "}
+          archive directly.
         </p>
+        {error && (
+          <div
+            role="alert"
+            className="mx-auto max-w-md rounded-xl px-4 py-2 text-xs"
+            style={{
+              background: "rgba(239, 68, 68, 0.12)",
+              color: "var(--rm-danger)",
+            }}
+          >
+            {error}
+          </div>
+        )}
+        <div>
+          <button
+            type="button"
+            disabled={importingArchive}
+            data-testid="import-rmproject-btn"
+            onClick={() => importInputRef.current?.click()}
+            className="inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-40"
+            style={{
+              background: "var(--rm-accent)",
+              color: "var(--rm-accent-ink)",
+            }}
+          >
+            <Upload className="h-3.5 w-3.5" />
+            {importingArchive ? "Restoring..." : "Import .rmproject Archive"}
+          </button>
+        </div>
       </div>
     );
   }
@@ -577,6 +630,16 @@ export function ScreeningRoom({
               data-testid="master-video"
               className="aspect-video w-full rounded-xl bg-black"
             />
+          ) : loading ? (
+            <div
+              className="flex aspect-video items-center justify-center rounded-xl text-xs"
+              style={{
+                background: "var(--rm-elevated)",
+                color: "var(--rm-text-muted)",
+              }}
+            >
+              Loading cinema timeline...
+            </div>
           ) : (
             <div
               className="flex aspect-video flex-col items-center justify-center gap-2 rounded-xl text-center text-xs"

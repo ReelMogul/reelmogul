@@ -947,3 +947,351 @@ test("Phase 5 Tier 2: Director's Room takes & selective staleness, Screening Roo
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test("Phase 6 Acceptance: Two-Episode Micro-Drama end-to-end (cast reuse, selective staleness, master MP4s, offline .rmproject restore & 8-room visual sweep)", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  const dataDirA = fs.mkdtempSync(
+    path.join(os.tmpdir(), "reelmogul-tier2-p6-src-"),
+  );
+  const dataDirB = fs.mkdtempSync(
+    path.join(os.tmpdir(), "reelmogul-tier2-p6-dst-"),
+  );
+  const serverPortA = await allocateFreePort();
+  const serverTokenA = crypto.randomBytes(32).toString("hex");
+  const serverUrlA = `http://127.0.0.1:${serverPortA}`;
+  fs.mkdirSync(ARTIFACTS_DIR, { recursive: true });
+
+  let serverA: ChildProcess | null = startServer(
+    dataDirA,
+    serverPortA,
+    serverTokenA,
+  );
+  let serverB: ChildProcess | null = null;
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  page.on("pageerror", (err) => pageErrors.push(err.message));
+
+  try {
+    await waitForHealth(serverUrlA, serverA);
+    await page.addInitScript(
+      (conn: { base_url: string; token: string; media_base_url: string }) => {
+        (
+          window as unknown as {
+            __REELMOGUL_SERVER__: {
+              base_url: string;
+              token: string;
+              media_base_url: string;
+            };
+          }
+        ).__REELMOGUL_SERVER__ = conn;
+      },
+      {
+        base_url: serverUrlA,
+        token: serverTokenA,
+        media_base_url: `${serverUrlA}/m/${serverTokenA}`,
+      },
+    );
+
+    await page.goto("/");
+    await page.getByTestId("welcome-start-btn").click();
+    await expect(page.getByTestId("welcome-modal")).toHaveCount(0);
+
+    // 1. Create Project & set 1970s Sci-Fi Analog Creative Direction
+    await page
+      .getByTestId("project-name-input")
+      .fill("Orbital Lighthouse Series");
+    await page.getByTestId("create-project-submit").click();
+    await expect(page.getByTestId("production-guide-banner")).toBeVisible();
+
+    await page.getByTestId("nav-room-creative-direction").click();
+    await page.getByTestId("style-preset-retro-scifi-70s").click();
+    await page.getByTestId("save-direction-btn").click();
+    await expect(page.getByTestId("effective-direction-preview")).toContainText(
+      "1970s analog",
+    );
+
+    // 2. Create & lock 2 Characters (Captain Mara, Director Vance) + 1 Location in Library
+    await page.getByTestId("nav-room-library").click();
+    await page.getByTestId("library-tab-elements").click();
+
+    for (const [name, desc, notes] of [
+      [
+        "Captain Mara",
+        "Station commander",
+        "Weathered amber flight jacket, warm CRT key light",
+      ],
+      [
+        "Director Vance",
+        "Ground control supervisor",
+        "Crisp slate uniform, glasses, calm expression",
+      ],
+    ]) {
+      await page.getByTestId("element-name-input").fill(name);
+      await page.getByTestId("element-desc-input").fill(desc);
+      await page.getByTestId("element-notes-input").fill(notes);
+      await page.getByTestId("create-element-btn").click();
+      await expect(page.getByTestId("inspector-element-name")).toHaveText(name);
+      await page.getByTestId("generate-angle-btn").click();
+      await expect(page.getByTestId("element-angle-card")).toHaveCount(1, {
+        timeout: 15_000,
+      });
+      await page.getByTestId("lock-element-btn").click();
+      await expect(page.getByTestId("inspector-element-rev")).toContainText(
+        "v1 locked",
+      );
+      await page.getByTestId("attach-element-btn").click();
+      await expect(page.getByTestId("attach-element-btn")).toContainText(
+        "Pinned v1",
+      );
+    }
+
+    // 3. Episode 1 end-to-end: Script -> Extract (reuses locked cast!) -> Storyboard -> Animatic -> Takes -> Master MP4
+    await page.getByTestId("nav-room-writers-room").click();
+    await page.getByTestId("new-video-title-input").fill("Signal From Dock Four");
+    await page.getByTestId("create-video-btn").click();
+    await expect(page.getByTestId("video-pill-1")).toBeVisible();
+
+    await page.getByTestId("load-sample-script-btn").click();
+    await page.getByTestId("analyze-script-btn").click();
+    await expect(page.getByTestId("writers-notice")).toContainText(
+      "2 reused from Library",
+      { timeout: 15_000 },
+    );
+    await expect(page.getByTestId("extracted-shot-item")).toHaveCount(5);
+
+    await page.getByTestId("goto-storyboard-btn").click();
+    await page.getByTestId("generate-all-stills-btn").click();
+    await expect(page.getByTestId("shot-still-img-5")).toBeVisible({
+      timeout: 25_000,
+    });
+    await page.getByTestId("render-animatic-btn").click();
+    await expect(page.getByTestId("animatic-video")).toBeVisible({
+      timeout: 20_000,
+    });
+
+    await page.getByTestId("nav-room-directors-room").click();
+    await page.getByTestId("shoot-missing-takes-btn").click();
+    await expect(page.getByTestId("video-take-card-5-1")).toBeVisible({
+      timeout: 30_000,
+    });
+
+    await page.getByTestId("goto-screening-btn").click();
+    await page.getByTestId("assemble-master-btn").click();
+    const ep1Master = page.getByTestId("master-video");
+    await expect(ep1Master).toBeVisible({ timeout: 25_000 });
+    await expect
+      .poll(
+        async () =>
+          await ep1Master.evaluate(
+            (el) =>
+              el instanceof HTMLVideoElement &&
+              el.readyState >= 1 &&
+              el.videoWidth === 640 &&
+              !el.error,
+          ),
+        { timeout: 15_000 },
+      )
+      .toBe(true);
+
+    // 4. Episode 2 reusing Episode 1's locked cast & location with ZERO manual re-upload!
+    await page.getByTestId("nav-room-writers-room").click();
+    await page.getByTestId("new-video-title-input").fill("The Hatch Opens");
+    await page.getByTestId("create-video-btn").click();
+    await expect(page.getByTestId("video-pill-2")).toBeVisible();
+
+    const EP2_SCRIPT = `INT. ORBITAL LIGHTHOUSE BRIDGE - NIGHT
+
+Red emergency beacons sweep across the curved observation deck.
+
+CAPTAIN MARA
+Opening Dock Four now. Hold my channel open.
+
+DIRECTOR VANCE (V.O.)
+Copy that, Mara. Telemetry looks steady.`;
+    await page.getByTestId("script-textarea").fill(EP2_SCRIPT);
+    await page.getByTestId("analyze-script-btn").click();
+    await expect(page.getByTestId("writers-notice")).toContainText(
+      "3 reused from Library",
+      { timeout: 15_000 },
+    );
+
+    // Shoot Episode 2 takes: 2 takes on Shot 1, swap to Take #1, shoot missing takes
+    await page.getByTestId("nav-room-directors-room").click();
+    const ep2OptionVal = await page
+      .getByTestId("directors-video-select")
+      .locator("option")
+      .nth(1)
+      .getAttribute("value");
+    expect(ep2OptionVal).toBeTruthy();
+    await page
+      .getByTestId("directors-video-select")
+      .selectOption(ep2OptionVal!);
+
+    await page.getByTestId("shoot-video-shot-1").click();
+    await expect(page.getByTestId("video-take-card-1-1")).toBeVisible({
+      timeout: 20_000,
+    });
+    await page.getByTestId("shoot-video-shot-1").click();
+    await expect(page.getByTestId("video-take-card-1-2")).toBeVisible({
+      timeout: 20_000,
+    });
+    await page.getByTestId("select-take-1-1").click();
+    await page.getByTestId("shoot-missing-takes-btn").click();
+    await expect(page.getByTestId("video-take-card-3-1")).toBeVisible({
+      timeout: 25_000,
+    });
+
+    // Edit ONLY Episode 2 Shot 1 -> verify ONLY Shot 1 flags stale (Shot 2 stays fresh!)
+    await page.getByTestId("nav-room-storyboard").click();
+    await page
+      .getByTestId("storyboard-video-select")
+      .selectOption(ep2OptionVal!);
+    await page.getByTestId("shot-card-1").click();
+    await page.getByTestId("shot-duration-input").fill("3000");
+    await page.getByTestId("save-shot-btn").click();
+    await expect(page.getByTestId("storyboard-notice")).toContainText(
+      "Saved Shot #1",
+    );
+
+    await page.getByTestId("nav-room-directors-room").click();
+    await page
+      .getByTestId("directors-video-select")
+      .selectOption(ep2OptionVal!);
+    await expect(page.getByTestId("shot-stale-badge-1")).toBeVisible();
+    await expect(page.getByTestId("shot-stale-badge-2")).toHaveCount(0);
+
+    // Re-shoot ONLY stale Shot 1 -> verify Shot 1 stale badge CLEARS (never loops!)
+    await page.getByTestId("reshoot-stale-btn").click();
+    await expect(page.getByTestId("video-take-card-1-3")).toBeVisible({
+      timeout: 20_000,
+    });
+    await expect(page.getByTestId("shot-stale-badge-1")).toHaveCount(0);
+    await expect(page.getByTestId("reshoot-stale-btn")).toHaveCount(0);
+
+    // Assemble Episode 2 Master MP4
+    await page.getByTestId("goto-screening-btn").click();
+    await page
+      .getByTestId("screening-video-select")
+      .selectOption(ep2OptionVal!);
+    await page.getByTestId("assemble-master-btn").click();
+    await expect(page.getByTestId("master-video")).toBeVisible({
+      timeout: 25_000,
+    });
+
+    // 5. Full 8-room Dark & Light Visual Audit screenshots
+    const roomsToAudit = [
+      ["studio", "studio-room"],
+      ["library", "library-room"],
+      ["creative-direction", "creative-direction-room"],
+      ["writers-room", "writers-room"],
+      ["storyboard", "storyboard-room"],
+      ["directors-room", "directors-room"],
+      ["screening-room", "screening-room"],
+      ["production-office", "production-office-room"],
+    ] as const;
+
+    for (const [roomId, testId] of roomsToAudit) {
+      await page.getByTestId(`nav-room-${roomId}`).click();
+      await expect(page.getByTestId(testId)).toBeVisible();
+      await page.screenshot({
+        path: path.join(ARTIFACTS_DIR, `phase6-${roomId}-dark.png`),
+        fullPage: false,
+      });
+    }
+    await page.getByTestId("theme-toggle").click();
+    for (const [roomId, testId] of roomsToAudit) {
+      await page.getByTestId(`nav-room-${roomId}`).click();
+      await expect(page.getByTestId(testId)).toBeVisible();
+      await page.screenshot({
+        path: path.join(ARTIFACTS_DIR, `phase6-${roomId}-light.png`),
+        fullPage: false,
+      });
+    }
+
+    // 6. Export .rmproject from Studio A, launch brand-new empty Studio B, import offline & verify playback!
+    await page.getByTestId("nav-room-screening-room").click();
+    const dlPromise = page.waitForEvent("download");
+    await page.getByTestId("export-rmproject-btn").click();
+    const dl = await dlPromise;
+    const exportedArchivePath = path.join(dataDirA, "exported-series.rmproject");
+    await dl.saveAs(exportedArchivePath);
+    expect(fs.statSync(exportedArchivePath).size).toBeGreaterThan(2000);
+
+    await stopProcess(serverA);
+    serverA = null;
+
+    const serverPortB = await allocateFreePort();
+    const serverTokenB = crypto.randomBytes(32).toString("hex");
+    const serverUrlB = `http://127.0.0.1:${serverPortB}`;
+    serverB = startServer(dataDirB, serverPortB, serverTokenB);
+    await waitForHealth(serverUrlB, serverB);
+
+    const ctxB = await page.context().browser()!.newContext();
+    const pageB = await ctxB.newPage();
+    pageB.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    pageB.on("pageerror", (err) => pageErrors.push(err.message));
+
+    await pageB.addInitScript(
+      (conn: { base_url: string; token: string; media_base_url: string }) => {
+        (
+          window as unknown as {
+            __REELMOGUL_SERVER__: {
+              base_url: string;
+              token: string;
+              media_base_url: string;
+            };
+          }
+        ).__REELMOGUL_SERVER__ = conn;
+      },
+      {
+        base_url: serverUrlB,
+        token: serverTokenB,
+        media_base_url: `${serverUrlB}/m/${serverTokenB}`,
+      },
+    );
+
+    await pageB.goto(page.url().replace(/\/$/, "") || "http://127.0.0.1:4173/");
+    await pageB.getByTestId("welcome-start-btn").click();
+    // Day-0 zero-project offline restore directly in Screening Room!
+    await pageB.getByTestId("nav-room-screening-room").click();
+    await pageB
+      .getByTestId("import-rmproject-input")
+      .setInputFiles(exportedArchivePath);
+    await expect(pageB.getByTestId("screening-notice")).toContainText(
+      'Imported "Orbital Lighthouse Series" (2 video(s)',
+      { timeout: 20_000 },
+    );
+
+    const restoredMaster = pageB.getByTestId("master-video");
+    await expect(restoredMaster).toBeVisible({ timeout: 15_000 });
+    await expect
+      .poll(
+        async () =>
+          await restoredMaster.evaluate(
+            (el) =>
+              el instanceof HTMLVideoElement &&
+              el.readyState >= 1 &&
+              el.videoWidth === 640 &&
+              !el.error,
+          ),
+        { timeout: 15_000 },
+      )
+      .toBe(true);
+
+    await ctxB.close();
+    expect(consoleErrors, "unexpected browser console errors").toEqual([]);
+    expect(pageErrors, "unexpected uncaught page errors").toEqual([]);
+  } finally {
+    await stopProcess(serverA);
+    await stopProcess(serverB);
+    fs.rmSync(dataDirA, { recursive: true, force: true });
+    fs.rmSync(dataDirB, { recursive: true, force: true });
+  }
+});
