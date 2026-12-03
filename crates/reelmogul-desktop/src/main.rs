@@ -1,8 +1,5 @@
-//! Thin desktop adapter for ReelMogul Studio.
-//!
-//! This binary stub will host the Tauri 2 IPC boundary delegating all domain,
-//! storage, provider, and media assembly operations to `reelmogul-core`.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    println!("ReelMogul Studio v{}", reelmogul_core::version());
+    reelmogul_desktop_lib::run();
 }

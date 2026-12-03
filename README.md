@@ -12,21 +12,30 @@ ReelMogul runs locally without a mandatory account, subscription, or centralized
 reelmogul/
 ├── Cargo.toml                  # Rust workspace
 ├── crates/
-│   ├── reelmogul-core/         # Portable native studio engine (UI-agnostic)
-│   └── reelmogul-desktop/      # Thin Tauri 2 desktop adapter (stub)
-├── frontend/                   # TypeScript / React / Vite UI (planned for M0)
+│   ├── reelmogul-core/         # Portable native studio engine (UI-agnostic, SQLite)
+│   ├── reelmogul-desktop/      # Thin Tauri 2 desktop adapter + tauri-specta bindings
+│   └── reelmogul-test-harness/ # Dev/test-only Axum loopback IPC harness for Playwright E2E
+├── frontend/                   # TypeScript / React / Vite / Tailwind UI + Playwright & WDIO E2E
+├── scripts/
+│   └── test_all.py             # Unified 3-tier headless test runner
 ├── specs/                      # Open .rmproject / .rmlibrary format specs (MIT OR Apache-2.0)
 ├── docs/                       # Public architecture docs and ADRs
 └── fixtures/                   # Offline deterministic test fixtures
 ```
 
-## Development
+## Development & Headless Testing
 
-Requires a recent Rust toolchain (`cargo`, `rustc`).
+Requires a recent Rust toolchain (`cargo`, `rustc` 1.92+), Node.js/npm, and Python 3. On headless Linux, `xvfb-run` and WebKitGTK/Tauri system libraries are used for Tier 3.
+
+Run all 3 headless verification tiers in one command:
 
 ```bash
-cargo test --workspace
+python3 scripts/test_all.py
 ```
+
+- **Tier 1 (`cargo test --workspace`):** `reelmogul-core` SQLite durability tests, `reelmogul-desktop` `tauri::test::mock_builder` IPC contract tests, and `tauri-specta` `frontend/src/bindings.ts` generation.
+- **Tier 2 (`npm run test:e2e:browser`):** Playwright Headless Chromium driving the real React UI against `reelmogul-test-harness` (real `reelmogul-core` + SQLite + restart survival).
+- **Tier 3 (`npm run test:e2e:tauri`):** WebdriverIO (`@wdio/tauri-service`, embedded provider behind `--features test-webdriver`) driving the real compiled Tauri 2 binary under `xvfb-run` across process restarts.
 
 ## Licensing
 

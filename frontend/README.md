@@ -1,5 +1,14 @@
 # ReelMogul Frontend
 
-This directory will contain the TypeScript / React / Vite user interface bundled inside the Tauri 2 desktop shell (`crates/reelmogul-desktop`).
+TypeScript / React / Vite / Tailwind CSS user interface bundled inside the Tauri 2 desktop shell (`crates/reelmogul-desktop`).
 
-The frontend is strictly a presentation and interaction layer over `reelmogul-core` via typed Tauri IPC commands and events; all authoritative project state, storage, job orchestration, and media assembly remain in Rust.
+The frontend is strictly a presentation and interaction layer over `reelmogul-core` via typed `tauri-specta` IPC bindings (`src/bindings.ts`); all authoritative project state, storage, job orchestration, and media assembly remain in Rust.
+
+## Commands
+
+```bash
+npm install
+npm run build              # TypeScript check + production Vite bundle
+npm run test:e2e:browser   # Tier 2: Playwright Headless Chromium E2E
+npm run test:e2e:tauri     # Tier 3: WebdriverIO real Tauri binary E2E
+```
