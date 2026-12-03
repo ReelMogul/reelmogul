@@ -13,6 +13,8 @@ import { Sidebar } from "./components/Sidebar";
 import { WelcomeModal } from "./components/WelcomeModal";
 import { setMediaBaseUrl } from "./lib/mediaUrl";
 import { ROOMS, type RoomId } from "./lib/rooms";
+import { CreativeDirectionRoom } from "./rooms/CreativeDirectionRoom";
+import { LibraryRoom } from "./rooms/LibraryRoom";
 import { ProductionOfficeRoom } from "./rooms/ProductionOfficeRoom";
 import { StudioRoom } from "./rooms/StudioRoom";
 
@@ -214,6 +216,16 @@ export default function App() {
               onUploadMediaFile={handleUploadMediaFile}
               onReportError={setError}
               error={error}
+            />
+          ) : activeRoom === "library" ? (
+            <LibraryRoom
+              activeProject={activeProject}
+              onAssetsChanged={refresh}
+            />
+          ) : activeRoom === "creative-direction" ? (
+            <CreativeDirectionRoom
+              activeProject={activeProject}
+              onMediaGenerated={refresh}
             />
           ) : activeRoom === "production-office" ? (
             <ProductionOfficeRoom

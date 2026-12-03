@@ -247,7 +247,7 @@ test("Phase 1 Tier 2: Welcome Sheet, Apple shell, theme, CAS media upload + Rang
 
     // Verify 8-room macOS sidebar navigation
     await page.getByTestId("nav-room-library").click();
-    await expect(page.getByTestId("room-placeholder-library")).toBeVisible();
+    await expect(page.getByTestId("library-room")).toBeVisible();
     await page.getByTestId("nav-room-storyboard").click();
     await expect(page.getByTestId("room-placeholder-storyboard")).toBeVisible();
     await page.getByTestId("nav-room-studio").click();
@@ -419,6 +419,199 @@ test("Phase 2 Tier 2: Production Office providers, masked secrets, routing, dura
     await page.getByTestId("office-tab-budget").click();
     await expect(page.getByTestId("budget-cap-display")).toContainText(
       "$12.50",
+    );
+
+    expect(consoleErrors, "unexpected browser console errors").toEqual([]);
+    expect(pageErrors, "unexpected uncaught page errors").toEqual([]);
+  } finally {
+    await stopProcess(server);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 3 Tier 2: Day-0 Library upload/gen, Collections mosaic, multi-angle Lock + Smart Link Auto-Pin, Creative Direction & Bible", async ({
+  page,
+}) => {
+  const dataDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "reelmogul-tier2-p3-"),
+  );
+  const serverPort = await allocateFreePort();
+  const serverToken = crypto.randomBytes(32).toString("hex");
+  const serverUrl = `http://127.0.0.1:${serverPort}`;
+  fs.mkdirSync(ARTIFACTS_DIR, { recursive: true });
+
+  let server: ChildProcess | null = startServer(
+    dataDir,
+    serverPort,
+    serverToken,
+  );
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  page.on("pageerror", (err) => pageErrors.push(err.message));
+
+  try {
+    await waitForHealth(serverUrl, server);
+    await page.addInitScript(
+      (conn: { base_url: string; token: string; media_base_url: string }) => {
+        (
+          window as unknown as {
+            __REELMOGUL_SERVER__: {
+              base_url: string;
+              token: string;
+              media_base_url: string;
+            };
+          }
+        ).__REELMOGUL_SERVER__ = conn;
+      },
+      {
+        base_url: serverUrl,
+        token: serverToken,
+        media_base_url: `${serverUrl}/m/${serverToken}`,
+      },
+    );
+
+    await page.goto("/");
+    await page.getByTestId("welcome-start-btn").click();
+    await expect(page.getByTestId("welcome-modal")).toHaveCount(0);
+
+    // 1. Day-0 Global Library BEFORE creating any Project: Upload + Generate Image!
+    await page.getByTestId("nav-room-library").click();
+    await expect(page.getByTestId("library-room")).toBeVisible();
+
+    await page.getByTestId("library-upload-input").setInputFiles(SAMPLE_PNG);
+    await expect(page.getByTestId("library-media-card")).toHaveCount(1, {
+      timeout: 10_000,
+    });
+    await page.getByTestId("library-gen-image-btn").click();
+    await expect(page.getByTestId("library-media-card")).toHaveCount(2, {
+      timeout: 15_000,
+    });
+
+    // 2. Create Day-0 Collection and populate mosaic
+    await page.getByTestId("library-tab-collections").click();
+    await page.getByTestId("collection-name-input").fill("Orbital Lookbook");
+    await page.getByTestId("create-collection-btn").click();
+    await expect(page.getByTestId("collection-card")).toHaveCount(1);
+    await page.getByTestId("add-asset-to-coll-icon.png").click();
+    await expect(page.getByTestId("collection-member-item")).toHaveCount(1);
+
+    // 3. Create Global Character with 2 multi-angle references, Lock v1
+    await page.getByTestId("library-tab-elements").click();
+    await page.getByTestId("element-name-input").fill("Captain Mara");
+    await page
+      .getByTestId("element-desc-input")
+      .fill("Orbital lighthouse keeper");
+    await page
+      .getByTestId("element-notes-input")
+      .fill("Weathered 1970s amber flight jacket");
+    await page.getByTestId("create-element-btn").click();
+    await expect(page.getByTestId("inspector-element-name")).toHaveText(
+      "Captain Mara",
+    );
+
+    // Generate 2 angles (Front + Profile)
+    await page.getByTestId("angle-label-select").selectOption("Front");
+    await page.getByTestId("generate-angle-btn").click();
+    await expect(page.getByTestId("element-angle-card")).toHaveCount(1, {
+      timeout: 15_000,
+    });
+    await page.getByTestId("angle-label-select").selectOption("Profile");
+    await page.getByTestId("generate-angle-btn").click();
+    await expect(page.getByTestId("element-angle-card")).toHaveCount(2, {
+      timeout: 15_000,
+    });
+
+    // Lock v1
+    await page.getByTestId("lock-element-btn").click();
+    await expect(page.getByTestId("inspector-element-rev")).toContainText(
+      "v1 locked",
+    );
+
+    // 4. Create a Project in Studio, return to Library, Smart-Link Attach Captain Mara (Auto-Pins v1!)
+    await page.getByTestId("nav-room-studio").click();
+    await page.getByTestId("project-name-input").fill("Frontier Station");
+    await page.getByTestId("create-project-submit").click();
+    await expect(page.getByTestId("project-count")).toHaveText("1");
+
+    await page.getByTestId("nav-room-library").click();
+    await page.getByTestId("library-tab-elements").click();
+    await page.getByTestId("attach-element-btn").click();
+    await expect(page.getByTestId("attach-element-btn")).toContainText(
+      "Pinned v1 in Frontier Station",
+    );
+
+    // 5. Edit locked Captain Mara -> auto-forks v2 draft while Project stays pinned to v1!
+    await page
+      .getByTestId("edit-element-name-input")
+      .fill("Captain Mara (EVA Suit)");
+    await page.getByTestId("save-element-btn").click();
+    await expect(page.getByTestId("inspector-element-rev")).toContainText(
+      "v2 draft",
+    );
+    await expect(page.getByTestId("attach-element-btn")).toContainText(
+      "Pinned v1 in Frontier Station",
+    );
+
+    // Screenshot Library Cast & World (Dark)
+    await page.screenshot({
+      path: path.join(ARTIFACTS_DIR, "phase3-library-dark.png"),
+      fullPage: false,
+    });
+
+    // 6. Creative Direction: apply 1970s Sci-Fi Analog preset, save, generate look-dev sample, save Bible
+    await page.getByTestId("nav-room-creative-direction").click();
+    await expect(page.getByTestId("creative-direction-room")).toBeVisible();
+    await page.getByTestId("style-preset-retro-scifi-70s").click();
+    await page.getByTestId("save-direction-btn").click();
+    await expect(page.getByTestId("effective-direction-preview")).toContainText(
+      "1970s analog",
+    );
+    await page.getByTestId("generate-lookdev-btn").click();
+    await expect(page.getByTestId("lookdev-sample-image")).toBeVisible({
+      timeout: 15_000,
+    });
+
+    await page.screenshot({
+      path: path.join(ARTIFACTS_DIR, "phase3-direction-dark.png"),
+      fullPage: false,
+    });
+
+    await page.getByTestId("direction-tab-bible").click();
+    await page
+      .getByTestId("bible-logline")
+      .fill("A lone orbital beacon keeper answers a 12-second-delayed SOS.");
+    await page
+      .getByTestId("bible-world-rules")
+      .fill("Analog vacuum tubes and magnetic tape survive solar flares.");
+    await page.getByTestId("save-bible-btn").click();
+    await expect(page.getByTestId("direction-notice")).toContainText(
+      "Saved Project Bible",
+    );
+
+    // Light mode screenshot of Creative Direction
+    await page.getByTestId("theme-toggle").click();
+    await page.getByTestId("direction-tab-lookdev").click();
+    await page.screenshot({
+      path: path.join(ARTIFACTS_DIR, "phase3-direction-light.png"),
+      fullPage: false,
+    });
+
+    // 7. Restart server and verify Library + Direction + Bible survive restart
+    await stopProcess(server);
+    server = startServer(dataDir, serverPort, serverToken);
+    await waitForHealth(serverUrl, server);
+
+    await page.reload();
+    await page.getByTestId("nav-room-creative-direction").click();
+    await expect(page.getByTestId("effective-direction-preview")).toContainText(
+      "1970s analog",
+    );
+    await page.getByTestId("direction-tab-bible").click();
+    await expect(page.getByTestId("bible-logline")).toHaveValue(
+      /12-second-delayed SOS/,
     );
 
     expect(consoleErrors, "unexpected browser console errors").toEqual([]);

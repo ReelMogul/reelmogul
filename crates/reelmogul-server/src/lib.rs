@@ -18,8 +18,10 @@ use axum::middleware::{self, Next};
 use axum::routing::{get, post};
 use axum::{Json, response::IntoResponse};
 use reelmogul_core::{
-    BlobSlice, CoreError, Modality, ParsedRange, SecretStore, StudioSettings, StudioStore,
-    SubmitJobRequest, parse_byte_range_rfc9110, read_blob_range, test_provider_connection,
+    BlobSlice, CoreError, CreateElementRequest, DirectionScope, ElementKind, ElementLifecycle,
+    Modality, ParsedRange, SecretStore, StudioSettings, StudioStore, SubmitJobRequest,
+    UpdateElementRequest, UpsertCreativeDirectionRequest, UpsertProjectBibleRequest,
+    parse_byte_range_rfc9110, read_blob_range, style_presets, test_provider_connection,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -184,6 +186,115 @@ struct RetryJobArgs {
 #[serde(rename_all = "camelCase")]
 struct JobIdArgs {
     job_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListElementsArgs {
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default = "default_true")]
+    include_attachments: bool,
+    #[serde(default)]
+    kind: Option<ElementKind>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GetElementArgs {
+    element_id: String,
+    #[serde(default)]
+    revision: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetElementLifecycleArgs {
+    element_id: String,
+    lifecycle: ElementLifecycle,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AddElementAssetArgs {
+    element_id: String,
+    asset_id: String,
+    #[serde(default)]
+    angle_label: String,
+    #[serde(default)]
+    make_cover: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetElementCoverArgs {
+    element_id: String,
+    element_asset_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateCollectionArgs {
+    #[serde(default)]
+    project_id: Option<String>,
+    name: String,
+    #[serde(default)]
+    description: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListCollectionsArgs {
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default = "default_true")]
+    include_attachments: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CollectionItemArgs {
+    collection_id: String,
+    item_type: String,
+    item_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectAttachmentArgs {
+    project_id: String,
+    target_type: String,
+    target_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProjectIdOnlyArgs {
+    project_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GetCreativeDirectionArgs {
+    project_id: String,
+    scope_kind: DirectionScope,
+    scope_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GetEffectiveDirectionArgs {
+    project_id: String,
+    #[serde(default)]
+    video_id: Option<String>,
+    #[serde(default)]
+    scene_id: Option<String>,
+    #[serde(default)]
+    shot_id: Option<String>,
 }
 
 fn constant_time_eq(a: &str, b: &str) -> bool {
@@ -623,6 +734,196 @@ async fn dispatch_api(
             Ok(parsed) => run_blocking(move || store.cancel_job(&parsed.job_id)).await,
             Err(err) => bad_args(err),
         },
+        "create_library_element" => match serde_json::from_value::<CreateElementRequest>(args) {
+            Ok(parsed) => run_blocking(move || store.create_library_element(parsed)).await,
+            Err(err) => bad_args(err),
+        },
+        "list_library_elements" => match serde_json::from_value::<ListElementsArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || {
+                    store.list_library_elements(
+                        parsed.project_id.as_deref(),
+                        parsed.include_attachments,
+                        parsed.kind,
+                    )
+                })
+                .await
+            }
+            Err(err) => bad_args(err),
+        },
+        "get_library_element" => match serde_json::from_value::<GetElementArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || match parsed.revision {
+                    Some(rev) => store.get_library_element_revision(&parsed.element_id, rev),
+                    None => store.get_library_element(&parsed.element_id),
+                })
+                .await
+            }
+            Err(err) => bad_args(err),
+        },
+        "update_library_element" => match serde_json::from_value::<UpdateElementRequest>(args) {
+            Ok(parsed) => run_blocking(move || store.update_library_element(parsed)).await,
+            Err(err) => bad_args(err),
+        },
+        "set_element_lifecycle" => match serde_json::from_value::<SetElementLifecycleArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || {
+                    store.set_element_lifecycle(&parsed.element_id, parsed.lifecycle)
+                })
+                .await
+            }
+            Err(err) => bad_args(err),
+        },
+        "add_element_asset" => match serde_json::from_value::<AddElementAssetArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || {
+                    store.add_element_asset(
+                        &parsed.element_id,
+                        &parsed.asset_id,
+                        &parsed.angle_label,
+                        parsed.make_cover,
+                    )
+                })
+                .await
+            }
+            Err(err) => bad_args(err),
+        },
+        "set_element_cover" => match serde_json::from_value::<SetElementCoverArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || {
+                    store.set_element_cover(&parsed.element_id, &parsed.element_asset_id)
+                })
+                .await
+            }
+            Err(err) => bad_args(err),
+        },
+        "create_collection" => match serde_json::from_value::<CreateCollectionArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || {
+                    store.create_collection(
+                        parsed.project_id.as_deref(),
+                        &parsed.name,
+                        &parsed.description,
+                    )
+                })
+                .await
+            }
+            Err(err) => bad_args(err),
+        },
+        "list_collections" => match serde_json::from_value::<ListCollectionsArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || {
+                    store.list_collections(parsed.project_id.as_deref(), parsed.include_attachments)
+                })
+                .await
+            }
+            Err(err) => bad_args(err),
+        },
+        "add_collection_item" => match serde_json::from_value::<CollectionItemArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || {
+                    store.add_collection_item(
+                        &parsed.collection_id,
+                        &parsed.item_type,
+                        &parsed.item_id,
+                    )
+                })
+                .await
+            }
+            Err(err) => bad_args(err),
+        },
+        "remove_collection_item" => match serde_json::from_value::<CollectionItemArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || {
+                    store.remove_collection_item(
+                        &parsed.collection_id,
+                        &parsed.item_type,
+                        &parsed.item_id,
+                    )
+                })
+                .await
+            }
+            Err(err) => bad_args(err),
+        },
+        "attach_to_project" => match serde_json::from_value::<ProjectAttachmentArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || {
+                    store.attach_to_project(
+                        &parsed.project_id,
+                        &parsed.target_type,
+                        &parsed.target_id,
+                    )
+                })
+                .await
+            }
+            Err(err) => bad_args(err),
+        },
+        "list_project_attachments" => match serde_json::from_value::<ProjectIdOnlyArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || store.list_project_attachments(&parsed.project_id)).await
+            }
+            Err(err) => bad_args(err),
+        },
+        "detach_from_project" => match serde_json::from_value::<ProjectAttachmentArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || {
+                    store.detach_from_project(
+                        &parsed.project_id,
+                        &parsed.target_type,
+                        &parsed.target_id,
+                    )?;
+                    Ok::<_, CoreError>(true)
+                })
+                .await
+            }
+            Err(err) => bad_args(err),
+        },
+        "list_style_presets" => (StatusCode::OK, Json(json!({ "ok": style_presets() }))),
+        "get_creative_direction" => {
+            match serde_json::from_value::<GetCreativeDirectionArgs>(args) {
+                Ok(parsed) => {
+                    run_blocking(move || {
+                        store.get_creative_direction(
+                            &parsed.project_id,
+                            parsed.scope_kind,
+                            &parsed.scope_id,
+                        )
+                    })
+                    .await
+                }
+                Err(err) => bad_args(err),
+            }
+        }
+        "upsert_creative_direction" => {
+            match serde_json::from_value::<UpsertCreativeDirectionRequest>(args) {
+                Ok(parsed) => run_blocking(move || store.upsert_creative_direction(parsed)).await,
+                Err(err) => bad_args(err),
+            }
+        }
+        "get_effective_direction" => {
+            match serde_json::from_value::<GetEffectiveDirectionArgs>(args) {
+                Ok(parsed) => {
+                    run_blocking(move || {
+                        store.get_effective_direction(
+                            &parsed.project_id,
+                            parsed.video_id.as_deref(),
+                            parsed.scene_id.as_deref(),
+                            parsed.shot_id.as_deref(),
+                        )
+                    })
+                    .await
+                }
+                Err(err) => bad_args(err),
+            }
+        }
+        "get_project_bible" => match serde_json::from_value::<ProjectIdOnlyArgs>(args) {
+            Ok(parsed) => run_blocking(move || store.get_project_bible(&parsed.project_id)).await,
+            Err(err) => bad_args(err),
+        },
+        "upsert_project_bible" => match serde_json::from_value::<UpsertProjectBibleRequest>(args) {
+            Ok(parsed) => run_blocking(move || store.upsert_project_bible(parsed)).await,
+            Err(err) => bad_args(err),
+        },
         other => (
             StatusCode::NOT_FOUND,
             Json(json!({ "err": format!("unknown API command: {other}") })),
@@ -770,10 +1071,12 @@ mod tests {
     use std::path::PathBuf;
 
     use reelmogul_core::{
-        BudgetSummary, CostEstimate, GenerationJob, GenerationJobResult, JobStatus, MediaAsset,
-        MediaKind, ModalityRoute, PingInfo, Project, ProviderCapabilities, ProviderConfig,
-        ProviderModelInfo, ProviderOverview, ProviderStatus, ProviderTestResult, SecretStatus,
-        StudioSettings,
+        BudgetSummary, Collection, CollectionItem, CostEstimate, CreativeDirection,
+        EffectiveDirection, ElementAsset, ElementRevision, GenerationJob, GenerationJobResult,
+        JobStatus, LibraryElement, MediaAsset, MediaKind, ModalityRoute, PingInfo, Project,
+        ProjectAttachment, ProjectBible, ProviderCapabilities, ProviderConfig, ProviderModelInfo,
+        ProviderOverview, ProviderStatus, ProviderTestResult, SecretStatus, StudioSettings,
+        StylePreset,
     };
     use specta::Types;
     use specta_typescript::Typescript;
@@ -937,7 +1240,24 @@ mod tests {
             .register::<JobStatus>()
             .register::<GenerationJob>()
             .register::<SubmitJobRequest>()
-            .register::<GenerationJobResult>();
+            .register::<GenerationJobResult>()
+            .register::<ElementKind>()
+            .register::<ElementLifecycle>()
+            .register::<ElementRevision>()
+            .register::<ElementAsset>()
+            .register::<LibraryElement>()
+            .register::<CollectionItem>()
+            .register::<Collection>()
+            .register::<ProjectAttachment>()
+            .register::<CreateElementRequest>()
+            .register::<UpdateElementRequest>()
+            .register::<DirectionScope>()
+            .register::<StylePreset>()
+            .register::<CreativeDirection>()
+            .register::<UpsertCreativeDirectionRequest>()
+            .register::<EffectiveDirection>()
+            .register::<ProjectBible>()
+            .register::<UpsertProjectBibleRequest>();
 
         let body = Typescript::default()
             .export(&types, specta_serde::Format)

@@ -5,21 +5,35 @@ import { invoke } from "@tauri-apps/api/core";
 import { setMediaBaseUrl } from "../lib/mediaUrl";
 import type {
   BudgetSummary,
+  Collection,
   CostEstimate,
+  CreateElementRequest,
+  CreativeDirection,
+  DirectionScope,
+  EffectiveDirection,
+  ElementKind,
+  ElementLifecycle,
   GenerationJob,
   GenerationJobResult,
+  LibraryElement,
   MediaAsset,
   Modality,
   ModalityRoute,
   PingInfo,
   Project,
+  ProjectAttachment,
+  ProjectBible,
   ProviderConfig,
   ProviderOverview,
   ProviderTestResult,
   SecretStatus,
   ServerConnection,
   StudioSettings,
+  StylePreset,
   SubmitJobRequest,
+  UpdateElementRequest,
+  UpsertCreativeDirectionRequest,
+  UpsertProjectBibleRequest,
 } from "./types";
 
 declare global {
@@ -174,4 +188,136 @@ export const api = {
   retryJob: (jobId: string, confirmPaid = false) =>
     callApi<GenerationJobResult>("retry_job", { jobId, confirmPaid }),
   cancelJob: (jobId: string) => callApi<GenerationJob>("cancel_job", { jobId }),
+  createLibraryElement: (req: CreateElementRequest) =>
+    callApi<LibraryElement>(
+      "create_library_element",
+      req as unknown as Record<string, unknown>,
+    ),
+  listLibraryElements: (
+    projectId: string | null = null,
+    includeAttachments = true,
+    kind: ElementKind | null = null,
+  ) =>
+    callApi<LibraryElement[]>("list_library_elements", {
+      projectId,
+      includeAttachments,
+      ...(kind ? { kind } : {}),
+    }),
+  getLibraryElement: (elementId: string, revision?: number) =>
+    callApi<LibraryElement>("get_library_element", {
+      elementId,
+      ...(revision !== undefined ? { revision } : {}),
+    }),
+  updateLibraryElement: (req: UpdateElementRequest) =>
+    callApi<LibraryElement>(
+      "update_library_element",
+      req as unknown as Record<string, unknown>,
+    ),
+  setElementLifecycle: (elementId: string, lifecycle: ElementLifecycle) =>
+    callApi<LibraryElement>("set_element_lifecycle", { elementId, lifecycle }),
+  addElementAsset: (
+    elementId: string,
+    assetId: string,
+    angleLabel: string,
+    makeCover = false,
+  ) =>
+    callApi<LibraryElement>("add_element_asset", {
+      elementId,
+      assetId,
+      angleLabel,
+      makeCover,
+    }),
+  setElementCover: (elementId: string, elementAssetId: string) =>
+    callApi<LibraryElement>("set_element_cover", {
+      elementId,
+      elementAssetId,
+    }),
+  createCollection: (
+    projectId: string | null,
+    name: string,
+    description = "",
+  ) =>
+    callApi<Collection>("create_collection", { projectId, name, description }),
+  listCollections: (
+    projectId: string | null = null,
+    includeAttachments = true,
+  ) =>
+    callApi<Collection[]>("list_collections", { projectId, includeAttachments }),
+  addCollectionItem: (
+    collectionId: string,
+    itemType: "asset" | "element",
+    itemId: string,
+  ) =>
+    callApi<Collection>("add_collection_item", {
+      collectionId,
+      itemType,
+      itemId,
+    }),
+  removeCollectionItem: (
+    collectionId: string,
+    itemType: "asset" | "element",
+    itemId: string,
+  ) =>
+    callApi<Collection>("remove_collection_item", {
+      collectionId,
+      itemType,
+      itemId,
+    }),
+  attachToProject: (
+    projectId: string,
+    targetType: "asset" | "element" | "collection",
+    targetId: string,
+  ) =>
+    callApi<ProjectAttachment>("attach_to_project", {
+      projectId,
+      targetType,
+      targetId,
+    }),
+  listProjectAttachments: (projectId: string) =>
+    callApi<ProjectAttachment[]>("list_project_attachments", { projectId }),
+  detachFromProject: (
+    projectId: string,
+    targetType: "asset" | "element" | "collection",
+    targetId: string,
+  ) =>
+    callApi<boolean>("detach_from_project", {
+      projectId,
+      targetType,
+      targetId,
+    }),
+  listStylePresets: () => callApi<StylePreset[]>("list_style_presets"),
+  getCreativeDirection: (
+    projectId: string,
+    scopeKind: DirectionScope,
+    scopeId: string,
+  ) =>
+    callApi<CreativeDirection | null>("get_creative_direction", {
+      projectId,
+      scopeKind,
+      scopeId,
+    }),
+  upsertCreativeDirection: (req: UpsertCreativeDirectionRequest) =>
+    callApi<CreativeDirection>(
+      "upsert_creative_direction",
+      req as unknown as Record<string, unknown>,
+    ),
+  getEffectiveDirection: (
+    projectId: string,
+    videoId?: string | null,
+    sceneId?: string | null,
+    shotId?: string | null,
+  ) =>
+    callApi<EffectiveDirection>("get_effective_direction", {
+      projectId,
+      ...(videoId ? { videoId } : {}),
+      ...(sceneId ? { sceneId } : {}),
+      ...(shotId ? { shotId } : {}),
+    }),
+  getProjectBible: (projectId: string) =>
+    callApi<ProjectBible>("get_project_bible", { projectId }),
+  upsertProjectBible: (req: UpsertProjectBibleRequest) =>
+    callApi<ProjectBible>(
+      "upsert_project_bible",
+      req as unknown as Record<string, unknown>,
+    ),
 };

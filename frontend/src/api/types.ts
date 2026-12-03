@@ -14,6 +14,33 @@ export type BudgetSummary = {
 	active_jobs: number,
 };
 
+/**  Apple Photos-style Collection grouping any mix of Media Assets and/or Library Elements. */
+export type Collection = {
+	id: string,
+	scope: string,
+	project_id: string | null,
+	name: string,
+	description: string,
+	item_count: number,
+	/**  Up to 4 SHA-256 digests for rendering a 2x2 album mosaic cover. */
+	mosaic_shas: string[],
+	items: CollectionItem[],
+	created_at_ms: string,
+	updated_at_ms: string,
+};
+
+/**  Single entry inside a Day-0 Collection album. */
+export type CollectionItem = {
+	id: string,
+	collection_id: string,
+	/**  `"asset"` or `"element"`. */
+	item_type: string,
+	item_id: string,
+	sort_order: number,
+	display_name: string,
+	preview_sha256: string | null,
+};
+
 /**  Upfront cost & budget authorization check for a single job or batch. */
 export type CostEstimate = {
 	item_count: number,
@@ -22,6 +49,87 @@ export type CostEstimate = {
 	within_budget: boolean,
 	requires_confirmation: boolean,
 	warning: string | null,
+};
+
+/**  Request payload for creating a new typed Library element. */
+export type CreateElementRequest = {
+	projectId?: string | null,
+	kind: ElementKind,
+	name: string,
+	description?: string,
+	promptNotes?: string,
+	initialAssetIds?: string[],
+};
+
+/**  Persisted Creative Direction layer at a specific scope (`project`, `video`, `scene`, or `shot`). */
+export type CreativeDirection = {
+	id: string,
+	project_id: string,
+	scope_kind: DirectionScope,
+	scope_id: string,
+	preset_id: string | null,
+	visual_style: string,
+	lighting: string,
+	color_palette: string,
+	camera_grammar: string,
+	lens_language: string,
+	pacing: string,
+	audio_mood: string,
+	negative_prompt: string,
+	revision: number,
+	updated_at_ms: string,
+};
+
+/**  Inheritance hierarchy level for a Creative Direction record. */
+export type DirectionScope = "project" | "video" | "scene" | "shot";
+
+/**
+ *  Merged effective direction resolved from Project -> Video -> Scene -> Shot,
+ *  along with a compiled prompt prefix for consistent generation.
+ */
+export type EffectiveDirection = {
+	visual_style: string,
+	lighting: string,
+	color_palette: string,
+	camera_grammar: string,
+	lens_language: string,
+	pacing: string,
+	audio_mood: string,
+	negative_prompt: string,
+	compiled_prompt_prefix: string,
+};
+
+/**  Multi-angle reference asset attached to a specific revision of a Library element. */
+export type ElementAsset = {
+	id: string,
+	element_id: string,
+	revision_number: number,
+	asset_id: string,
+	angle_label: string,
+	is_cover: boolean,
+	sort_order: number,
+	asset: MediaAsset,
+};
+
+/**  Canonical typed Library element categories from the studio domain model. */
+export type ElementKind = "character" | "voice" | "costume" | "location" | "prop" | "vehicle" | "creature" | "style" | "music" | "sound" | "reference";
+
+/**
+ *  Element revision lifecycle state. Locked revisions are immutable; editing a
+ *  locked element automatically creates `v(N+1)` as a fresh Draft.
+ */
+export type ElementLifecycle = "draft" | "approved" | "locked";
+
+/**  Immutable revision snapshot for a Library element. */
+export type ElementRevision = {
+	id: string,
+	element_id: string,
+	revision_number: number,
+	lifecycle: ElementLifecycle,
+	name: string,
+	description: string,
+	prompt_notes: string,
+	created_at_ms: string,
 };
 
 /**  Persisted durable generation job record. */
@@ -53,6 +161,25 @@ export type GenerationJobResult = {
 
 /**  Lifecycle state of a durable generation job. */
 export type JobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
+
+/**  Full Library element with its active revision gallery and revision history. */
+export type LibraryElement = {
+	id: string,
+	/**  `"global"` (shared across all projects) or `"project"` (scoped to `project_id`). */
+	scope: string,
+	project_id: string | null,
+	kind: ElementKind,
+	name: string,
+	description: string,
+	prompt_notes: string,
+	current_revision: number,
+	lifecycle: ElementLifecycle,
+	cover_blob_sha256: string | null,
+	assets: ElementAsset[],
+	revisions: ElementRevision[],
+	created_at_ms: string,
+	updated_at_ms: string,
+};
 
 /**  Logical media object referencing an immutable SHA-256 blob in the CAS. */
 export type MediaAsset = {
@@ -126,6 +253,35 @@ export type Project = {
 	cover_asset_id: string | null,
 	/**  Creation timestamp (Unix milliseconds as string for lossless JS/TS interop). */
 	created_at_ms: string,
+};
+
+/**
+ *  Smart Link attaching a Global asset, element, or collection into a Project
+ *  with zero blob duplication and optional immutable revision pinning.
+ */
+export type ProjectAttachment = {
+	id: string,
+	project_id: string,
+	/**  `"asset"`, `"element"`, or `"collection"`. */
+	target_type: string,
+	target_id: string,
+	/**  Automatically pinned when attaching a Locked element; `None` live-tracks Drafts. */
+	pinned_revision: number | null,
+	target_name: string,
+	target_kind: string | null,
+	preview_sha256: string | null,
+	created_at_ms: string,
+};
+
+/**  Persistent narrative Bible for a production universe. */
+export type ProjectBible = {
+	project_id: string,
+	logline: string,
+	world_rules: string,
+	character_relationships: string,
+	continuity_notes: string,
+	episode_arc: string,
+	updated_at_ms: string,
 };
 
 /**  Static capability metadata for a provider backend. */
@@ -215,6 +371,22 @@ export type StudioSettings = {
 	onboarding_completed: boolean,
 };
 
+/**  Curated one-click visual & directorial style preset for non-technical creatives. */
+export type StylePreset = {
+	id: string,
+	name: string,
+	tagline: string,
+	swatch_hex: string,
+	visual_style: string,
+	lighting: string,
+	color_palette: string,
+	camera_grammar: string,
+	lens_language: string,
+	pacing: string,
+	audio_mood: string,
+	negative_prompt: string,
+};
+
 /**  Parameters accepted when submitting a new generation job. */
 export type SubmitJobRequest = {
 	projectId?: string | null,
@@ -229,4 +401,38 @@ export type SubmitJobRequest = {
 	durationSecs?: number | null,
 	colorHex?: string | null,
 	confirmPaid?: boolean,
+};
+
+/**  Request payload for updating a Library element (auto-forks `v(N+1)` if locked). */
+export type UpdateElementRequest = {
+	elementId: string,
+	name: string,
+	description?: string,
+	promptNotes?: string,
+};
+
+/**  Request payload to create or update a Creative Direction layer. */
+export type UpsertCreativeDirectionRequest = {
+	projectId: string,
+	scopeKind: DirectionScope,
+	scopeId: string,
+	presetId?: string | null,
+	visualStyle?: string,
+	lighting?: string,
+	colorPalette?: string,
+	cameraGrammar?: string,
+	lensLanguage?: string,
+	pacing?: string,
+	audioMood?: string,
+	negativePrompt?: string,
+};
+
+/**  Request payload to save a Project Bible. */
+export type UpsertProjectBibleRequest = {
+	projectId: string,
+	logline?: string,
+	worldRules?: string,
+	characterRelationships?: string,
+	continuityNotes?: string,
+	episodeArc?: string,
 };
