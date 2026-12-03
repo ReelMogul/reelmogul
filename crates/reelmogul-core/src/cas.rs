@@ -4,7 +4,7 @@
 //! Crash-safe SHA-256 content-addressable blob store (CAS) and HTTP byte-range parsing.
 
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -241,6 +241,53 @@ pub fn parse_byte_range(header_val: &str, total_size: u64) -> Option<(u64, u64)>
         return None;
     }
     Some((start, end))
+}
+
+/// Maximum bytes served in a single `206 Partial Content` chunk (4 MiB) so
+/// streaming large multi-GB videos stays bounded in memory.
+pub const MAX_RANGE_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Byte slice returned for an HTTP/custom-protocol media request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlobSlice {
+    /// Complete blob response (`200 OK`).
+    Full { bytes: Vec<u8>, total_size: u64 },
+    /// Partial range response (`206 Partial Content`, inclusive `start..=end`).
+    Partial {
+        bytes: Vec<u8>,
+        start: u64,
+        end: u64,
+        total_size: u64,
+    },
+    /// Unsatisfiable range (`416 Range Not Satisfiable`).
+    RangeNotSatisfiable { total_size: u64 },
+}
+
+/// Reads either the full blob or a bounded RFC 9110 byte range from `path`.
+pub fn read_blob_range(path: &Path, range_header: Option<&str>) -> Result<BlobSlice, CoreError> {
+    let mut file = File::open(path)?;
+    let total_size = file.metadata()?.len();
+
+    if let Some(hdr) = range_header {
+        let Some((start, requested_end)) = parse_byte_range(hdr, total_size) else {
+            return Ok(BlobSlice::RangeNotSatisfiable { total_size });
+        };
+        let end = requested_end.min(start.saturating_add(MAX_RANGE_CHUNK_BYTES - 1));
+        let len = (end - start + 1) as usize;
+        file.seek(SeekFrom::Start(start))?;
+        let mut bytes = vec![0u8; len];
+        file.read_exact(&mut bytes)?;
+        return Ok(BlobSlice::Partial {
+            bytes,
+            start,
+            end,
+            total_size,
+        });
+    }
+
+    let mut bytes = Vec::with_capacity(usize::try_from(total_size).unwrap_or(0));
+    file.read_to_end(&mut bytes)?;
+    Ok(BlobSlice::Full { bytes, total_size })
 }
 
 #[cfg(test)]

@@ -342,6 +342,48 @@ impl StudioStore {
         })
     }
 
+    /// Decodes base64-encoded media bytes, ingests them into CAS, probes metadata,
+    /// generates a thumbnail if applicable, and persists a `MediaAsset`.
+    pub fn import_media_base64(
+        &self,
+        filename: &str,
+        data_base64: &str,
+        project_id: Option<&str>,
+        source: &str,
+        provenance_json: &str,
+    ) -> Result<MediaAsset, CoreError> {
+        use base64::Engine as _;
+
+        let safe_name = Path::new(filename)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.trim().is_empty())
+            .ok_or_else(|| CoreError::InvalidInput("filename must not be empty".to_string()))?;
+
+        // Strip optional data URL prefix (e.g. "data:image/png;base64,...").
+        let raw_b64 = data_base64
+            .split_once(',')
+            .map_or(data_base64, |(_, rhs)| rhs)
+            .trim();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(raw_b64)
+            .map_err(|e| CoreError::InvalidInput(format!("invalid base64 media payload: {e}")))?;
+        if bytes.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "uploaded media file is empty".to_string(),
+            ));
+        }
+
+        let staging_file = self
+            .data_dir
+            .join("staging")
+            .join(format!("upload-{}-{safe_name}", unix_millis()));
+        fs::write(&staging_file, &bytes)?;
+        let res = self.import_media_file(&staging_file, project_id, source, provenance_json);
+        let _ = fs::remove_file(&staging_file);
+        res
+    }
+
     /// Generates a deterministic 2-second H.264+AAC demo clip via FFmpeg and
     /// ingests it into the CAS & SQLite catalog (zero API keys required).
     pub fn create_demo_video_asset(

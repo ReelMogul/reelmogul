@@ -61,7 +61,7 @@ export default function App() {
     // Invalidate any in-flight background refresh so it cannot clobber submit errors.
     requestIdRef.current += 1;
     try {
-      await commands.createProject(projectName);
+      await commands.createProject(projectName, null);
       if (!mountedRef.current) return;
       setProjectName("");
       await refresh();

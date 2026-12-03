@@ -17,7 +17,9 @@ pub mod project;
 pub mod providers;
 pub mod storage;
 
-pub use cas::{CasStore, StoredBlob, parse_byte_range, validate_sha256};
+pub use cas::{
+    BlobSlice, CasStore, StoredBlob, parse_byte_range, read_blob_range, validate_sha256,
+};
 pub use error::CoreError;
 pub use media::{MediaKind, MediaProbe};
 pub use project::{MediaAsset, PingInfo, Project, StudioSettings};

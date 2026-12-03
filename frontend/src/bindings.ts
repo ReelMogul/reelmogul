@@ -6,11 +6,83 @@ import type { InvokeOptions } from "@tauri-apps/api/core";
 /** Commands */
 export const commands = {
 	ping: (options?: InvokeOptions) => __TAURI_INVOKE<PingInfo>("ping", undefined, options),
-	createProject: (name: string, options?: InvokeOptions) => __TAURI_INVOKE<Project_Serialize>("create_project", { name }, options),
+	getSettings: (options?: InvokeOptions) => __TAURI_INVOKE<StudioSettings>("get_settings", undefined, options),
+	updateSettings: (settings: StudioSettings, options?: InvokeOptions) => __TAURI_INVOKE<StudioSettings>("update_settings", { settings }, options),
+	createProject: (name: string, description: string | null, options?: InvokeOptions) => __TAURI_INVOKE<Project_Serialize>("create_project", { name, description }, options),
 	listProjects: (options?: InvokeOptions) => __TAURI_INVOKE<Project_Serialize[]>("list_projects", undefined, options),
+	importMediaFile: (path: string, projectId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<MediaAsset_Serialize>("import_media_file", { path, projectId }, options),
+	importMediaBase64: (filename: string, dataBase64: string, projectId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<MediaAsset_Serialize>("import_media_base64", { filename, dataBase64, projectId }, options),
+	createDemoVideo: (projectId: string | null, label: string, colorHex: string, options?: InvokeOptions) => __TAURI_INVOKE<MediaAsset_Serialize>("create_demo_video", { projectId, label, colorHex }, options),
+	listMediaAssets: (projectId: string | null, options?: InvokeOptions) => __TAURI_INVOKE<MediaAsset_Serialize[]>("list_media_assets", { projectId }, options),
 };
 
 /* Types */
+/**  Logical media object referencing an immutable SHA-256 blob in the CAS. */
+export type MediaAsset = MediaAsset_Serialize | MediaAsset_Deserialize;
+
+/**  Logical media object referencing an immutable SHA-256 blob in the CAS. */
+export type MediaAsset_Deserialize = {
+	/**  Stable logical asset identifier. */
+	id: string,
+	/**  Optional owning project ID (`None` = Global Studio Library). */
+	project_id?: string | null,
+	/**  Immutable SHA-256 digest of the original media bytes. */
+	blob_sha256: string,
+	/**  Optional SHA-256 digest of a generated preview thumbnail (JPEG). */
+	thumbnail_sha256?: string | null,
+	/**  High-level media type (`image`, `video`, `audio`). */
+	kind: MediaKind,
+	/**  MIME type used when serving via `media://`. */
+	mime_type: string,
+	/**  Original or display filename. */
+	filename: string,
+	/**  File size in bytes (string for lossless JS/TS interop on multi-GB media). */
+	byte_size: string,
+	/**  Pixel width for images/videos. */
+	width?: number | null,
+	/**  Pixel height for images/videos. */
+	height?: number | null,
+	/**  Duration in milliseconds for videos/audio. */
+	duration_ms?: number | null,
+	/**  Provenance origin (`uploaded`, `generated`, `assembled`, `demo`). */
+	source: string,
+	/**  Creation timestamp (Unix milliseconds as string). */
+	created_at_ms: string,
+};
+
+/**  Logical media object referencing an immutable SHA-256 blob in the CAS. */
+export type MediaAsset_Serialize = {
+	/**  Stable logical asset identifier. */
+	id: string,
+	/**  Optional owning project ID (`None` = Global Studio Library). */
+	project_id: string | null,
+	/**  Immutable SHA-256 digest of the original media bytes. */
+	blob_sha256: string,
+	/**  Optional SHA-256 digest of a generated preview thumbnail (JPEG). */
+	thumbnail_sha256: string | null,
+	/**  High-level media type (`image`, `video`, `audio`). */
+	kind: MediaKind,
+	/**  MIME type used when serving via `media://`. */
+	mime_type: string,
+	/**  Original or display filename. */
+	filename: string,
+	/**  File size in bytes (string for lossless JS/TS interop on multi-GB media). */
+	byte_size: string,
+	/**  Pixel width for images/videos. */
+	width: number | null,
+	/**  Pixel height for images/videos. */
+	height: number | null,
+	/**  Duration in milliseconds for videos/audio. */
+	duration_ms: number | null,
+	/**  Provenance origin (`uploaded`, `generated`, `assembled`, `demo`). */
+	source: string,
+	/**  Creation timestamp (Unix milliseconds as string). */
+	created_at_ms: string,
+};
+
+/**  High-level media category for an ingested asset. */
+export type MediaKind = "image" | "video" | "audio";
+
 /**  Health and storage status returned by the studio engine `ping` command. */
 export type PingInfo = {
 	/**  Engine health status string (always `"ok"` when healthy). */
@@ -54,4 +126,14 @@ export type Project_Serialize = {
 	cover_asset_id: string | null,
 	/**  Creation timestamp (Unix milliseconds as string for lossless JS/TS interop). */
 	created_at_ms: string,
+};
+
+/**  User-facing studio preferences persisted in SQLite. */
+export type StudioSettings = {
+	/**  Visual theme (`"dark"` or `"light"`). */
+	theme: string,
+	/**  Preferred AI workflow mode (`"demo"`, `"gemini"`, `"openai_compat"`, `"none"`). */
+	ai_mode: string,
+	/**  Whether the user has completed or dismissed the first-run Welcome Sheet. */
+	onboarding_completed: boolean,
 };

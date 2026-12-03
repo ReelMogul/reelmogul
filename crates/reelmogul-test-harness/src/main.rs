@@ -1,20 +1,21 @@
 // Copyright 2026 Bloq Inc.
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Dev/test-only loopback HTTP IPC harness for Tier 2 headless Playwright E2E.
+//! Dev/test-only loopback HTTP IPC & media harness for Tier 2 headless Playwright E2E.
 //!
 //! Exposes the exact same `reelmogul-core` operations as `reelmogul-desktop`
-//! over `POST http://127.0.0.1:<port>/ipc/{cmd}` so Headless Chromium can drive
-//! the real React frontend + real Rust core + real SQLite storage.
+//! over `POST http://127.0.0.1:<port>/ipc/{cmd}` and Range-capable media over
+//! `GET http://127.0.0.1:<port>/media/{sha256}`.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use axum::body::Body;
 use axum::extract::{Path, State};
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, Response, StatusCode, header};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use reelmogul_core::StudioStore;
+use reelmogul_core::{BlobSlice, StudioSettings, StudioStore, read_blob_range};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tower_http::cors::CorsLayer;
@@ -32,10 +33,109 @@ struct HarnessState {
 #[derive(Deserialize)]
 struct CreateProjectArgs {
     name: String,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct UpdateSettingsArgs {
+    settings: StudioSettings,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportMediaFileArgs {
+    path: String,
+    #[serde(default)]
+    project_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportMediaBase64Args {
+    filename: String,
+    data_base64: String,
+    #[serde(default)]
+    project_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateDemoVideoArgs {
+    #[serde(default)]
+    project_id: Option<String>,
+    label: String,
+    color_hex: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ListMediaAssetsArgs {
+    #[serde(default)]
+    project_id: Option<String>,
 }
 
 async fn health() -> Json<Value> {
     Json(json!({ "status": "ok" }))
+}
+
+async fn serve_media(
+    State(state): State<HarnessState>,
+    Path(sha256): Path<String>,
+    headers: HeaderMap,
+) -> Response<Body> {
+    let store = Arc::clone(&state.store);
+    let range_hdr = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    let result = tokio::task::spawn_blocking(move || {
+        let (path, mime) = store.resolve_blob(&sha256)?;
+        let slice = read_blob_range(&path, range_hdr.as_deref())?;
+        Ok::<_, reelmogul_core::CoreError>((mime, slice))
+    })
+    .await;
+
+    match result {
+        Ok(Ok((mime, BlobSlice::Full { bytes, total_size }))) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, mime)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_LENGTH, total_size.to_string())
+            .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+            .body(Body::from(bytes))
+            .expect("200 response"),
+        Ok(Ok((
+            mime,
+            BlobSlice::Partial {
+                bytes,
+                start,
+                end,
+                total_size,
+            },
+        ))) => Response::builder()
+            .status(StatusCode::PARTIAL_CONTENT)
+            .header(header::CONTENT_TYPE, mime)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(
+                header::CONTENT_RANGE,
+                format!("bytes {start}-{end}/{total_size}"),
+            )
+            .header(header::CONTENT_LENGTH, bytes.len().to_string())
+            .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+            .body(Body::from(bytes))
+            .expect("206 response"),
+        Ok(Ok((_, BlobSlice::RangeNotSatisfiable { total_size }))) => Response::builder()
+            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+            .header(header::CONTENT_RANGE, format!("bytes */{total_size}"))
+            .body(Body::empty())
+            .expect("416 response"),
+        _ => Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .body(Body::from("media blob not found"))
+            .expect("404 response"),
+    }
 }
 
 async fn dispatch_ipc(
@@ -46,19 +146,84 @@ async fn dispatch_ipc(
     let store = Arc::clone(&state.store);
     match cmd.as_str() {
         "ping" => run_blocking(move || store.ping()).await,
+        "get_settings" => run_blocking(move || store.get_settings()).await,
+        "update_settings" => match serde_json::from_value::<UpdateSettingsArgs>(args) {
+            Ok(parsed) => run_blocking(move || store.update_settings(parsed.settings)).await,
+            Err(err) => bad_args(err),
+        },
         "list_projects" => run_blocking(move || store.list_projects()).await,
         "create_project" => match serde_json::from_value::<CreateProjectArgs>(args) {
-            Ok(parsed) => run_blocking(move || store.create_project(&parsed.name)).await,
-            Err(err) => (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "err": format!("invalid arguments: {err}") })),
-            ),
+            Ok(parsed) => {
+                run_blocking(move || {
+                    store.create_project_with_description(
+                        &parsed.name,
+                        parsed.description.as_deref().unwrap_or(""),
+                    )
+                })
+                .await
+            }
+            Err(err) => bad_args(err),
+        },
+        "import_media_file" => match serde_json::from_value::<ImportMediaFileArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || {
+                    store.import_media_file(
+                        &parsed.path,
+                        parsed.project_id.as_deref(),
+                        "uploaded",
+                        "{}",
+                    )
+                })
+                .await
+            }
+            Err(err) => bad_args(err),
+        },
+        "import_media_base64" => match serde_json::from_value::<ImportMediaBase64Args>(args) {
+            Ok(parsed) => {
+                run_blocking(move || {
+                    store.import_media_base64(
+                        &parsed.filename,
+                        &parsed.data_base64,
+                        parsed.project_id.as_deref(),
+                        "uploaded",
+                        "{}",
+                    )
+                })
+                .await
+            }
+            Err(err) => bad_args(err),
+        },
+        "create_demo_video" => match serde_json::from_value::<CreateDemoVideoArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || {
+                    store.create_demo_video_asset(
+                        parsed.project_id.as_deref(),
+                        &parsed.label,
+                        &parsed.color_hex,
+                    )
+                })
+                .await
+            }
+            Err(err) => bad_args(err),
+        },
+        "list_media_assets" => match serde_json::from_value::<ListMediaAssetsArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || store.list_media_assets(parsed.project_id.as_deref())).await
+            }
+            Err(err) => bad_args(err),
         },
         other => (
             StatusCode::NOT_FOUND,
             Json(json!({ "err": format!("unknown IPC command: {other}") })),
         ),
     }
+}
+
+fn bad_args(err: serde_json::Error) -> (StatusCode, Json<Value>) {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "err": format!("invalid arguments: {err}") })),
+    )
 }
 
 async fn run_blocking<T, E, F>(f: F) -> (StatusCode, Json<Value>)
@@ -79,9 +244,6 @@ where
 fn to_ipc_response<T: serde::Serialize, E: std::fmt::Display>(
     result: Result<T, E>,
 ) -> (StatusCode, Json<Value>) {
-    // Return HTTP 200 for both Ok and domain Err envelopes (matching Tauri IPC
-    // semantics so expected domain validation errors do not emit bogus HTTP 400
-    // network noise in headless browser console checks).
     match result {
         Ok(value) => (StatusCode::OK, Json(json!({ "ok": value }))),
         Err(err) => (StatusCode::OK, Json(json!({ "err": err.to_string() }))),
@@ -105,11 +267,17 @@ async fn main() {
     let cors = CorsLayer::new()
         .allow_origin(origin_header)
         .allow_methods([Method::GET, Method::POST])
-        .allow_headers([header::CONTENT_TYPE]);
+        .allow_headers([header::CONTENT_TYPE, header::RANGE])
+        .expose_headers([
+            header::CONTENT_RANGE,
+            header::ACCEPT_RANGES,
+            header::CONTENT_LENGTH,
+        ]);
 
     let app = Router::new()
         .route("/health", get(health))
         .route("/ipc/{cmd}", post(dispatch_ipc))
+        .route("/media/{sha256}", get(serve_media))
         .layer(cors)
         .with_state(HarnessState {
             store: Arc::new(store),
