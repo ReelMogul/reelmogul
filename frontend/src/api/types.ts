@@ -61,6 +61,14 @@ export type CreateElementRequest = {
 	initialAssetIds?: string[],
 };
 
+/**  Request payload for creating a new Video / Episode inside a Project. */
+export type CreateVideoRequest = {
+	projectId: string,
+	title: string,
+	synopsis?: string,
+	scriptText?: string,
+};
+
 /**  Persisted Creative Direction layer at a specific scope (`project`, `video`, `scene`, or `shot`). */
 export type CreativeDirection = {
 	id: string,
@@ -159,6 +167,16 @@ export type GenerationJobResult = {
 	output_asset: MediaAsset | null,
 };
 
+/**  Individual step inside the guided Production Flow. */
+export type GuideStep = {
+	id: string,
+	label: string,
+	room_id: string,
+	/**  `"complete"`, `"current"`, or `"upcoming"`. */
+	status: string,
+	summary: string,
+};
+
 /**  Lifecycle state of a durable generation job. */
 export type JobStatus = "queued" | "running" | "completed" | "failed" | "cancelled";
 
@@ -239,6 +257,18 @@ export type PingInfo = {
 	asset_count: number,
 	/**  Authenticated local base URL for streaming CAS media blobs (`{media_base_url}/{sha256}`). */
 	media_base_url: string,
+};
+
+/**  Collapsible Apple-style "Next Step" Production Guide payload so users are never lost. */
+export type ProductionGuide = {
+	project_id: string,
+	completed_count: number,
+	total_count: number,
+	next_step_title: string,
+	next_step_detail: string,
+	next_step_room: string,
+	next_step_cta: string,
+	steps: GuideStep[],
 };
 
 /**  Summary of a persisted ReelMogul project. */
@@ -338,6 +368,28 @@ export type ProviderTestResult = {
 	latency_ms: number,
 };
 
+/**  A screenplay scene inside a `Video`. */
+export type Scene = {
+	id: string,
+	video_id: string,
+	scene_number: number,
+	heading: string,
+	location_name: string,
+	time_of_day: string,
+	summary: string,
+	created_at_ms: string,
+	updated_at_ms: string,
+};
+
+/**  Summary returned after parsing & extracting a script into scenes, shots, and cast/locations. */
+export type ScriptBreakdownResult = {
+	detail: VideoDetail,
+	extracted_characters: string[],
+	extracted_locations: string[],
+	created_element_count: number,
+	reused_element_count: number,
+};
+
 /**  Safe, non-secret summary of a provider's stored credential returned to the UI. */
 export type SecretStatus = {
 	/**  Whether a non-empty credential is currently available. */
@@ -359,6 +411,31 @@ export type ServerConnection = {
 	token: string,
 	/**  Authenticated media base URL (`{base_url}/m/{token}`) for `<img>/<video>/<audio>`. */
 	media_base_url: string,
+};
+
+/**  An individual storyboarded & shootable shot inside a `Scene`. */
+export type Shot = {
+	id: string,
+	scene_id: string,
+	video_id: string,
+	shot_number: number,
+	title: string,
+	description: string,
+	dialogue_speaker: string,
+	dialogue_line: string,
+	framing: string,
+	camera_movement: string,
+	lens_mm: number,
+	lighting_note: string,
+	duration_ms: number,
+	still_asset_id: string | null,
+	still_blob_sha256: string | null,
+	linked_element_ids: string[],
+	linked_collection_ids: string[],
+	is_stale: boolean,
+	stale_reason: string | null,
+	created_at_ms: string,
+	updated_at_ms: string,
 };
 
 /**  User-facing studio preferences persisted in SQLite. */
@@ -411,6 +488,22 @@ export type UpdateElementRequest = {
 	promptNotes?: string,
 };
 
+/**  Request payload for updating a Shot's camera, timing, dialogue, or linked references. */
+export type UpdateShotRequest = {
+	shotId: string,
+	title: string,
+	description?: string,
+	dialogueSpeaker?: string,
+	dialogueLine?: string,
+	framing?: string,
+	cameraMovement?: string,
+	lensMm?: number,
+	lightingNote?: string,
+	durationMs?: number,
+	linkedElementIds?: string[],
+	linkedCollectionIds?: string[],
+};
+
 /**  Request payload to create or update a Creative Direction layer. */
 export type UpsertCreativeDirectionRequest = {
 	projectId: string,
@@ -435,4 +528,32 @@ export type UpsertProjectBibleRequest = {
 	characterRelationships?: string,
 	continuityNotes?: string,
 	episodeArc?: string,
+};
+
+/**  A single episode, short film, or video inside a ReelMogul Project. */
+export type Video = {
+	id: string,
+	project_id: string,
+	title: string,
+	episode_number: number,
+	synopsis: string,
+	script_text: string,
+	fps_num: number,
+	fps_den: number,
+	width: number,
+	height: number,
+	animatic_asset_id: string | null,
+	animatic_blob_sha256: string | null,
+	scene_count: number,
+	shot_count: number,
+	storyboarded_shot_count: number,
+	created_at_ms: string,
+	updated_at_ms: string,
+};
+
+/**  Complete scene-and-shot breakdown returned for Writer's Room / Storyboard. */
+export type VideoDetail = {
+	video: Video,
+	scenes: Scene[],
+	shots: Shot[],
 };

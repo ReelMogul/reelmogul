@@ -249,7 +249,7 @@ test("Phase 1 Tier 2: Welcome Sheet, Apple shell, theme, CAS media upload + Rang
     await page.getByTestId("nav-room-library").click();
     await expect(page.getByTestId("library-room")).toBeVisible();
     await page.getByTestId("nav-room-storyboard").click();
-    await expect(page.getByTestId("room-placeholder-storyboard")).toBeVisible();
+    await expect(page.getByTestId("storyboard-room")).toBeVisible();
     await page.getByTestId("nav-room-studio").click();
 
     // Restart the Rust server on the same SQLite + CAS dir to verify durability
@@ -613,6 +613,142 @@ test("Phase 3 Tier 2: Day-0 Library upload/gen, Collections mosaic, multi-angle 
     await expect(page.getByTestId("bible-logline")).toHaveValue(
       /12-second-delayed SOS/,
     );
+
+    expect(consoleErrors, "unexpected browser console errors").toEqual([]);
+    expect(pageErrors, "unexpected uncaught page errors").toEqual([]);
+  } finally {
+    await stopProcess(server);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("Phase 4 Tier 2: Script-First SLOPCANNON Guided Flow, Writer's Room breakdown, Storyboard stills, and playable FFmpeg Animatic", async ({
+  page,
+}) => {
+  const dataDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "reelmogul-tier2-p4-"),
+  );
+  const serverPort = await allocateFreePort();
+  const serverToken = crypto.randomBytes(32).toString("hex");
+  const serverUrl = `http://127.0.0.1:${serverPort}`;
+  fs.mkdirSync(ARTIFACTS_DIR, { recursive: true });
+
+  let server: ChildProcess | null = startServer(
+    dataDir,
+    serverPort,
+    serverToken,
+  );
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  page.on("pageerror", (err) => pageErrors.push(err.message));
+
+  try {
+    await waitForHealth(serverUrl, server);
+    await page.addInitScript(
+      (conn: { base_url: string; token: string; media_base_url: string }) => {
+        (
+          window as unknown as {
+            __REELMOGUL_SERVER__: {
+              base_url: string;
+              token: string;
+              media_base_url: string;
+            };
+          }
+        ).__REELMOGUL_SERVER__ = conn;
+      },
+      {
+        base_url: serverUrl,
+        token: serverToken,
+        media_base_url: `${serverUrl}/m/${serverToken}`,
+      },
+    );
+
+    await page.goto("/");
+    await page.getByTestId("welcome-start-btn").click();
+
+    // 1. Create Project -> Next Step Production Guide appears and points to Writer's Room
+    await page.getByTestId("project-name-input").fill("Beacon Nine");
+    await page.getByTestId("create-project-submit").click();
+    await expect(page.getByTestId("production-guide-banner")).toBeVisible();
+    await expect(page.getByTestId("guide-next-cta")).toContainText(
+      "Writer's Room",
+    );
+
+    // 2. Follow Next Step CTA directly into Writer's Room
+    await page.getByTestId("guide-next-cta").click();
+    await expect(page.getByTestId("writers-room")).toBeVisible();
+
+    // Load sample Fountain script and Analyze & Extract Cast, Locations & Shots
+    await page.getByTestId("load-sample-script-btn").click();
+    await page.getByTestId("analyze-script-btn").click();
+    await expect(page.getByTestId("breakdown-summary")).toContainText(
+      "Captain Mara",
+    );
+    await expect(page.getByTestId("extracted-shot-item")).toHaveCount(5);
+
+    // Next Step Guide automatically advances to Creative Direction!
+    await expect(page.getByTestId("guide-next-cta")).toContainText(
+      "Look & Style",
+    );
+
+    await page.screenshot({
+      path: path.join(ARTIFACTS_DIR, "phase4-writers-dark.png"),
+      fullPage: false,
+    });
+
+    // 3. Jump to Storyboard, edit Shot 1 duration, Generate All Stills, Render Animatic!
+    await page.getByTestId("goto-storyboard-btn").click();
+    await expect(page.getByTestId("storyboard-room")).toBeVisible();
+    await expect(page.getByTestId("shot-card-1")).toBeVisible();
+
+    await page.getByTestId("generate-all-stills-btn").click();
+    await expect(page.getByTestId("shot-still-img-5")).toBeVisible({
+      timeout: 20_000,
+    });
+
+    await page.getByTestId("render-animatic-btn").click();
+    const animVideo = page.getByTestId("animatic-video");
+    await expect(animVideo).toBeVisible({ timeout: 20_000 });
+    await expect
+      .poll(
+        async () =>
+          await animVideo.evaluate(
+            (el) =>
+              el instanceof HTMLVideoElement &&
+              el.readyState >= 1 &&
+              el.videoWidth === 640 &&
+              el.duration >= 8.0 &&
+              !el.error,
+          ),
+        { timeout: 15_000 },
+      )
+      .toBe(true);
+
+    // Capture Storyboard + Animatic Dark & Light screenshots
+    await page.screenshot({
+      path: path.join(ARTIFACTS_DIR, "phase4-storyboard-dark.png"),
+      fullPage: false,
+    });
+    await page.getByTestId("theme-toggle").click();
+    await page.screenshot({
+      path: path.join(ARTIFACTS_DIR, "phase4-storyboard-light.png"),
+      fullPage: false,
+    });
+
+    // 4. Restart server and verify extracted shots, stills, and Animatic persist
+    await stopProcess(server);
+    server = startServer(dataDir, serverPort, serverToken);
+    await waitForHealth(serverUrl, server);
+
+    await page.reload();
+    await page.getByTestId("nav-room-storyboard").click();
+    await expect(page.getByTestId("animatic-video")).toBeVisible({
+      timeout: 10_000,
+    });
+    await expect(page.getByTestId("shot-still-img-5")).toBeVisible();
 
     expect(consoleErrors, "unexpected browser console errors").toEqual([]);
     expect(pageErrors, "unexpected uncaught page errors").toEqual([]);

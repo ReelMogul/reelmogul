@@ -6,9 +6,11 @@ import { api } from "./api/client";
 import type {
   MediaAsset,
   PingInfo,
+  ProductionGuide,
   Project,
   StudioSettings,
 } from "./api/types";
+import { ProductionGuideBanner } from "./components/ProductionGuideBanner";
 import { Sidebar } from "./components/Sidebar";
 import { WelcomeModal } from "./components/WelcomeModal";
 import { setMediaBaseUrl } from "./lib/mediaUrl";
@@ -16,7 +18,9 @@ import { ROOMS, type RoomId } from "./lib/rooms";
 import { CreativeDirectionRoom } from "./rooms/CreativeDirectionRoom";
 import { LibraryRoom } from "./rooms/LibraryRoom";
 import { ProductionOfficeRoom } from "./rooms/ProductionOfficeRoom";
+import { StoryboardRoom } from "./rooms/StoryboardRoom";
 import { StudioRoom } from "./rooms/StudioRoom";
+import { WritersRoom } from "./rooms/WritersRoom";
 
 function formatError(err: unknown): string {
   if (typeof err === "string") return err;
@@ -40,6 +44,7 @@ export default function App() {
 
   const [assets, setAssets] = useState<MediaAsset[]>([]);
   const [selectedAsset, setSelectedAsset] = useState<MediaAsset | null>(null);
+  const [guide, setGuide] = useState<ProductionGuide | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
@@ -177,6 +182,28 @@ export default function App() {
     }
   };
 
+  const refreshGuide = useCallback(async (projectId: string | null) => {
+    if (!projectId) {
+      setGuide(null);
+      return;
+    }
+    try {
+      const next = await api.getProductionGuide(projectId);
+      if (mountedRef.current) setGuide(next);
+    } catch {
+      // Non-fatal; guide refreshes on next project mutation
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshGuide(activeProjectId);
+  }, [activeProjectId, refreshGuide]);
+
+  const handleProjectMutated = useCallback(async () => {
+    await refresh();
+    await refreshGuide(activeProjectId);
+  }, [refresh, refreshGuide, activeProjectId]);
+
   const activeRoomDef = ROOMS.find((r) => r.id === activeRoom) ?? ROOMS[0];
   const activeProject =
     projects.find((p) => p.id === activeProjectId) ?? null;
@@ -198,10 +225,18 @@ export default function App() {
         onToggleTheme={handleToggleTheme}
         onOpenWelcome={() => setWelcomeOpen(true)}
         ping={ping}
+        guide={guide}
       />
 
       <main className="flex-1 overflow-y-auto px-8 py-7">
         <div className="mx-auto max-w-6xl">
+          {guide && activeProject && activeRoom !== "production-office" && (
+            <ProductionGuideBanner
+              guide={guide}
+              activeRoom={activeRoom}
+              onNavigate={setActiveRoom}
+            />
+          )}
           {activeRoom === "studio" ? (
             <StudioRoom
               ping={ping}
@@ -220,12 +255,23 @@ export default function App() {
           ) : activeRoom === "library" ? (
             <LibraryRoom
               activeProject={activeProject}
-              onAssetsChanged={refresh}
+              onAssetsChanged={handleProjectMutated}
             />
           ) : activeRoom === "creative-direction" ? (
             <CreativeDirectionRoom
               activeProject={activeProject}
-              onMediaGenerated={refresh}
+              onMediaGenerated={handleProjectMutated}
+            />
+          ) : activeRoom === "writers-room" ? (
+            <WritersRoom
+              activeProject={activeProject}
+              onNavigate={setActiveRoom}
+              onProjectMutated={handleProjectMutated}
+            />
+          ) : activeRoom === "storyboard" ? (
+            <StoryboardRoom
+              activeProject={activeProject}
+              onProjectMutated={handleProjectMutated}
             />
           ) : activeRoom === "production-office" ? (
             <ProductionOfficeRoom

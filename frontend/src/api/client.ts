@@ -8,6 +8,7 @@ import type {
   Collection,
   CostEstimate,
   CreateElementRequest,
+  CreateVideoRequest,
   CreativeDirection,
   DirectionScope,
   EffectiveDirection,
@@ -20,20 +21,26 @@ import type {
   Modality,
   ModalityRoute,
   PingInfo,
+  ProductionGuide,
   Project,
   ProjectAttachment,
   ProjectBible,
   ProviderConfig,
   ProviderOverview,
   ProviderTestResult,
+  ScriptBreakdownResult,
   SecretStatus,
   ServerConnection,
+  Shot,
   StudioSettings,
   StylePreset,
   SubmitJobRequest,
   UpdateElementRequest,
+  UpdateShotRequest,
   UpsertCreativeDirectionRequest,
   UpsertProjectBibleRequest,
+  Video,
+  VideoDetail,
 } from "./types";
 
 declare global {
@@ -320,4 +327,44 @@ export const api = {
       "upsert_project_bible",
       req as unknown as Record<string, unknown>,
     ),
+  createVideo: (req: CreateVideoRequest) =>
+    callApi<Video>("create_video", req as unknown as Record<string, unknown>),
+  listVideos: (projectId: string) =>
+    callApi<Video[]>("list_videos", { projectId }),
+  getVideoDetail: (videoId: string) =>
+    callApi<VideoDetail>("get_video_detail", { videoId }),
+  updateVideoScript: (
+    videoId: string,
+    scriptText: string,
+    title?: string,
+    synopsis?: string,
+  ) =>
+    callApi<Video>("update_video_script", {
+      videoId,
+      scriptText,
+      ...(title !== undefined ? { title } : {}),
+      ...(synopsis !== undefined ? { synopsis } : {}),
+    }),
+  analyzeVideoScript: (videoId: string, autoCreateElements = true) =>
+    callApi<ScriptBreakdownResult>("analyze_video_script", {
+      videoId,
+      autoCreateElements,
+    }),
+  createShot: (
+    sceneId: string,
+    title: string,
+    description = "",
+    durationMs = 2500,
+  ) =>
+    callApi<Shot>("create_shot", { sceneId, title, description, durationMs }),
+  updateShot: (req: UpdateShotRequest) =>
+    callApi<Shot>("update_shot", req as unknown as Record<string, unknown>),
+  setShotStill: (shotId: string, assetId: string) =>
+    callApi<Shot>("set_shot_still", { shotId, assetId }),
+  generateShotStill: (shotId: string, confirmPaid = false) =>
+    callApi<Shot>("generate_shot_still", { shotId, confirmPaid }),
+  renderVideoAnimatic: (videoId: string) =>
+    callApi<MediaAsset>("render_video_animatic", { videoId }),
+  getProductionGuide: (projectId: string) =>
+    callApi<ProductionGuide>("get_production_guide", { projectId }),
 };

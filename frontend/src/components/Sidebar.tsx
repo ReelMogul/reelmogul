@@ -15,7 +15,7 @@ import {
   Sun,
   Tv,
 } from "lucide-react";
-import type { PingInfo, Project } from "../api/types";
+import type { PingInfo, ProductionGuide, Project } from "../api/types";
 import { ROOM_SECTIONS, ROOMS, type RoomId } from "../lib/rooms";
 
 interface SidebarProps {
@@ -28,6 +28,7 @@ interface SidebarProps {
   onToggleTheme: () => void;
   onOpenWelcome: () => void;
   ping: PingInfo | null;
+  guide: ProductionGuide | null;
 }
 
 const ROOM_ICONS: Record<RoomId, typeof Home> = {
@@ -51,7 +52,16 @@ export function Sidebar({
   onToggleTheme,
   onOpenWelcome,
   ping,
+  guide,
 }: SidebarProps) {
+  const roomStatusDot = (roomId: RoomId): "complete" | "current" | null => {
+    if (!guide) return null;
+    const matching = guide.steps.filter((s) => s.room_id === roomId);
+    if (matching.length === 0) return null;
+    if (matching.some((s) => s.status === "current")) return "current";
+    if (matching.every((s) => s.status === "complete")) return "complete";
+    return null;
+  };
   return (
     <aside
       aria-label="Studio navigation"
@@ -189,7 +199,27 @@ export function Sidebar({
                         }}
                       >
                         <Icon className="h-4 w-4 shrink-0" strokeWidth={1.75} />
-                        <span className="truncate">{room.label}</span>
+                        <span className="flex-1 truncate">{room.label}</span>
+                        {(() => {
+                          const dot = roomStatusDot(room.id);
+                          if (!dot) return null;
+                          return (
+                            <span
+                              title={
+                                dot === "complete"
+                                  ? "Stage complete"
+                                  : "Recommended next step"
+                              }
+                              className="h-2 w-2 shrink-0 rounded-full"
+                              style={{
+                                background:
+                                  dot === "complete"
+                                    ? "var(--rm-success)"
+                                    : "var(--rm-accent)",
+                              }}
+                            />
+                          );
+                        })()}
                       </button>
                     </li>
                   );

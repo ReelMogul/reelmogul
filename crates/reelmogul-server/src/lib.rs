@@ -18,10 +18,11 @@ use axum::middleware::{self, Next};
 use axum::routing::{get, post};
 use axum::{Json, response::IntoResponse};
 use reelmogul_core::{
-    BlobSlice, CoreError, CreateElementRequest, DirectionScope, ElementKind, ElementLifecycle,
-    Modality, ParsedRange, SecretStore, StudioSettings, StudioStore, SubmitJobRequest,
-    UpdateElementRequest, UpsertCreativeDirectionRequest, UpsertProjectBibleRequest,
-    parse_byte_range_rfc9110, read_blob_range, style_presets, test_provider_connection,
+    BlobSlice, CoreError, CreateElementRequest, CreateVideoRequest, DirectionScope, ElementKind,
+    ElementLifecycle, Modality, ParsedRange, SecretStore, StudioSettings, StudioStore,
+    SubmitJobRequest, UpdateElementRequest, UpdateShotRequest, UpsertCreativeDirectionRequest,
+    UpsertProjectBibleRequest, parse_byte_range_rfc9110, read_blob_range, style_presets,
+    test_provider_connection,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -295,6 +296,61 @@ struct GetEffectiveDirectionArgs {
     scene_id: Option<String>,
     #[serde(default)]
     shot_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VideoIdOnlyArgs {
+    video_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateVideoScriptArgs {
+    video_id: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    synopsis: Option<String>,
+    script_text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AnalyzeVideoScriptArgs {
+    video_id: String,
+    #[serde(default = "default_true")]
+    auto_create_elements: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateShotArgs {
+    scene_id: String,
+    title: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default = "default_shot_dur")]
+    duration_ms: u32,
+}
+
+fn default_shot_dur() -> u32 {
+    2500
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SetShotStillArgs {
+    shot_id: String,
+    asset_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GenerateShotStillArgs {
+    shot_id: String,
+    #[serde(default)]
+    confirm_paid: bool,
 }
 
 fn constant_time_eq(a: &str, b: &str) -> bool {
@@ -924,6 +980,132 @@ async fn dispatch_api(
             Ok(parsed) => run_blocking(move || store.upsert_project_bible(parsed)).await,
             Err(err) => bad_args(err),
         },
+        "create_video" => match serde_json::from_value::<CreateVideoRequest>(args) {
+            Ok(parsed) => run_blocking(move || store.create_video(parsed)).await,
+            Err(err) => bad_args(err),
+        },
+        "list_videos" => match serde_json::from_value::<ProjectIdOnlyArgs>(args) {
+            Ok(parsed) => run_blocking(move || store.list_videos(&parsed.project_id)).await,
+            Err(err) => bad_args(err),
+        },
+        "get_video_detail" => match serde_json::from_value::<VideoIdOnlyArgs>(args) {
+            Ok(parsed) => run_blocking(move || store.get_video_detail(&parsed.video_id)).await,
+            Err(err) => bad_args(err),
+        },
+        "update_video_script" => match serde_json::from_value::<UpdateVideoScriptArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || {
+                    store.update_video_script(
+                        &parsed.video_id,
+                        parsed.title.as_deref(),
+                        parsed.synopsis.as_deref(),
+                        &parsed.script_text,
+                    )
+                })
+                .await
+            }
+            Err(err) => bad_args(err),
+        },
+        "analyze_video_script" => match serde_json::from_value::<AnalyzeVideoScriptArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || {
+                    store.analyze_and_populate_video(&parsed.video_id, parsed.auto_create_elements)
+                })
+                .await
+            }
+            Err(err) => bad_args(err),
+        },
+        "create_shot" => match serde_json::from_value::<CreateShotArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || {
+                    store.create_shot(
+                        &parsed.scene_id,
+                        &parsed.title,
+                        &parsed.description,
+                        parsed.duration_ms,
+                    )
+                })
+                .await
+            }
+            Err(err) => bad_args(err),
+        },
+        "update_shot" => match serde_json::from_value::<UpdateShotRequest>(args) {
+            Ok(parsed) => run_blocking(move || store.update_shot(parsed)).await,
+            Err(err) => bad_args(err),
+        },
+        "set_shot_still" => match serde_json::from_value::<SetShotStillArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || store.set_shot_still(&parsed.shot_id, &parsed.asset_id)).await
+            }
+            Err(err) => bad_args(err),
+        },
+        "generate_shot_still" => match serde_json::from_value::<GenerateShotStillArgs>(args) {
+            Ok(parsed) => {
+                let store_ctx = Arc::clone(&store);
+                let shot_id = parsed.shot_id.clone();
+                let ctx_res = tokio::task::spawn_blocking(move || {
+                    store_ctx.build_shot_generation_context(&shot_id)
+                })
+                .await;
+                match ctx_res {
+                    Ok(Ok((project_id, prompt, negative_prompt, reference_asset_ids))) => {
+                        let job_res = store
+                            .run_generation_job(
+                                &state.secrets,
+                                SubmitJobRequest {
+                                    project_id: Some(project_id),
+                                    target_kind: "storyboard_still".to_string(),
+                                    target_id: Some(parsed.shot_id.clone()),
+                                    modality: Modality::Image,
+                                    prompt,
+                                    negative_prompt,
+                                    reference_asset_ids,
+                                    provider_override: None,
+                                    model_override: None,
+                                    duration_secs: None,
+                                    color_hex: None,
+                                    confirm_paid: parsed.confirm_paid,
+                                },
+                            )
+                            .await;
+                        match job_res {
+                            Ok(res) => {
+                                if let Some(asset) = res.output_asset {
+                                    let shot_id2 = parsed.shot_id.clone();
+                                    let asset_id = asset.id.clone();
+                                    run_blocking(move || store.set_shot_still(&shot_id2, &asset_id))
+                                        .await
+                                } else {
+                                    api_result::<(), _>(Err(CoreError::Provider(
+                                        res.job.error_message.unwrap_or_else(|| {
+                                            "storyboard still generation did not produce an image"
+                                                .to_string()
+                                        }),
+                                    )))
+                                }
+                            }
+                            Err(err) => api_result::<(), _>(Err(err)),
+                        }
+                    }
+                    Ok(Err(err)) => api_result::<(), _>(Err(err)),
+                    Err(err) => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "err": format!("task join error: {err}") })),
+                    ),
+                }
+            }
+            Err(err) => bad_args(err),
+        },
+        "render_video_animatic" => match serde_json::from_value::<VideoIdOnlyArgs>(args) {
+            Ok(parsed) => run_blocking(move || store.render_video_animatic(&parsed.video_id)).await,
+            Err(err) => bad_args(err),
+        },
+        "get_production_guide" => match serde_json::from_value::<ProjectIdOnlyArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || store.get_production_guide(&parsed.project_id)).await
+            }
+            Err(err) => bad_args(err),
+        },
         other => (
             StatusCode::NOT_FOUND,
             Json(json!({ "err": format!("unknown API command: {other}") })),
@@ -1073,10 +1255,11 @@ mod tests {
     use reelmogul_core::{
         BudgetSummary, Collection, CollectionItem, CostEstimate, CreativeDirection,
         EffectiveDirection, ElementAsset, ElementRevision, GenerationJob, GenerationJobResult,
-        JobStatus, LibraryElement, MediaAsset, MediaKind, ModalityRoute, PingInfo, Project,
-        ProjectAttachment, ProjectBible, ProviderCapabilities, ProviderConfig, ProviderModelInfo,
-        ProviderOverview, ProviderStatus, ProviderTestResult, SecretStatus, StudioSettings,
-        StylePreset,
+        GuideStep, JobStatus, LibraryElement, MediaAsset, MediaKind, ModalityRoute, PingInfo,
+        ProductionGuide, Project, ProjectAttachment, ProjectBible, ProviderCapabilities,
+        ProviderConfig, ProviderModelInfo, ProviderOverview, ProviderStatus, ProviderTestResult,
+        Scene, ScriptBreakdownResult, SecretStatus, Shot, StudioSettings, StylePreset, Video,
+        VideoDetail,
     };
     use specta::Types;
     use specta_typescript::Typescript;
@@ -1257,7 +1440,16 @@ mod tests {
             .register::<UpsertCreativeDirectionRequest>()
             .register::<EffectiveDirection>()
             .register::<ProjectBible>()
-            .register::<UpsertProjectBibleRequest>();
+            .register::<UpsertProjectBibleRequest>()
+            .register::<Video>()
+            .register::<Scene>()
+            .register::<Shot>()
+            .register::<VideoDetail>()
+            .register::<ScriptBreakdownResult>()
+            .register::<GuideStep>()
+            .register::<ProductionGuide>()
+            .register::<CreateVideoRequest>()
+            .register::<UpdateShotRequest>();
 
         let body = Typescript::default()
             .export(&types, specta_serde::Format)
