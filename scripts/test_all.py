@@ -5,7 +5,7 @@
 """Run all 3 headless test tiers for ReelMogul Studio.
 
 Tier 1: Rust core + Tauri mock_builder IPC + TypeScript bindings drift check
-Tier 2: Playwright Headless Chromium against real React UI + real Rust Axum harness
+Tier 2: Playwright Headless Chromium against real React UI + real reelmogul-server binary
 Tier 3: WebdriverIO embedded WebDriver against an isolated Tier 3 Tauri 2 binary
         under xvfb-run (including a full process restart verifying SQLite durability)
 """
@@ -35,19 +35,19 @@ def run(cmd: list[str], cwd: Path, env: dict[str, str] | None = None) -> None:
 
 
 def main() -> int:
-    # Tier 1: Rust core tests + Tauri mock IPC + bindings.ts drift verification
-    print("\n=== Tier 1: Rust Core & Tauri Mock IPC Tests ===", flush=True)
+    # Tier 1: Rust core tests + server auth/types drift check + Tauri mock IPC
+    print("\n=== Tier 1: Rust Core, Server & Tauri Mock IPC Tests ===", flush=True)
     run(["cargo", "test", "--workspace"], cwd=REPO_ROOT)
 
     # Build clean production frontend bundle (explicitly disabling WDIO instrumentation)
     print("\n=== Building Frontend Bundle (Production) ===", flush=True)
     run([NPM, "run", "build"], cwd=FRONTEND_DIR, env={"VITE_ENABLE_WDIO": ""})
 
-    # Build Tier 2 Rust test harness
-    print("\n=== Building Tier 2 Test Harness ===", flush=True)
-    run(["cargo", "build", "-p", "reelmogul-test-harness"], cwd=REPO_ROOT)
+    # Build unified reelmogul-server binary for Tier 2 Playwright E2E
+    print("\n=== Building Tier 2 Server (reelmogul-server) ===", flush=True)
+    run(["cargo", "build", "-p", "reelmogul-server"], cwd=REPO_ROOT)
 
-    # Tier 2: Playwright Headless Chromium + real Rust Axum harness
+    # Tier 2: Playwright Headless Chromium + real reelmogul-server
     print("\n=== Tier 2: Playwright Headless Chromium E2E ===", flush=True)
     run([NPM, "run", "test:e2e:browser"], cwd=FRONTEND_DIR)
 
@@ -92,6 +92,7 @@ def main() -> int:
     try:
         tauri_env = {
             "REELMOGUL_DATA_DIR": tier3_data_dir,
+            "REELMOGUL_SECRETS_FILE": str(Path(tier3_data_dir) / "secrets.env"),
             "REELMOGUL_TAURI_BIN": str(tier3_binary),
             "WEBKIT_DISABLE_DMABUF_RENDERER": "1",
             "WEBKIT_DMABUF_RENDERER_FORCE_SHM": "1",

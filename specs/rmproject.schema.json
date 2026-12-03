@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://reelmogul.ai/specs/rmproject.schema.json",
+  "title": "ReelMogul Portable Project Archive (.rmproject) v1",
+  "description": "SPDX-License-Identifier: MIT OR Apache-2.0. Self-contained ZIP+JSON project archive containing manifest.json, project.json, and SHA-256 verified media blobs under blobs/<sha256>. Never contains API keys or secrets.",
+  "type": "object",
+  "required": [
+    "manifest",
+    "project"
+  ],
+  "properties": {
+    "manifest": {
+      "type": "object",
+      "required": ["format_version", "kind", "app_version", "exported_at_ms", "blob_count", "blobs"],
+      "properties": {
+        "format_version": { "type": "integer", "const": 1 },
+        "kind": { "type": "string", "const": "rmproject" },
+        "app_version": { "type": "string" },
+        "exported_at_ms": { "type": "string" },
+        "blob_count": { "type": "integer", "minimum": 0 },
+        "blobs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["sha256", "byte_len"],
+            "properties": {
+              "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+              "byte_len": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
+      }
+    },
+    "project": {
+      "type": "object",
+      "required": [
+        "project",
+        "bible",
+        "creative_directions",
+        "media_assets",
+        "elements",
+        "element_revisions",
+        "element_assets",
+        "collections",
+        "videos",
+        "scenes",
+        "shots",
+        "takes",
+        "assemblies"
+      ],
+      "properties": {
+        "project": { "type": "object" },
+        "bible": { "type": "object" },
+        "creative_directions": { "type": "array", "items": { "type": "object" } },
+        "media_assets": { "type": "array", "items": { "type": "object" } },
+        "elements": { "type": "array", "items": { "type": "object" } },
+        "element_revisions": { "type": "array", "items": { "type": "object" } },
+        "element_assets": { "type": "array", "items": { "type": "object" } },
+        "collections": { "type": "array", "items": { "type": "object" } },
+        "videos": { "type": "array", "items": { "type": "object" } },
+        "scenes": { "type": "array", "items": { "type": "object" } },
+        "shots": { "type": "array", "items": { "type": "object" } },
+        "takes": { "type": "array", "items": { "type": "object" } },
+        "assemblies": { "type": "array", "items": { "type": "object" } }
+      }
+    }
+  }
+}

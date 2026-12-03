@@ -1,6 +1,6 @@
 [package]
 name = "reelmogul-desktop"
-description = "Thin Tauri 2 desktop adapter for ReelMogul Studio"
+description = "Thin Tauri 2 desktop shell embedding reelmogul-server in-process"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -25,19 +25,17 @@ test-webdriver = ["dep:tauri-plugin-wdio", "dep:tauri-plugin-wdio-webdriver"]
 tauri-build.workspace = true
 
 [dependencies]
+axum.workspace = true
 reelmogul-core = { path = "../reelmogul-core" }
-serde.workspace = true
-specta.workspace = true
+reelmogul-server = { path = "../reelmogul-server" }
 tauri.workspace = true
 tauri-plugin-wdio = { workspace = true, optional = true }
 tauri-plugin-wdio-webdriver = { workspace = true, optional = true }
-tauri-specta.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
-specta-typescript.workspace = true
 tauri = { workspace = true, features = ["test"] }
-tempfile.workspace = true
 
 [lints]
 workspace = true

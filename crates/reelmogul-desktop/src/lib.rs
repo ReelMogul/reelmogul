@@ -1,71 +1,46 @@
 // Copyright 2026 Bloq Inc.
 // SPDX-License-Identifier: GPL-3.0-only
 
-//! Thin Tauri 2 desktop adapter for ReelMogul Studio.
+//! Thin Tauri 2 desktop shell for ReelMogul Studio.
 //!
-//! All domain logic and SQLite persistence live in `reelmogul-core`.
+//! Embeds `reelmogul-server` in-process on an ephemeral loopback port with a
+//! per-launch 256-bit capability token and exposes `bootstrap_connection` so
+//! the WebView talks to the exact same API as headless CLI, tests, and MCP.
 
 #[cfg(all(feature = "test-webdriver", not(debug_assertions)))]
 compile_error!("`test-webdriver` feature must not be enabled in release builds");
 
 use std::sync::Arc;
 
-use reelmogul_core::{PingInfo, Project, StudioStore};
-use tauri_specta::{Builder, collect_commands};
+use reelmogul_core::StudioStore;
+use reelmogul_server::{ServerConnection, bind_loopback};
 
-/// Managed application state shared across Tauri IPC commands.
-pub struct AppState {
-    pub store: Arc<StudioStore>,
+/// Managed connection metadata for the in-process local studio server.
+pub struct ShellState {
+    pub connection: ServerConnection,
 }
 
 #[tauri::command]
-#[specta::specta]
-async fn ping(state: tauri::State<'_, AppState>) -> Result<PingInfo, String> {
-    let store = Arc::clone(&state.store);
-    tauri::async_runtime::spawn_blocking(move || store.ping().map_err(|e| e.to_string()))
-        .await
-        .map_err(|e| format!("task join error: {e}"))?
-}
-
-#[tauri::command]
-#[specta::specta]
-async fn create_project(
-    name: String,
-    state: tauri::State<'_, AppState>,
-) -> Result<Project, String> {
-    let store = Arc::clone(&state.store);
-    tauri::async_runtime::spawn_blocking(move || {
-        store.create_project(&name).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| format!("task join error: {e}"))?
-}
-
-#[tauri::command]
-#[specta::specta]
-async fn list_projects(state: tauri::State<'_, AppState>) -> Result<Vec<Project>, String> {
-    let store = Arc::clone(&state.store);
-    tauri::async_runtime::spawn_blocking(move || store.list_projects().map_err(|e| e.to_string()))
-        .await
-        .map_err(|e| format!("task join error: {e}"))?
-}
-
-/// Builds the `tauri-specta` command registry shared by runtime and tests.
-pub fn specta_builder<R: tauri::Runtime>() -> Builder<R> {
-    Builder::<R>::new().commands(collect_commands![ping, create_project, list_projects])
+fn bootstrap_connection(state: tauri::State<'_, ShellState>) -> ServerConnection {
+    state.connection.clone()
 }
 
 /// Launches the ReelMogul Studio desktop application.
 pub fn run() {
-    let store = StudioStore::open_default().expect("failed to initialize studio storage");
-    let specta = specta_builder::<tauri::Wry>();
+    let store = Arc::new(StudioStore::open_default().expect("failed to initialize studio storage"));
+    let (std_listener, connection, router) =
+        bind_loopback(store, 0, None, None).expect("failed to start local studio server");
+
+    tauri::async_runtime::spawn(async move {
+        let listener =
+            tokio::net::TcpListener::from_std(std_listener).expect("tokio server listener");
+        let _ = axum::serve(listener, router).await;
+    });
 
     #[allow(unused_mut)]
     let mut builder = tauri::Builder::default()
-        .manage(AppState {
-            store: Arc::new(store),
-        })
-        .invoke_handler(specta.invoke_handler());
+        .manage(ShellState { connection })
+        .invoke_handler(tauri::generate_handler![bootstrap_connection]);
 
     #[cfg(feature = "test-webdriver")]
     {
@@ -92,24 +67,35 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use serde_json::json;
-    use specta_typescript::Typescript;
     use tauri::ipc::{CallbackFn, InvokeBody};
     use tauri::test::{INVOKE_KEY, get_ipc_response, mock_builder};
     use tauri::webview::InvokeRequest;
-    use tempfile::TempDir;
 
     use super::*;
 
-    fn invoke_json(
-        webview: &tauri::WebviewWindow<tauri::test::MockRuntime>,
-        cmd: &str,
-        body: serde_json::Value,
-    ) -> Result<serde_json::Value, serde_json::Value> {
+    #[test]
+    fn ipc_bootstrap_connection_returns_server_descriptor() {
+        let expected = ServerConnection {
+            base_url: "http://127.0.0.1:54321".to_string(),
+            token: "0".repeat(64),
+            media_base_url: format!("http://127.0.0.1:54321/m/{}", "0".repeat(64)),
+        };
+
+        let app = mock_builder()
+            .manage(ShellState {
+                connection: expected.clone(),
+            })
+            .invoke_handler(tauri::generate_handler![bootstrap_connection])
+            .build(tauri::generate_context!())
+            .expect("build mock app");
+
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("build mock webview");
+
         let request = InvokeRequest {
-            cmd: cmd.to_string(),
+            cmd: "bootstrap_connection".to_string(),
             callback: CallbackFn(0),
             error: CallbackFn(1),
             url: if cfg!(any(windows, target_os = "android")) {
@@ -119,85 +105,15 @@ mod tests {
             }
             .parse()
             .expect("valid url"),
-            body: InvokeBody::Json(body),
+            body: InvokeBody::Json(json!({})),
             headers: Default::default(),
             invoke_key: INVOKE_KEY.to_string(),
         };
 
-        get_ipc_response(webview, request)
-            .map(|r| r.deserialize::<serde_json::Value>().expect("json ok"))
-    }
-
-    #[test]
-    fn ipc_ping_create_and_list_projects() {
-        let dir = TempDir::new().expect("temp dir");
-        let store = StudioStore::open_in_dir(dir.path()).expect("open store");
-        let specta = specta_builder::<tauri::test::MockRuntime>();
-
-        let app = mock_builder()
-            .manage(AppState {
-                store: Arc::new(store),
-            })
-            .invoke_handler(specta.invoke_handler())
-            .build(tauri::generate_context!())
-            .expect("build mock app");
-
-        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
-            .build()
-            .expect("build mock webview");
-
-        let ping_before: PingInfo =
-            serde_json::from_value(invoke_json(&webview, "ping", json!({})).expect("ping ok"))
-                .expect("deserialize ping");
-        assert_eq!(ping_before.status, "ok");
-        assert_eq!(ping_before.project_count, 0);
-
-        let created: Project = serde_json::from_value(
-            invoke_json(&webview, "create_project", json!({ "name": "Orbit Zero" }))
-                .expect("create ok"),
-        )
-        .expect("deserialize project");
-        assert_eq!(created.name, "Orbit Zero");
-
-        let err = invoke_json(&webview, "create_project", json!({ "name": "   " }))
-            .expect_err("blank name must error");
-        assert!(err.as_str().unwrap_or_default().contains("empty"));
-
-        let listed: Vec<Project> = serde_json::from_value(
-            invoke_json(&webview, "list_projects", json!({})).expect("list ok"),
-        )
-        .expect("deserialize list");
-        assert_eq!(listed, vec![created]);
-    }
-
-    #[test]
-    fn typescript_bindings_are_up_to_date() {
-        let tmp = TempDir::new().expect("temp dir");
-        let generated_path = tmp.path().join("bindings.ts");
-        specta_builder::<tauri::Wry>()
-            .export(Typescript::default(), &generated_path)
-            .expect("export bindings");
-        let generated = std::fs::read_to_string(&generated_path).expect("read generated");
-
-        let committed_path =
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../frontend/src/bindings.ts");
-
-        if std::env::var("REELMOGUL_UPDATE_BINDINGS").as_deref() == Ok("1") {
-            if let Some(parent) = committed_path.parent() {
-                std::fs::create_dir_all(parent).expect("create frontend/src");
-            }
-            std::fs::write(&committed_path, &generated).expect("write bindings.ts");
-        }
-
-        let committed = std::fs::read_to_string(&committed_path).unwrap_or_else(|e| {
-            panic!(
-                "missing {}: {e} (run with REELMOGUL_UPDATE_BINDINGS=1 to regenerate)",
-                committed_path.display()
-            )
-        });
-        assert_eq!(
-            committed, generated,
-            "frontend/src/bindings.ts is out of date; re-run `REELMOGUL_UPDATE_BINDINGS=1 cargo test -p reelmogul-desktop typescript_bindings_are_up_to_date`"
-        );
+        let actual: ServerConnection = get_ipc_response(&webview, request)
+            .expect("bootstrap_connection ok")
+            .deserialize()
+            .expect("deserialize connection");
+        assert_eq!(actual, expected);
     }
 }

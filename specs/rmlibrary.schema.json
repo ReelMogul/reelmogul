@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://reelmogul.ai/specs/rmlibrary.schema.json",
+  "title": "ReelMogul Portable Library Pack (.rmlibrary) v1",
+  "description": "SPDX-License-Identifier: MIT OR Apache-2.0. Self-contained ZIP+JSON reusable Cast/Location/Collection pack containing manifest.json, library.json, and SHA-256 verified media blobs under blobs/<sha256>. Never contains API keys or secrets.",
+  "type": "object",
+  "required": [
+    "manifest",
+    "library"
+  ],
+  "properties": {
+    "manifest": {
+      "type": "object",
+      "required": ["format_version", "kind", "app_version", "exported_at_ms", "blob_count", "blobs"],
+      "properties": {
+        "format_version": { "type": "integer", "const": 1 },
+        "kind": { "type": "string", "const": "rmlibrary" },
+        "app_version": { "type": "string" },
+        "exported_at_ms": { "type": "string" },
+        "blob_count": { "type": "integer", "minimum": 0 },
+        "blobs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["sha256", "byte_len"],
+            "properties": {
+              "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+              "byte_len": { "type": "integer", "minimum": 0 }
+            }
+          }
+        }
+      }
+    },
+    "library": {
+      "type": "object",
+      "required": [
+        "media_assets",
+        "elements",
+        "element_revisions",
+        "element_assets",
+        "collections"
+      ],
+      "properties": {
+        "media_assets": { "type": "array", "items": { "type": "object" } },
+        "elements": { "type": "array", "items": { "type": "object" } },
+        "element_revisions": { "type": "array", "items": { "type": "object" } },
+        "element_assets": { "type": "array", "items": { "type": "object" } },
+        "collections": { "type": "array", "items": { "type": "object" } }
+      }
+    }
+  }
+}

@@ -1,0 +1,475 @@
+// Copyright 2026 Bloq Inc.
+// SPDX-License-Identifier: GPL-3.0-only
+
+import { invoke } from "@tauri-apps/api/core";
+import { setMediaBaseUrl } from "../lib/mediaUrl";
+import type {
+  ApplyDirectorProposalResult,
+  AssembleMasterResult,
+  AssemblyConfig,
+  AssemblyTrackResult,
+  BudgetSummary,
+  Collection,
+  CostEstimate,
+  CreateElementRequest,
+  CreateVideoRequest,
+  CreativeDirection,
+  DirectionScope,
+  DirectorProposal,
+  EffectiveDirection,
+  ElementKind,
+  ElementLifecycle,
+  ExportArchiveResult,
+  GeneratedTakeResult,
+  GenerationJob,
+  GenerationJobResult,
+  ImportLibraryResult,
+  ImportProjectResult,
+  LibraryElement,
+  MediaAsset,
+  Modality,
+  ModalityRoute,
+  PingInfo,
+  ProductionGuide,
+  Project,
+  ProjectAttachment,
+  ProjectBible,
+  ProposedChange,
+  ProviderConfig,
+  ProviderOverview,
+  ProviderTestResult,
+  ScriptBreakdownResult,
+  SecretStatus,
+  ServerConnection,
+  Shot,
+  StudioSettings,
+  StylePreset,
+  SubmitJobRequest,
+  Take,
+  UpdateAssemblyRequest,
+  UpdateElementRequest,
+  UpdateShotRequest,
+  UpsertCreativeDirectionRequest,
+  UpsertProjectBibleRequest,
+  Video,
+  VideoDetail,
+} from "./types";
+
+declare global {
+  interface Window {
+    __REELMOGUL_SERVER__?: ServerConnection;
+  }
+}
+
+let cachedConnection: Promise<ServerConnection> | null = null;
+
+async function resolveConnection(): Promise<ServerConnection> {
+  if (typeof window !== "undefined" && window.__REELMOGUL_SERVER__) {
+    const conn = window.__REELMOGUL_SERVER__;
+    setMediaBaseUrl(conn.media_base_url);
+    return conn;
+  }
+
+  const conn = await invoke<ServerConnection>("bootstrap_connection");
+  setMediaBaseUrl(conn.media_base_url);
+  return conn;
+}
+
+function getConnection(): Promise<ServerConnection> {
+  if (!cachedConnection) {
+    cachedConnection = resolveConnection().catch((err) => {
+      cachedConnection = null;
+      throw err;
+    });
+  }
+  return cachedConnection;
+}
+
+async function callApi<T>(
+  cmd: string,
+  args: Record<string, unknown> = {},
+): Promise<T> {
+  const conn = await getConnection();
+  const res = await fetch(`${conn.base_url}/api/${encodeURIComponent(cmd)}`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${conn.token}`,
+    },
+    body: JSON.stringify(args),
+  });
+  const rawText = await res.text();
+  let payload: { ok?: T; err?: string } | null = null;
+  if (rawText.trim()) {
+    try {
+      payload = JSON.parse(rawText) as { ok?: T; err?: string };
+    } catch {
+      payload = null;
+    }
+  }
+  if (!res.ok) {
+    throw new Error(
+      payload?.err ??
+        (rawText.trim() || `API ${cmd} failed with HTTP ${res.status}`),
+    );
+  }
+  if (!payload || "err" in payload) {
+    throw new Error(
+      payload?.err ?? `API ${cmd} returned an unexpected response`,
+    );
+  }
+  return payload.ok as T;
+}
+
+export const api = {
+  ping: () => callApi<PingInfo>("ping"),
+  getSettings: () => callApi<StudioSettings>("get_settings"),
+  updateSettings: (settings: StudioSettings) =>
+    callApi<StudioSettings>("update_settings", { settings }),
+  createProject: (name: string, description: string | null) =>
+    callApi<Project>("create_project", { name, description }),
+  listProjects: () => callApi<Project[]>("list_projects"),
+  importMediaFile: (path: string, projectId: string | null) =>
+    callApi<MediaAsset>("import_media_file", { path, projectId }),
+  importMediaBase64: (
+    filename: string,
+    dataBase64: string,
+    projectId: string | null,
+  ) =>
+    callApi<MediaAsset>("import_media_base64", {
+      filename,
+      dataBase64,
+      projectId,
+    }),
+  createDemoVideo: (
+    projectId: string | null,
+    label: string,
+    colorHex: string,
+  ) =>
+    callApi<MediaAsset>("create_demo_video", { projectId, label, colorHex }),
+  listMediaAssets: (projectId: string | null) =>
+    callApi<MediaAsset[]>("list_media_assets", { projectId }),
+  getProviderOverview: () =>
+    callApi<ProviderOverview>("get_provider_overview"),
+  setProviderSecret: (providerId: string, apiKey: string) =>
+    callApi<SecretStatus>("set_provider_secret", { providerId, apiKey }),
+  deleteProviderSecret: (providerId: string) =>
+    callApi<SecretStatus>("delete_provider_secret", { providerId }),
+  updateProviderConfig: (
+    providerId: string,
+    baseUrl: string,
+    enabled: boolean,
+  ) =>
+    callApi<ProviderConfig>("update_provider_config", {
+      providerId,
+      baseUrl,
+      enabled,
+    }),
+  updateModalityRoute: (
+    modality: Modality,
+    providerId: string,
+    modelId: string,
+  ) =>
+    callApi<ModalityRoute>("update_modality_route", {
+      modality,
+      providerId,
+      modelId,
+    }),
+  applyProviderPresetRoutes: (providerId: string) =>
+    callApi<ModalityRoute[]>("apply_provider_preset_routes", { providerId }),
+  testProviderConnection: (providerId: string, baseUrl?: string) =>
+    callApi<ProviderTestResult>("test_provider_connection", {
+      providerId,
+      ...(baseUrl !== undefined ? { baseUrl } : {}),
+    }),
+  getBudgetSummary: () => callApi<BudgetSummary>("get_budget_summary"),
+  updateBudgetLimit: (limitCents: number) =>
+    callApi<BudgetSummary>("update_budget_limit", { limitCents }),
+  estimateJobCost: (
+    modality: Modality,
+    itemCount = 1,
+    durationSecs = 2.0,
+    providerOverride?: string | null,
+  ) =>
+    callApi<CostEstimate>("estimate_job_cost", {
+      modality,
+      itemCount,
+      durationSecs,
+      ...(providerOverride ? { providerOverride } : {}),
+    }),
+  listJobs: (projectId: string | null = null, limit = 50) =>
+    callApi<GenerationJob[]>("list_jobs", { projectId, limit }),
+  submitGenerationJob: (req: SubmitJobRequest) =>
+    callApi<GenerationJobResult>(
+      "submit_generation_job",
+      req as unknown as Record<string, unknown>,
+    ),
+  retryJob: (jobId: string, confirmPaid = false) =>
+    callApi<GenerationJobResult>("retry_job", { jobId, confirmPaid }),
+  cancelJob: (jobId: string) => callApi<GenerationJob>("cancel_job", { jobId }),
+  createLibraryElement: (req: CreateElementRequest) =>
+    callApi<LibraryElement>(
+      "create_library_element",
+      req as unknown as Record<string, unknown>,
+    ),
+  listLibraryElements: (
+    projectId: string | null = null,
+    includeAttachments = true,
+    kind: ElementKind | null = null,
+  ) =>
+    callApi<LibraryElement[]>("list_library_elements", {
+      projectId,
+      includeAttachments,
+      ...(kind ? { kind } : {}),
+    }),
+  getLibraryElement: (elementId: string, revision?: number) =>
+    callApi<LibraryElement>("get_library_element", {
+      elementId,
+      ...(revision !== undefined ? { revision } : {}),
+    }),
+  updateLibraryElement: (req: UpdateElementRequest) =>
+    callApi<LibraryElement>(
+      "update_library_element",
+      req as unknown as Record<string, unknown>,
+    ),
+  setElementLifecycle: (elementId: string, lifecycle: ElementLifecycle) =>
+    callApi<LibraryElement>("set_element_lifecycle", { elementId, lifecycle }),
+  addElementAsset: (
+    elementId: string,
+    assetId: string,
+    angleLabel: string,
+    makeCover = false,
+  ) =>
+    callApi<LibraryElement>("add_element_asset", {
+      elementId,
+      assetId,
+      angleLabel,
+      makeCover,
+    }),
+  setElementCover: (elementId: string, elementAssetId: string) =>
+    callApi<LibraryElement>("set_element_cover", {
+      elementId,
+      elementAssetId,
+    }),
+  createCollection: (
+    projectId: string | null,
+    name: string,
+    description = "",
+  ) =>
+    callApi<Collection>("create_collection", { projectId, name, description }),
+  listCollections: (
+    projectId: string | null = null,
+    includeAttachments = true,
+  ) =>
+    callApi<Collection[]>("list_collections", { projectId, includeAttachments }),
+  addCollectionItem: (
+    collectionId: string,
+    itemType: "asset" | "element",
+    itemId: string,
+  ) =>
+    callApi<Collection>("add_collection_item", {
+      collectionId,
+      itemType,
+      itemId,
+    }),
+  removeCollectionItem: (
+    collectionId: string,
+    itemType: "asset" | "element",
+    itemId: string,
+  ) =>
+    callApi<Collection>("remove_collection_item", {
+      collectionId,
+      itemType,
+      itemId,
+    }),
+  attachToProject: (
+    projectId: string,
+    targetType: "asset" | "element" | "collection",
+    targetId: string,
+  ) =>
+    callApi<ProjectAttachment>("attach_to_project", {
+      projectId,
+      targetType,
+      targetId,
+    }),
+  listProjectAttachments: (projectId: string) =>
+    callApi<ProjectAttachment[]>("list_project_attachments", { projectId }),
+  detachFromProject: (
+    projectId: string,
+    targetType: "asset" | "element" | "collection",
+    targetId: string,
+  ) =>
+    callApi<boolean>("detach_from_project", {
+      projectId,
+      targetType,
+      targetId,
+    }),
+  listStylePresets: () => callApi<StylePreset[]>("list_style_presets"),
+  getCreativeDirection: (
+    projectId: string,
+    scopeKind: DirectionScope,
+    scopeId: string,
+  ) =>
+    callApi<CreativeDirection | null>("get_creative_direction", {
+      projectId,
+      scopeKind,
+      scopeId,
+    }),
+  upsertCreativeDirection: (req: UpsertCreativeDirectionRequest) =>
+    callApi<CreativeDirection>(
+      "upsert_creative_direction",
+      req as unknown as Record<string, unknown>,
+    ),
+  getEffectiveDirection: (
+    projectId: string,
+    videoId?: string | null,
+    sceneId?: string | null,
+    shotId?: string | null,
+  ) =>
+    callApi<EffectiveDirection>("get_effective_direction", {
+      projectId,
+      ...(videoId ? { videoId } : {}),
+      ...(sceneId ? { sceneId } : {}),
+      ...(shotId ? { shotId } : {}),
+    }),
+  getProjectBible: (projectId: string) =>
+    callApi<ProjectBible>("get_project_bible", { projectId }),
+  upsertProjectBible: (req: UpsertProjectBibleRequest) =>
+    callApi<ProjectBible>(
+      "upsert_project_bible",
+      req as unknown as Record<string, unknown>,
+    ),
+  createVideo: (req: CreateVideoRequest) =>
+    callApi<Video>("create_video", req as unknown as Record<string, unknown>),
+  listVideos: (projectId: string) =>
+    callApi<Video[]>("list_videos", { projectId }),
+  getVideoDetail: (videoId: string) =>
+    callApi<VideoDetail>("get_video_detail", { videoId }),
+  updateVideoScript: (
+    videoId: string,
+    scriptText: string,
+    title?: string,
+    synopsis?: string,
+  ) =>
+    callApi<Video>("update_video_script", {
+      videoId,
+      scriptText,
+      ...(title !== undefined ? { title } : {}),
+      ...(synopsis !== undefined ? { synopsis } : {}),
+    }),
+  analyzeVideoScript: (videoId: string, autoCreateElements = true) =>
+    callApi<ScriptBreakdownResult>("analyze_video_script", {
+      videoId,
+      autoCreateElements,
+    }),
+  createShot: (
+    sceneId: string,
+    title: string,
+    description = "",
+    durationMs = 2500,
+  ) =>
+    callApi<Shot>("create_shot", { sceneId, title, description, durationMs }),
+  updateShot: (req: UpdateShotRequest) =>
+    callApi<Shot>("update_shot", req as unknown as Record<string, unknown>),
+  setShotStill: (shotId: string, assetId: string) =>
+    callApi<Shot>("set_shot_still", { shotId, assetId }),
+  generateShotStill: (shotId: string, confirmPaid = false) =>
+    callApi<Shot>("generate_shot_still", { shotId, confirmPaid }),
+  renderVideoAnimatic: (videoId: string) =>
+    callApi<MediaAsset>("render_video_animatic", { videoId }),
+  getProductionGuide: (projectId: string) =>
+    callApi<ProductionGuide>("get_production_guide", { projectId }),
+  listVideoTakes: (videoId: string) =>
+    callApi<Take[]>("list_video_takes", { videoId }),
+  listShotTakes: (shotId: string) =>
+    callApi<Take[]>("list_shot_takes", { shotId }),
+  createTake: (
+    shotId: string,
+    modality: "video" | "speech" | "music" | "sfx",
+    assetId: string,
+    notes = "",
+    autoSelect = true,
+  ) =>
+    callApi<Take>("create_take", {
+      shotId,
+      modality,
+      assetId,
+      notes,
+      autoSelect,
+    }),
+  selectTake: (takeId: string) => callApi<Take>("select_take", { takeId }),
+  updateTakeTrim: (
+    takeId: string,
+    trimInMs: number,
+    trimOutMs: number | null,
+    notes = "",
+  ) =>
+    callApi<Take>("update_take_trim", {
+      takeId,
+      trimInMs,
+      trimOutMs,
+      notes,
+    }),
+  generateShotTake: (
+    shotId: string,
+    modality: "video" | "speech",
+    confirmPaid = false,
+  ) =>
+    callApi<GeneratedTakeResult>("generate_shot_take", {
+      shotId,
+      modality,
+      confirmPaid,
+    }),
+  getAssembly: (videoId: string) =>
+    callApi<AssemblyConfig>("get_assembly", { videoId }),
+  updateAssembly: (req: UpdateAssemblyRequest) =>
+    callApi<AssemblyConfig>(
+      "update_assembly",
+      req as unknown as Record<string, unknown>,
+    ),
+  generateVideoAudioTrack: (
+    videoId: string,
+    modality: "music" | "sfx",
+    prompt = "",
+    confirmPaid = false,
+  ) =>
+    callApi<AssemblyTrackResult>("generate_video_audio_track", {
+      videoId,
+      modality,
+      prompt,
+      confirmPaid,
+    }),
+  assembleVideoMaster: (videoId: string) =>
+    callApi<AssembleMasterResult>("assemble_video_master", { videoId }),
+  proposeDirectorChanges: (
+    projectId: string,
+    videoId: string | null,
+    selectedShotId: string | null,
+    note: string,
+  ) =>
+    callApi<DirectorProposal>("propose_director_changes", {
+      projectId,
+      ...(videoId ? { videoId } : {}),
+      ...(selectedShotId ? { selectedShotId } : {}),
+      note,
+    }),
+  applyDirectorProposal: (projectId: string, changes: ProposedChange[]) =>
+    callApi<ApplyDirectorProposalResult>("apply_director_proposal", {
+      projectId,
+      changes,
+    }),
+  exportRmProjectBase64: (projectId: string) =>
+    callApi<ExportArchiveResult>("export_rmproject_base64", { projectId }),
+  importRmProjectBase64: (dataBase64: string) =>
+    callApi<ImportProjectResult>("import_rmproject_base64", { dataBase64 }),
+  exportRmLibraryBase64: (
+    elementIds: string[] = [],
+    collectionIds: string[] = [],
+  ) =>
+    callApi<ExportArchiveResult>("export_rmlibrary_base64", {
+      elementIds,
+      collectionIds,
+    }),
+  importRmLibraryBase64: (dataBase64: string) =>
+    callApi<ImportLibraryResult>("import_rmlibrary_base64", { dataBase64 }),
+};

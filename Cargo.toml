@@ -2,8 +2,8 @@
 resolver = "3"
 members = [
     "crates/reelmogul-core",
+    "crates/reelmogul-server",
     "crates/reelmogul-desktop",
-    "crates/reelmogul-test-harness",
 ]
 
 [workspace.package]
@@ -16,10 +16,16 @@ rust-version = "1.92"
 
 [workspace.dependencies]
 axum = "0.8"
+base64 = "0.23"
+hex = "0.4"
+keyring = "4"
+reqwest = { version = "0.13", features = ["json"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.11"
 specta = { version = "=2.0.0-rc.28", features = ["derive", "function"] }
+specta-serde = "0.0.15"
 specta-typescript = "0.0.15"
 # Pinned to 2.12.x while tauri-plugin-wdio-webdriver 1.5.x depends on gtk 0.18
 # (tauri 2.13.0 bumped gtk to 0.19).
@@ -27,11 +33,12 @@ tauri = { version = "~2.12", default-features = true }
 tauri-build = "2.7"
 tauri-plugin-wdio = "1.5"
 tauri-plugin-wdio-webdriver = "1.5"
-tauri-specta = { version = "=2.0.0-rc.29", features = ["derive", "typescript"] }
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "io-util", "fs"] }
+tokio-util = { version = "0.7", features = ["io"] }
 tower-http = { version = "0.7", features = ["cors"] }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
