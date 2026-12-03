@@ -5,7 +5,7 @@
 """Run all 3 headless test tiers for ReelMogul Studio.
 
 Tier 1: Rust core + Tauri mock_builder IPC + TypeScript bindings drift check
-Tier 2: Playwright Headless Chromium against real React UI + real Rust Axum harness
+Tier 2: Playwright Headless Chromium against real React UI + real reelmogul-server binary
 Tier 3: WebdriverIO embedded WebDriver against an isolated Tier 3 Tauri 2 binary
         under xvfb-run (including a full process restart verifying SQLite durability)
 """
@@ -35,8 +35,8 @@ def run(cmd: list[str], cwd: Path, env: dict[str, str] | None = None) -> None:
 
 
 def main() -> int:
-    # Tier 1: Rust core tests + Tauri mock IPC + bindings.ts drift verification
-    print("\n=== Tier 1: Rust Core & Tauri Mock IPC Tests ===", flush=True)
+    # Tier 1: Rust core tests + server auth/types drift check + Tauri mock IPC
+    print("\n=== Tier 1: Rust Core, Server & Tauri Mock IPC Tests ===", flush=True)
     run(["cargo", "test", "--workspace"], cwd=REPO_ROOT)
 
     # Build clean production frontend bundle (explicitly disabling WDIO instrumentation)

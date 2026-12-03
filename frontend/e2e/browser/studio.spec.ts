@@ -24,8 +24,8 @@ function isProcessExited(child: ChildProcess): boolean {
 }
 
 async function allocateFreePort(): Promise<number> {
-  if (process.env.REELMOGUL_HARNESS_PORT) {
-    return Number(process.env.REELMOGUL_HARNESS_PORT);
+  if (process.env.REELMOGUL_SERVER_PORT) {
+    return Number(process.env.REELMOGUL_SERVER_PORT);
   }
   return await new Promise<number>((resolve, reject) => {
     const server = net.createServer();
@@ -54,18 +54,18 @@ async function waitForHealth(
   while (Date.now() < deadline) {
     if (isProcessExited(child)) {
       throw new Error(
-        `Test harness exited before becoming healthy (code=${child.exitCode}, signal=${child.signalCode})`,
+        `reelmogul-server exited before becoming healthy (code=${child.exitCode}, signal=${child.signalCode})`,
       );
     }
     try {
       const res = await fetch(`${url}/health`);
       if (res.ok) return;
     } catch {
-      // retry until harness binds
+      // retry until reelmogul-server binds
     }
     await new Promise((r) => setTimeout(r, 100));
   }
-  throw new Error(`Timed out waiting for test harness health at ${url}`);
+  throw new Error(`Timed out waiting for reelmogul-server health at ${url}`);
 }
 
 function startServer(

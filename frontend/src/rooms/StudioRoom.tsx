@@ -27,8 +27,11 @@ interface StudioRoomProps {
   onSelectAsset: (asset: MediaAsset) => void;
   onGenerateDemoClip: () => Promise<void>;
   onUploadMediaFile: (filename: string, dataBase64: string) => Promise<void>;
+  onReportError: (message: string) => void;
   error: string | null;
 }
+
+const MAX_UPLOAD_BYTES = 48 * 1024 * 1024;
 
 const POSTER_GRADIENTS = [
   "linear-gradient(135deg, #1e1b4b 0%, #312e81 45%, #78350f 100%)",
@@ -48,6 +51,7 @@ export function StudioRoom({
   onSelectAsset,
   onGenerateDemoClip,
   onUploadMediaFile,
+  onReportError,
   error,
 }: StudioRoomProps) {
   const [name, setName] = useState("");
@@ -86,10 +90,20 @@ export function StudioRoom({
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file || uploading) return;
+    if (file.size > MAX_UPLOAD_BYTES) {
+      onReportError(
+        `File "${file.name}" exceeds the ${MAX_UPLOAD_BYTES / (1024 * 1024)} MiB browser upload limit.`,
+      );
+      return;
+    }
     setUploading(true);
     try {
       const b64 = await fileToBase64(file);
       await onUploadMediaFile(file.name, b64);
+    } catch (err) {
+      onReportError(
+        err instanceof Error ? err.message : `Failed to read "${file.name}"`,
+      );
     } finally {
       setUploading(false);
     }

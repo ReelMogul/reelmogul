@@ -41,6 +41,8 @@ export default function App() {
 
   const mountedRef = useRef(true);
   const requestIdRef = useRef(0);
+  const settingsRef = useRef<StudioSettings>(settings);
+  settingsRef.current = settings;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -94,20 +96,25 @@ export default function App() {
 
   const handleSaveSettings = async (next: StudioSettings) => {
     setError(null);
+    const reqId = ++requestIdRef.current;
+    settingsRef.current = next;
+    setSettings(next);
     try {
       const saved = await api.updateSettings(next);
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || reqId !== requestIdRef.current) return;
+      settingsRef.current = saved;
       setSettings(saved);
       setWelcomeOpen(false);
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || reqId !== requestIdRef.current) return;
       setError(formatError(err));
     }
   };
 
   const handleToggleTheme = () => {
-    const nextTheme = settings.theme === "dark" ? "light" : "dark";
-    void handleSaveSettings({ ...settings, theme: nextTheme });
+    const current = settingsRef.current;
+    const nextTheme = current.theme === "dark" ? "light" : "dark";
+    void handleSaveSettings({ ...current, theme: nextTheme });
   };
 
   const handleCreateProject = async (name: string, description: string) => {
@@ -130,6 +137,7 @@ export default function App() {
 
   const handleGenerateDemoClip = async () => {
     setError(null);
+    requestIdRef.current += 1;
     try {
       const clip = await api.createDemoVideo(
         activeProjectId,
@@ -150,6 +158,7 @@ export default function App() {
     dataBase64: string,
   ) => {
     setError(null);
+    requestIdRef.current += 1;
     try {
       const uploaded = await api.importMediaBase64(
         filename,
@@ -202,6 +211,7 @@ export default function App() {
               onSelectAsset={setSelectedAsset}
               onGenerateDemoClip={handleGenerateDemoClip}
               onUploadMediaFile={handleUploadMediaFile}
+              onReportError={setError}
               error={error}
             />
           ) : (

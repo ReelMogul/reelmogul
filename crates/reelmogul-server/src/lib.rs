@@ -12,16 +12,23 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Path, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, Response, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::routing::{get, post};
 use axum::{Json, response::IntoResponse};
-use reelmogul_core::{BlobSlice, CoreError, StudioSettings, StudioStore, read_blob_range};
+use reelmogul_core::{
+    BlobSlice, CoreError, ParsedRange, StudioSettings, StudioStore, parse_byte_range_rfc9110,
+    read_blob_range,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use specta::Type;
+use tokio_util::io::ReaderStream;
 use tower_http::cors::{AllowOrigin, CorsLayer};
+
+/// Explicit maximum JSON API body size (64 MiB — accommodates base64 uploads up to 48 MiB).
+const MAX_API_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 /// Connection descriptor returned to the desktop WebView (via Tauri IPC) or
 /// test harness so the frontend can authenticate against the local server.
@@ -94,29 +101,34 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     }
     let mut diff = 0u8;
     for (x, y) in a.bytes().zip(b.bytes()) {
-        diff |= x ^ y;
+        diff |= std::hint::black_box(x ^ y);
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
-/// Blocks DNS-rebinding attacks by requiring the `Host` header to match the
-/// bound loopback address (`127.0.0.1:<port>` or `localhost:<port>`).
+/// Blocks DNS-rebinding attacks by failing closed unless `Host` is present,
+/// valid ASCII, and matches the bound loopback address (`127.0.0.1:<port>` or
+/// `localhost:<port>`).
 async fn verify_host(
     State(state): State<AppServerState>,
     req: Request,
     next: Next,
 ) -> Response<Body> {
-    if let Some(host) = req
+    let valid = req
         .headers()
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
-        && !state
-            .allowed_hosts
-            .iter()
-            .any(|h| h.eq_ignore_ascii_case(host))
-    {
+        .is_some_and(|host| {
+            state
+                .allowed_hosts
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(host))
+        });
+
+    if !valid {
         return Response::builder()
             .status(StatusCode::FORBIDDEN)
+            .header(header::CONTENT_TYPE, "text/plain")
             .body(Body::from("invalid host header"))
             .expect("403 response");
     }
@@ -152,62 +164,14 @@ async fn health() -> Json<Value> {
     Json(json!({ "status": "ok" }))
 }
 
-fn build_blob_response(
-    store: &StudioStore,
-    sha256: &str,
-    range_header: Option<&str>,
-) -> Response<Body> {
-    let (blob_path, mime_type) = match store.resolve_blob(sha256) {
-        Ok(found) => found,
-        Err(_) => {
-            return Response::builder()
-                .status(StatusCode::NOT_FOUND)
-                .header(header::CONTENT_TYPE, "text/plain")
-                .body(Body::from("media blob not found"))
-                .expect("404 response");
-        }
-    };
-
-    match read_blob_range(&blob_path, range_header) {
-        Ok(BlobSlice::Full { bytes, total_size }) => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, mime_type)
-            .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CONTENT_LENGTH, total_size.to_string())
-            .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
-            .body(Body::from(bytes))
-            .expect("200 response"),
-        Ok(BlobSlice::Partial {
-            bytes,
-            start,
-            end,
-            total_size,
-        }) => Response::builder()
-            .status(StatusCode::PARTIAL_CONTENT)
-            .header(header::CONTENT_TYPE, mime_type)
-            .header(header::ACCEPT_RANGES, "bytes")
-            .header(
-                header::CONTENT_RANGE,
-                format!("bytes {start}-{end}/{total_size}"),
-            )
-            .header(header::CONTENT_LENGTH, bytes.len().to_string())
-            .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
-            .body(Body::from(bytes))
-            .expect("206 response"),
-        Ok(BlobSlice::RangeNotSatisfiable { total_size }) => Response::builder()
-            .status(StatusCode::RANGE_NOT_SATISFIABLE)
-            .header(header::CONTENT_RANGE, format!("bytes */{total_size}"))
-            .body(Body::empty())
-            .expect("416 response"),
-        Err(_) => Response::builder()
-            .status(StatusCode::INTERNAL_SERVER_ERROR)
-            .body(Body::from("failed to read media blob"))
-            .expect("500 response"),
-    }
+fn safe_content_type(mime_type: &str) -> HeaderValue {
+    HeaderValue::from_str(mime_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"))
 }
 
 async fn serve_media(
     State(state): State<AppServerState>,
+    method: Method,
     Path((token, sha256)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Response<Body> {
@@ -218,23 +182,134 @@ async fn serve_media(
             .expect("403 response");
     }
 
+    let store = Arc::clone(&state.store);
+    let sha_lookup = sha256.clone();
+    let resolved = tokio::task::spawn_blocking(move || store.resolve_blob(&sha_lookup)).await;
+    let (blob_path, mime_type) = match resolved {
+        Ok(Ok(found)) => found,
+        Ok(Err(_)) => {
+            return Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .header(header::CONTENT_TYPE, "text/plain")
+                .body(Body::from("media blob not found"))
+                .expect("404 response");
+        }
+        Err(_) => {
+            return Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .body(Body::from("media worker error"))
+                .expect("500 response");
+        }
+    };
+
+    let content_type = safe_content_type(&mime_type);
+    let Ok(meta) = tokio::fs::metadata(&blob_path).await else {
+        return Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header(header::CONTENT_TYPE, "text/plain")
+            .body(Body::from("media blob not found"))
+            .expect("404 response");
+    };
+    let total_size = meta.len();
+
+    // Short-circuit HEAD requests with headers only (zero file bytes read).
+    if method == Method::HEAD {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_LENGTH, total_size.to_string())
+            .header(
+                header::CACHE_CONTROL,
+                "private, max-age=31536000, immutable",
+            )
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+            .body(Body::empty())
+            .expect("HEAD response");
+    }
+
     let range_hdr = headers
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let store = Arc::clone(&state.store);
 
-    match tokio::task::spawn_blocking(move || {
-        build_blob_response(&store, &sha256, range_hdr.as_deref())
-    })
-    .await
-    {
-        Ok(resp) => resp,
-        Err(_) => Response::builder()
-            .status(StatusCode::INTERNAL_SERVER_ERROR)
-            .body(Body::from("media worker error"))
-            .expect("500 response"),
+    if let Some(ref hdr) = range_hdr {
+        match parse_byte_range_rfc9110(hdr, total_size) {
+            ParsedRange::Unsatisfiable => {
+                return Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(header::CONTENT_RANGE, format!("bytes */{total_size}"))
+                    .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                    .body(Body::empty())
+                    .expect("416 response");
+            }
+            ParsedRange::Satisfiable { .. } => {
+                let path_for_read = blob_path.clone();
+                let hdr_owned = hdr.clone();
+                let slice = tokio::task::spawn_blocking(move || {
+                    read_blob_range(&path_for_read, Some(&hdr_owned))
+                })
+                .await;
+                return match slice {
+                    Ok(Ok(BlobSlice::Partial {
+                        bytes,
+                        start,
+                        end,
+                        total_size,
+                    })) => Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(header::CONTENT_TYPE, content_type)
+                        .header(header::ACCEPT_RANGES, "bytes")
+                        .header(
+                            header::CONTENT_RANGE,
+                            format!("bytes {start}-{end}/{total_size}"),
+                        )
+                        .header(header::CONTENT_LENGTH, bytes.len().to_string())
+                        .header(
+                            header::CACHE_CONTROL,
+                            "private, max-age=31536000, immutable",
+                        )
+                        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                        .body(Body::from(bytes))
+                        .expect("206 response"),
+                    Ok(Ok(BlobSlice::RangeNotSatisfiable { total_size })) => Response::builder()
+                        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                        .header(header::CONTENT_RANGE, format!("bytes */{total_size}"))
+                        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                        .body(Body::empty())
+                        .expect("416 response"),
+                    _ => Response::builder()
+                        .status(StatusCode::INTERNAL_SERVER_ERROR)
+                        .body(Body::from("failed to read media range"))
+                        .expect("500 response"),
+                };
+            }
+            ParsedRange::Ignore => {
+                // Fall through to streaming 200 OK per RFC 9110 §14.1.1 / §14.2.
+            }
+        }
     }
+
+    // Stream full 200 OK response directly from disk so multi-GB media never buffers in RAM.
+    let Ok(file) = tokio::fs::File::open(&blob_path).await else {
+        return Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .body(Body::from("failed to open media blob"))
+            .expect("500 response");
+    };
+    let stream = ReaderStream::new(file);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, total_size.to_string())
+        .header(
+            header::CACHE_CONTROL,
+            "private, max-age=31536000, immutable",
+        )
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(Body::from_stream(stream))
+        .expect("200 streaming response")
 }
 
 async fn dispatch_api(
@@ -354,9 +429,12 @@ fn build_cors(extra_origin: Option<&str>) -> CorsLayer {
         HeaderValue::from_static("tauri://localhost"),
         HeaderValue::from_static("http://tauri.localhost"),
         HeaderValue::from_static("https://tauri.localhost"),
-        HeaderValue::from_static("http://127.0.0.1:1420"),
-        HeaderValue::from_static("http://localhost:1420"),
     ];
+    #[cfg(debug_assertions)]
+    {
+        allowed.push(HeaderValue::from_static("http://127.0.0.1:1420"));
+        allowed.push(HeaderValue::from_static("http://localhost:1420"));
+    }
     if let Some(origin) = extra_origin
         && let Ok(val) = HeaderValue::from_str(origin.trim())
     {
@@ -395,6 +473,7 @@ pub fn build_router(
 
     let api_routes = Router::new()
         .route("/api/{cmd}", post(dispatch_api))
+        .layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES))
         .layer(middleware::from_fn_with_state(state.clone(), verify_bearer));
 
     Router::new()
@@ -416,7 +495,19 @@ pub fn bind_loopback(
     extra_origin: Option<&str>,
 ) -> Result<(std::net::TcpListener, ServerConnection, Router), CoreError> {
     let token = match token_override {
-        Some(t) if !t.trim().is_empty() => t.trim().to_string(),
+        Some(t) if !t.trim().is_empty() => {
+            let trimmed = t.trim();
+            if !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return Err(CoreError::InvalidInput(
+                    "server token override must contain only ASCII letters, digits, '-' or '_'"
+                        .to_string(),
+                ));
+            }
+            trimmed.to_string()
+        }
         _ => store.random_hex_token(32)?,
     };
 
@@ -437,7 +528,6 @@ pub fn bind_loopback(
 mod tests {
     use std::path::PathBuf;
 
-    use axum::http::Request;
     use reelmogul_core::{MediaAsset, MediaKind, PingInfo, Project, StudioSettings};
     use specta::Types;
     use specta_typescript::Typescript;
@@ -481,13 +571,19 @@ mod tests {
         .await;
         assert!(unauth.starts_with("HTTP/1.1 401"), "got: {unauth}");
 
-        // 2. DNS-rebinding Host header -> 403
+        // 2. DNS-rebinding Host header -> 403, and missing Host header -> 403 (fail closed)
         let bad_host = send_http(
             addr,
             "GET /health HTTP/1.1\r\nHost: evil.example.com\r\nConnection: close\r\n\r\n",
         )
         .await;
         assert!(bad_host.starts_with("HTTP/1.1 403"), "got: {bad_host}");
+
+        let missing_host = send_http(addr, "GET /health HTTP/1.0\r\n\r\n").await;
+        assert!(
+            missing_host.starts_with("HTTP/1.0 403") || missing_host.starts_with("HTTP/1.1 403"),
+            "missing host must fail closed: {missing_host}"
+        );
 
         // 3. Valid Bearer token -> 200 OK with media_base_url
         let ok = send_http(
@@ -527,9 +623,49 @@ mod tests {
         .await;
         assert!(range_ok.starts_with("HTTP/1.1 206"), "got: {range_ok}");
         assert!(range_ok.to_lowercase().contains("content-length: 64"));
+        assert!(
+            range_ok
+                .to_lowercase()
+                .contains("x-content-type-options: nosniff")
+        );
+
+        // 6. HEAD request returns 200 OK with Content-Length and empty body
+        let head_ok = send_http(
+            addr,
+            &format!(
+                "HEAD /m/{}/{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                conn.token,
+                clip.blob_sha256,
+                addr.port()
+            ),
+        )
+        .await;
+        assert!(head_ok.starts_with("HTTP/1.1 200"), "got: {head_ok}");
+        assert!(
+            head_ok
+                .to_lowercase()
+                .contains(&format!("content-length: {}", clip.byte_size))
+        );
+        assert!(head_ok.ends_with("\r\n\r\n"), "HEAD must have empty body");
+
+        // 7. Unsupported multi-range header -> ignored (200 OK per RFC 9110)
+        let multi_range = send_http(
+            addr,
+            &format!(
+                "GET /m/{}/{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nRange: bytes=0-10, 20-30\r\nConnection: close\r\n\r\n",
+                conn.token,
+                clip.blob_sha256,
+                addr.port()
+            ),
+        )
+        .await;
+        assert!(
+            multi_range.starts_with("HTTP/1.1 200"),
+            "multi-range must fall back to 200 OK: {}",
+            &multi_range[..multi_range.len().min(200)]
+        );
 
         server_task.abort();
-        let _ = Request::builder().body(Body::empty());
     }
 
     #[test]

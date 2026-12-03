@@ -2,7 +2,7 @@
 
 TypeScript / React / Vite / Tailwind CSS user interface bundled inside the Tauri 2 desktop shell (`crates/reelmogul-desktop`).
 
-The frontend is strictly a presentation and interaction layer over `reelmogul-core` via typed `tauri-specta` IPC bindings (`src/bindings.ts`); all authoritative project state, storage, job orchestration, and media assembly remain in Rust.
+The frontend is strictly a presentation and interaction layer over `reelmogul-core` via the unified local HTTP API server (`crates/reelmogul-server`, typed via `specta` into `src/api/types.ts`); all authoritative project state, storage, job orchestration, and media assembly remain in Rust.
 
 ## Commands
 

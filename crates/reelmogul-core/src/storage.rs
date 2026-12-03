@@ -28,6 +28,26 @@ pub struct StudioStore {
     conn: Mutex<Connection>,
 }
 
+/// Maximum decoded size accepted by base64 media upload (48 MiB).
+pub const MAX_BASE64_UPLOAD_BYTES: usize = 48 * 1024 * 1024;
+
+static STAGING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_staging_path(data_dir: &Path, prefix: &str, ext: &str) -> PathBuf {
+    let seq = STAGING_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let clean_ext = ext.trim_start_matches('.');
+    if clean_ext.is_empty() {
+        data_dir
+            .join("staging")
+            .join(format!("{prefix}-{pid}-{seq}"))
+    } else {
+        data_dir
+            .join("staging")
+            .join(format!("{prefix}-{pid}-{seq}.{clean_ext}"))
+    }
+}
+
 impl StudioStore {
     /// Opens or initializes a studio store using `REELMOGUL_DATA_DIR` if set,
     /// or the platform default user data directory otherwise.
@@ -299,15 +319,14 @@ impl StudioStore {
 
         let filename = display_filename.to_string();
 
+        // Validate & probe media BEFORE ingesting into CAS so corrupt files never
+        // leave unreferenced blobs behind.
+        let probe = media::probe_media(src_path, &filename)?;
         let stored = self.cas.ingest_file(src_path)?;
         let blob_path = self.cas.blob_path(&stored.sha256)?;
-        let probe = media::probe_media(&blob_path, &filename)?;
 
         let thumbnail_sha256 = if matches!(probe.kind, MediaKind::Image | MediaKind::Video) {
-            let thumb_tmp = self
-                .data_dir
-                .join("staging")
-                .join(format!("thumb-{}.jpg", &stored.sha256[..12]));
+            let thumb_tmp = next_staging_path(&self.data_dir, "thumb", "jpg");
             let res = media::generate_thumbnail(&blob_path, &thumb_tmp)
                 .and_then(|()| self.cas.ingest_file(&thumb_tmp))
                 .map(|b| b.sha256);
@@ -388,6 +407,13 @@ impl StudioStore {
             .split_once(',')
             .map_or(data_base64, |(_, rhs)| rhs)
             .trim();
+        let max_b64_len = (MAX_BASE64_UPLOAD_BYTES / 3 + 2) * 4;
+        if raw_b64.len() > max_b64_len {
+            return Err(CoreError::InvalidInput(format!(
+                "uploaded file exceeds {} MiB limit",
+                MAX_BASE64_UPLOAD_BYTES / (1024 * 1024)
+            )));
+        }
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(raw_b64)
             .map_err(|e| CoreError::InvalidInput(format!("invalid base64 media payload: {e}")))?;
@@ -396,11 +422,19 @@ impl StudioStore {
                 "uploaded media file is empty".to_string(),
             ));
         }
+        if bytes.len() > MAX_BASE64_UPLOAD_BYTES {
+            return Err(CoreError::InvalidInput(format!(
+                "uploaded file exceeds {} MiB limit",
+                MAX_BASE64_UPLOAD_BYTES / (1024 * 1024)
+            )));
+        }
 
-        let staging_file = self
-            .data_dir
-            .join("staging")
-            .join(format!("upload-{}-{safe_name}", unix_millis()));
+        let ext = Path::new(safe_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| e.bytes().all(|b| b.is_ascii_alphanumeric()))
+            .unwrap_or("bin");
+        let staging_file = next_staging_path(&self.data_dir, "upload", ext);
         fs::write(&staging_file, &bytes)?;
         let res = self.import_media_file_as(
             &staging_file,
@@ -438,11 +472,12 @@ impl StudioStore {
             format!("{slug}.mp4")
         };
 
-        let tmp = self.data_dir.join("staging").join(&filename);
+        let tmp = next_staging_path(&self.data_dir, "demo", "mp4");
         let gen_res = media::generate_demo_video(&tmp, color_hex, 2.0, 440);
         let asset_res = gen_res.and_then(|()| {
-            self.import_media_file(
+            self.import_media_file_as(
                 &tmp,
+                &filename,
                 project_id,
                 "demo",
                 &serde_json::json!({ "generator": "procedural-demo", "label": label }).to_string(),
@@ -488,22 +523,34 @@ impl StudioStore {
 }
 
 fn map_media_asset_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<MediaAsset, CoreError>> {
+    let id: String = row.get(0)?;
+    let project_id: Option<String> = row.get(1)?;
+    let blob_sha256: String = row.get(2)?;
+    let thumbnail_sha256: Option<String> = row.get(3)?;
     let kind_str: String = row.get(4)?;
+    let mime_type: String = row.get(5)?;
+    let filename: String = row.get(6)?;
     let byte_size: i64 = row.get(7)?;
+    let width: Option<u32> = row.get(8)?;
+    let height: Option<u32> = row.get(9)?;
+    let duration_ms: Option<u32> = row.get(10)?;
+    let source: String = row.get(11)?;
+    let created_at_ms: String = row.get(12)?;
+
     Ok(MediaKind::parse(&kind_str).map(|kind| MediaAsset {
-        id: row.get(0).unwrap_or_default(),
-        project_id: row.get(1).unwrap_or(None),
-        blob_sha256: row.get(2).unwrap_or_default(),
-        thumbnail_sha256: row.get(3).unwrap_or(None),
+        id,
+        project_id,
+        blob_sha256,
+        thumbnail_sha256,
         kind,
-        mime_type: row.get(5).unwrap_or_default(),
-        filename: row.get(6).unwrap_or_default(),
+        mime_type,
+        filename,
         byte_size: byte_size.max(0).to_string(),
-        width: row.get(8).unwrap_or(None),
-        height: row.get(9).unwrap_or(None),
-        duration_ms: row.get(10).unwrap_or(None),
-        source: row.get(11).unwrap_or_default(),
-        created_at_ms: row.get(12).unwrap_or_default(),
+        width,
+        height,
+        duration_ms,
+        source,
+        created_at_ms,
     }))
 }
 
@@ -540,6 +587,7 @@ fn migrate(conn: &mut Connection) -> Result<(), CoreError> {
             "ALTER TABLE projects ADD COLUMN description TEXT NOT NULL DEFAULT '';
              ALTER TABLE projects ADD COLUMN cover_asset_id TEXT;
              ALTER TABLE projects ADD COLUMN updated_at_ms TEXT NOT NULL DEFAULT '';
+             UPDATE projects SET updated_at_ms = created_at_ms WHERE updated_at_ms = '';
 
              CREATE TABLE IF NOT EXISTS studio_settings (
                  key TEXT PRIMARY KEY,
@@ -565,6 +613,7 @@ fn migrate(conn: &mut Connection) -> Result<(), CoreError> {
 
              CREATE INDEX IF NOT EXISTS idx_media_assets_project ON media_assets(project_id);
              CREATE INDEX IF NOT EXISTS idx_media_assets_blob ON media_assets(blob_sha256);
+             CREATE INDEX IF NOT EXISTS idx_media_assets_thumb ON media_assets(thumbnail_sha256);
 
              PRAGMA user_version = 2;",
         )?;

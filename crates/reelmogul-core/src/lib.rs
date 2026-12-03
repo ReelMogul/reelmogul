@@ -18,7 +18,8 @@ pub mod providers;
 pub mod storage;
 
 pub use cas::{
-    BlobSlice, CasStore, StoredBlob, parse_byte_range, read_blob_range, validate_sha256,
+    BlobSlice, CasStore, ParsedRange, StoredBlob, parse_byte_range, parse_byte_range_rfc9110,
+    read_blob_range, validate_sha256,
 };
 pub use error::CoreError;
 pub use media::{MediaKind, MediaProbe};

@@ -122,12 +122,19 @@ struct FfprobeOutput {
 }
 
 #[derive(Deserialize)]
+struct FfprobeDisposition {
+    #[serde(default)]
+    attached_pic: i32,
+}
+
+#[derive(Deserialize)]
 struct FfprobeStream {
     codec_type: Option<String>,
     codec_name: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
     duration: Option<String>,
+    disposition: Option<FfprobeDisposition>,
 }
 
 #[derive(Deserialize)]
@@ -148,6 +155,7 @@ pub fn probe_media(path: &Path, filename_hint: &str) -> Result<MediaProbe, CoreE
             "json",
             "-show_format",
             "-show_streams",
+            "-i",
         ])
         .arg(path)
         .output();
@@ -155,23 +163,13 @@ pub fn probe_media(path: &Path, filename_hint: &str) -> Result<MediaProbe, CoreE
     let output = match output {
         Ok(out) if out.status.success() => out,
         Ok(out) => {
-            if let Some((kind, mime)) = inferred {
-                return Ok(MediaProbe {
-                    kind,
-                    mime_type: mime.to_string(),
-                    width: None,
-                    height: None,
-                    duration_ms: None,
-                    has_audio: kind == MediaKind::Audio,
-                });
-            }
             let stderr = String::from_utf8_lossy(&out.stderr);
             return Err(CoreError::MediaTool(format!(
-                "ffprobe failed: {}",
+                "ffprobe rejected media file: {}",
                 stderr.trim()
             )));
         }
-        Err(err) => {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             if let Some((kind, mime)) = inferred {
                 return Ok(MediaProbe {
                     kind,
@@ -182,6 +180,11 @@ pub fn probe_media(path: &Path, filename_hint: &str) -> Result<MediaProbe, CoreE
                     has_audio: kind == MediaKind::Audio,
                 });
             }
+            return Err(CoreError::MediaTool(format!(
+                "ffprobe not found on PATH: {err}"
+            )));
+        }
+        Err(err) => {
             return Err(CoreError::MediaTool(format!(
                 "failed to launch ffprobe: {err}"
             )));
@@ -189,10 +192,10 @@ pub fn probe_media(path: &Path, filename_hint: &str) -> Result<MediaProbe, CoreE
     };
 
     let parsed: FfprobeOutput = serde_json::from_slice(&output.stdout)?;
-    let video_stream = parsed
-        .streams
-        .iter()
-        .find(|s| s.codec_type.as_deref() == Some("video"));
+    let video_stream = parsed.streams.iter().find(|s| {
+        s.codec_type.as_deref() == Some("video")
+            && s.disposition.as_ref().is_none_or(|d| d.attached_pic == 0)
+    });
     let audio_stream = parsed
         .streams
         .iter()
@@ -277,10 +280,11 @@ pub fn generate_demo_video(
     freq_hz: u32,
 ) -> Result<(), CoreError> {
     let dur = duration_secs.clamp(0.5, 30.0);
+    let freq = freq_hz.clamp(20, 20_000);
     let color_clean = sanitize_hex_color(color_hex);
     let video_src = format!("testsrc2=size=640x360:rate=24:duration={dur:.2}");
     let tint_filter = format!("drawbox=x=0:y=0:w=iw:h=44:color=0x{color_clean}@0.85:t=fill");
-    let audio_src = format!("sine=frequency={freq_hz}:sample_rate=44100:duration={dur:.2}");
+    let audio_src = format!("sine=frequency={freq}:sample_rate=44100:duration={dur:.2}");
 
     let output = Command::new(resolve_ffmpeg())
         .args(["-y", "-v", "error", "-f", "lavfi", "-i", &video_src])
@@ -347,7 +351,8 @@ pub fn generate_demo_image(
 /// Generates a deterministic WAV audio clip via FFmpeg.
 pub fn generate_demo_audio(dst: &Path, freq_hz: u32, duration_secs: f32) -> Result<(), CoreError> {
     let dur = duration_secs.clamp(0.5, 30.0);
-    let src = format!("sine=frequency={freq_hz}:sample_rate=44100:duration={dur:.2}");
+    let freq = freq_hz.clamp(20, 20_000);
+    let src = format!("sine=frequency={freq}:sample_rate=44100:duration={dur:.2}");
 
     let output = Command::new(resolve_ffmpeg())
         .args([

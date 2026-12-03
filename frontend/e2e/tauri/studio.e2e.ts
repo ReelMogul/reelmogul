@@ -44,7 +44,7 @@ describe("Tier 3: Real Compiled Tauri 2 Binary E2E", () => {
       const nameEl = await $('[data-testid="project-name"]');
       assert.equal((await nameEl.getText()).trim(), "Frontier Station");
 
-      // Verify media:// video still loads after restart
+      // Verify authenticated loopback video still loads after restart
       const videoEl = await $('[data-testid="theater-video"]');
       await videoEl.waitForDisplayed({ timeout: 10_000 });
 
@@ -92,7 +92,7 @@ describe("Tier 3: Real Compiled Tauri 2 Binary E2E", () => {
       },
     );
 
-    // Generate real FFmpeg demo clip and verify native media:// video load in WebKitGTK
+    // Generate real FFmpeg demo clip and verify native video load in WebKitGTK
     const demoBtn = await $('[data-testid="generate-demo-clip-btn"]');
     await demoBtn.click();
 
@@ -115,7 +115,7 @@ describe("Tier 3: Real Compiled Tauri 2 Binary E2E", () => {
         {
           timeout: 15_000,
           timeoutMsg:
-            "Expected media:// video to load 640x360 metadata in WebKitGTK",
+            "Expected loopback video to load 640x360 metadata in WebKitGTK",
         },
       );
     } catch (err) {

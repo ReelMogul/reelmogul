@@ -54,9 +54,25 @@ async function callApi<T>(
     },
     body: JSON.stringify(args),
   });
-  const payload = (await res.json()) as { ok?: T; err?: string };
-  if (!res.ok || "err" in payload) {
-    throw new Error(payload.err ?? `API ${cmd} failed with HTTP ${res.status}`);
+  const rawText = await res.text();
+  let payload: { ok?: T; err?: string } | null = null;
+  if (rawText.trim()) {
+    try {
+      payload = JSON.parse(rawText) as { ok?: T; err?: string };
+    } catch {
+      payload = null;
+    }
+  }
+  if (!res.ok) {
+    throw new Error(
+      payload?.err ??
+        (rawText.trim() || `API ${cmd} failed with HTTP ${res.status}`),
+    );
+  }
+  if (!payload || "err" in payload) {
+    throw new Error(
+      payload?.err ?? `API ${cmd} returned an unexpected response`,
+    );
   }
   return payload.ok as T;
 }

@@ -2871,13 +2871,11 @@ dependencies = [
  "axum",
  "reelmogul-core",
  "reelmogul-server",
- "serde",
  "serde_json",
  "tauri",
  "tauri-build",
  "tauri-plugin-wdio",
  "tauri-plugin-wdio-webdriver",
- "tempfile",
  "tokio",
 ]
 
@@ -2894,6 +2892,7 @@ dependencies = [
  "specta-typescript",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tower-http 0.7.1",
 ]
 

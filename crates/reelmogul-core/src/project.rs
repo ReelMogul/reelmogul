@@ -36,7 +36,7 @@ pub struct MediaAsset {
     pub thumbnail_sha256: Option<String>,
     /// High-level media type (`image`, `video`, `audio`).
     pub kind: MediaKind,
-    /// MIME type used when serving via `media://`.
+    /// MIME type used when serving via the local authenticated media server.
     pub mime_type: String,
     /// Original or display filename.
     pub filename: String,

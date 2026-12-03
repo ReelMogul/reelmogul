@@ -1,15 +1,9 @@
 // Copyright 2026 Bloq Inc.
 // SPDX-License-Identifier: GPL-3.0-only
 
-declare global {
-  interface Window {
-    __REELMOGUL_MEDIA_BASE__?: string;
-  }
-}
-
 let activeMediaBaseUrl = "";
 
-/** Updates the runtime media base URL returned by `ping().media_base_url`. */
+/** Updates the runtime media base URL returned by `bootstrap_connection` / `ping()`. */
 export function setMediaBaseUrl(url: string): void {
   if (url) {
     activeMediaBaseUrl = url.replace(/\/+$/, "");
@@ -17,17 +11,14 @@ export function setMediaBaseUrl(url: string): void {
 }
 
 /**
- * Resolves the playable/displayable URL for a SHA-256 blob in the local CAS.
+ * Resolves the playable/displayable URL for a SHA-256 blob in the local CAS
+ * served by the authenticated loopback `reelmogul-server`.
  */
 export function blobMediaUrl(sha256: string): string {
-  const base =
-    activeMediaBaseUrl ||
-    (typeof window !== "undefined" ? window.__REELMOGUL_MEDIA_BASE__ : "") ||
-    "";
-  if (base) {
-    return `${base.replace(/\/+$/, "")}/${encodeURIComponent(sha256)}`;
+  if (!activeMediaBaseUrl) {
+    return "";
   }
-  return `media://localhost/${encodeURIComponent(sha256)}`;
+  return `${activeMediaBaseUrl}/${encodeURIComponent(sha256)}`;
 }
 
 /** Reads a browser `File` object into a raw base64 string (without data URL prefix). */

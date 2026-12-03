@@ -15,7 +15,7 @@ export type MediaAsset = {
 	thumbnail_sha256: string | null,
 	/**  High-level media type (`image`, `video`, `audio`). */
 	kind: MediaKind,
-	/**  MIME type used when serving via `media://`. */
+	/**  MIME type used when serving via the local authenticated media server. */
 	mime_type: string,
 	/**  Original or display filename. */
 	filename: string,

@@ -178,7 +178,7 @@ impl CasStore {
         for entry in fs::read_dir(&self.staging_dir)? {
             let entry = entry?;
             let path = entry.path();
-            if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("tmp") {
+            if path.is_file() {
                 fs::remove_file(path)?;
                 removed += 1;
             }
@@ -201,46 +201,92 @@ pub fn validate_sha256(digest: &str) -> Result<(), CoreError> {
     Ok(())
 }
 
-/// Parses an RFC 9110 single HTTP `Range: bytes=...` header against `total_size`.
-///
-/// Returns `Some((start, end))` inclusive bounds when satisfiable, or `None` if
-/// the header is malformed, multi-range, or unsatisfiable.
-pub fn parse_byte_range(header_val: &str, total_size: u64) -> Option<(u64, u64)> {
-    if total_size == 0 {
+/// RFC 9110 classification of an HTTP `Range` header against a blob's length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParsedRange {
+    /// Unrecognized unit, malformed syntax, or unsupported multi-range header:
+    /// per RFC 9110 §14.1.1 / §14.2, callers MUST ignore the header and return `200 OK`.
+    Ignore,
+    /// Syntactically valid byte range that cannot be satisfied (`416 Range Not Satisfiable`).
+    Unsatisfiable,
+    /// Satisfiable inclusive byte range (`206 Partial Content`).
+    Satisfiable { start: u64, end: u64 },
+}
+
+fn parse_ascii_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let spec = header_val.trim().strip_prefix("bytes=")?;
-    // Reject multi-range requests cleanly (callers fall back to 200 or 416).
+    s.parse().ok()
+}
+
+/// Parses an RFC 9110 HTTP `Range: bytes=...` header against `total_size`,
+/// distinguishing ignored/malformed/multi-range headers (`200 OK`) from
+/// unsatisfiable byte ranges (`416 Range Not Satisfiable`).
+pub fn parse_byte_range_rfc9110(header_val: &str, total_size: u64) -> ParsedRange {
+    let trimmed = header_val.trim();
+    let Some((unit, spec)) = trimmed.split_once('=') else {
+        return ParsedRange::Ignore;
+    };
+    if !unit.trim().eq_ignore_ascii_case("bytes") {
+        return ParsedRange::Ignore;
+    }
+    // Multi-range requests are not served as multipart/byteranges; ignore per RFC 9110.
     if spec.contains(',') {
-        return None;
+        return ParsedRange::Ignore;
     }
-    let (start_s, end_s) = spec.split_once('-')?;
+    let Some((start_s, end_s)) = spec.split_once('-') else {
+        return ParsedRange::Ignore;
+    };
     let start_s = start_s.trim();
     let end_s = end_s.trim();
 
     if start_s.is_empty() {
         // Suffix byte range: bytes=-N
-        let suffix_len: u64 = end_s.parse().ok()?;
-        if suffix_len == 0 {
-            return None;
+        let Some(suffix_len) = parse_ascii_u64(end_s) else {
+            return ParsedRange::Ignore;
+        };
+        if total_size == 0 || suffix_len == 0 {
+            return ParsedRange::Unsatisfiable;
         }
         let start = total_size.saturating_sub(suffix_len);
-        return Some((start, total_size - 1));
+        return ParsedRange::Satisfiable {
+            start,
+            end: total_size - 1,
+        };
     }
 
-    let start: u64 = start_s.parse().ok()?;
-    if start >= total_size {
-        return None;
-    }
-    let end = if end_s.is_empty() {
-        total_size - 1
-    } else {
-        end_s.parse::<u64>().ok()?.min(total_size - 1)
+    let Some(start) = parse_ascii_u64(start_s) else {
+        return ParsedRange::Ignore;
     };
-    if start > end {
-        return None;
+    let end_opt = if end_s.is_empty() {
+        None
+    } else {
+        let Some(parsed_end) = parse_ascii_u64(end_s) else {
+            return ParsedRange::Ignore;
+        };
+        if start > parsed_end {
+            return ParsedRange::Ignore;
+        }
+        Some(parsed_end)
+    };
+
+    if total_size == 0 || start >= total_size {
+        return ParsedRange::Unsatisfiable;
     }
-    Some((start, end))
+    let end = end_opt.map_or(total_size - 1, |e| e.min(total_size - 1));
+    ParsedRange::Satisfiable { start, end }
+}
+
+/// Parses an RFC 9110 single HTTP `Range: bytes=...` header against `total_size`.
+///
+/// Returns `Some((start, end))` inclusive bounds when satisfiable, or `None` if
+/// ignored or unsatisfiable.
+pub fn parse_byte_range(header_val: &str, total_size: u64) -> Option<(u64, u64)> {
+    match parse_byte_range_rfc9110(header_val, total_size) {
+        ParsedRange::Satisfiable { start, end } => Some((start, end)),
+        ParsedRange::Ignore | ParsedRange::Unsatisfiable => None,
+    }
 }
 
 /// Maximum bytes served in a single `206 Partial Content` chunk (4 MiB) so
@@ -269,20 +315,28 @@ pub fn read_blob_range(path: &Path, range_header: Option<&str>) -> Result<BlobSl
     let total_size = file.metadata()?.len();
 
     if let Some(hdr) = range_header {
-        let Some((start, requested_end)) = parse_byte_range(hdr, total_size) else {
-            return Ok(BlobSlice::RangeNotSatisfiable { total_size });
-        };
-        let end = requested_end.min(start.saturating_add(MAX_RANGE_CHUNK_BYTES - 1));
-        let len = (end - start + 1) as usize;
-        file.seek(SeekFrom::Start(start))?;
-        let mut bytes = vec![0u8; len];
-        file.read_exact(&mut bytes)?;
-        return Ok(BlobSlice::Partial {
-            bytes,
-            start,
-            end,
-            total_size,
-        });
+        match parse_byte_range_rfc9110(hdr, total_size) {
+            ParsedRange::Satisfiable {
+                start,
+                end: requested_end,
+            } => {
+                let end = requested_end.min(start.saturating_add(MAX_RANGE_CHUNK_BYTES - 1));
+                let len = (end - start + 1) as usize;
+                file.seek(SeekFrom::Start(start))?;
+                let mut bytes = vec![0u8; len];
+                file.read_exact(&mut bytes)?;
+                return Ok(BlobSlice::Partial {
+                    bytes,
+                    start,
+                    end,
+                    total_size,
+                });
+            }
+            ParsedRange::Unsatisfiable => {
+                return Ok(BlobSlice::RangeNotSatisfiable { total_size });
+            }
+            ParsedRange::Ignore => {}
+        }
     }
 
     let mut bytes = Vec::with_capacity(usize::try_from(total_size).unwrap_or(0));
@@ -328,14 +382,42 @@ mod tests {
     #[test]
     fn parses_http_byte_ranges() {
         assert_eq!(parse_byte_range("bytes=0-99", 1000), Some((0, 99)));
+        assert_eq!(parse_byte_range("BYTES=0-99", 1000), Some((0, 99)));
         assert_eq!(parse_byte_range("bytes=500-", 1000), Some((500, 999)));
         assert_eq!(parse_byte_range("bytes=0-99999", 1000), Some((0, 999)));
         assert_eq!(parse_byte_range("bytes=-100", 1000), Some((900, 999)));
         assert_eq!(parse_byte_range("bytes=-5000", 1000), Some((0, 999)));
-        assert_eq!(parse_byte_range("bytes=1000-", 1000), None);
-        assert_eq!(parse_byte_range("bytes=500-400", 1000), None);
-        assert_eq!(parse_byte_range("bytes=-0", 1000), None);
-        assert_eq!(parse_byte_range("bytes=0-10, 20-30", 1000), None);
-        assert_eq!(parse_byte_range("bytes=0-0", 0), None);
+
+        // Unsatisfiable -> 416
+        assert_eq!(
+            parse_byte_range_rfc9110("bytes=1000-", 1000),
+            ParsedRange::Unsatisfiable
+        );
+        assert_eq!(
+            parse_byte_range_rfc9110("bytes=-0", 1000),
+            ParsedRange::Unsatisfiable
+        );
+        assert_eq!(
+            parse_byte_range_rfc9110("bytes=0-0", 0),
+            ParsedRange::Unsatisfiable
+        );
+
+        // Malformed, unknown unit, leading '+', or multi-range -> Ignore (200 OK)
+        assert_eq!(
+            parse_byte_range_rfc9110("bytes=500-400", 1000),
+            ParsedRange::Ignore
+        );
+        assert_eq!(
+            parse_byte_range_rfc9110("bytes=0-10, 20-30", 1000),
+            ParsedRange::Ignore
+        );
+        assert_eq!(
+            parse_byte_range_rfc9110("items=0-5", 1000),
+            ParsedRange::Ignore
+        );
+        assert_eq!(
+            parse_byte_range_rfc9110("bytes=+0-+5", 1000),
+            ParsedRange::Ignore
+        );
     }
 }
