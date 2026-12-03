@@ -14,6 +14,7 @@ pub mod error;
 pub mod generation;
 pub mod library;
 pub mod media;
+pub mod production;
 pub mod project;
 pub mod providers;
 pub mod secrets;
@@ -39,6 +40,11 @@ pub use library::{
     ElementRevision, LibraryElement, ProjectAttachment, UpdateElementRequest,
 };
 pub use media::{MediaKind, MediaProbe};
+pub use production::{
+    CreateVideoRequest, GuideStep, ParsedScene, ParsedScreenplay, ParsedShot, ProductionGuide,
+    ProjectReadinessSnapshot, Scene, ScriptBreakdownResult, Shot, UpdateShotRequest, Video,
+    VideoDetail, evaluate_production_guide, parse_screenplay,
+};
 pub use project::{MediaAsset, PingInfo, Project, StudioSettings};
 pub use providers::{
     GeneratedOutput, GenerationRequest, Modality, ProviderCapabilities, ProviderModelInfo,

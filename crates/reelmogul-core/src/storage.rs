@@ -18,7 +18,7 @@ use crate::project::{MediaAsset, PingInfo, Project, StudioSettings};
 /// Environment variable overriding the studio storage root directory.
 pub const DATA_DIR_ENV: &str = "REELMOGUL_DATA_DIR";
 
-const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i32 = 5;
 
 /// Thread-safe native studio metadata store backed by SQLite (WAL + FULL sync)
 /// and a SHA-256 content-addressable blob store.
@@ -789,6 +789,68 @@ fn migrate(conn: &mut Connection) -> Result<(), CoreError> {
              CREATE INDEX IF NOT EXISTS idx_directions_project ON creative_directions(project_id, scope_kind, scope_id);
 
              PRAGMA user_version = 4;",
+        )?;
+    }
+
+    if current < 5 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS videos (
+                 id TEXT PRIMARY KEY,
+                 project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                 title TEXT NOT NULL,
+                 episode_number INTEGER NOT NULL DEFAULT 1,
+                 synopsis TEXT NOT NULL DEFAULT '',
+                 script_text TEXT NOT NULL DEFAULT '',
+                 fps_num INTEGER NOT NULL DEFAULT 24,
+                 fps_den INTEGER NOT NULL DEFAULT 1,
+                 width INTEGER NOT NULL DEFAULT 640,
+                 height INTEGER NOT NULL DEFAULT 360,
+                 animatic_asset_id TEXT REFERENCES media_assets(id) ON DELETE SET NULL,
+                 created_at_ms TEXT NOT NULL,
+                 updated_at_ms TEXT NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS scenes (
+                 id TEXT PRIMARY KEY,
+                 video_id TEXT NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+                 scene_number INTEGER NOT NULL,
+                 heading TEXT NOT NULL,
+                 location_name TEXT NOT NULL DEFAULT '',
+                 time_of_day TEXT NOT NULL DEFAULT '',
+                 summary TEXT NOT NULL DEFAULT '',
+                 created_at_ms TEXT NOT NULL,
+                 updated_at_ms TEXT NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS shots (
+                 id TEXT PRIMARY KEY,
+                 scene_id TEXT NOT NULL REFERENCES scenes(id) ON DELETE CASCADE,
+                 video_id TEXT NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+                 shot_number INTEGER NOT NULL,
+                 title TEXT NOT NULL,
+                 description TEXT NOT NULL DEFAULT '',
+                 dialogue_speaker TEXT NOT NULL DEFAULT '',
+                 dialogue_line TEXT NOT NULL DEFAULT '',
+                 framing TEXT NOT NULL DEFAULT 'Medium',
+                 camera_movement TEXT NOT NULL DEFAULT 'Static',
+                 lens_mm INTEGER NOT NULL DEFAULT 35,
+                 lighting_note TEXT NOT NULL DEFAULT '',
+                 duration_ms INTEGER NOT NULL DEFAULT 2500,
+                 still_asset_id TEXT REFERENCES media_assets(id) ON DELETE SET NULL,
+                 linked_element_ids_json TEXT NOT NULL DEFAULT '[]',
+                 linked_collection_ids_json TEXT NOT NULL DEFAULT '[]',
+                 is_stale INTEGER NOT NULL DEFAULT 0,
+                 stale_reason TEXT,
+                 created_at_ms TEXT NOT NULL,
+                 updated_at_ms TEXT NOT NULL
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_videos_project ON videos(project_id, episode_number);
+             CREATE INDEX IF NOT EXISTS idx_scenes_video ON scenes(video_id, scene_number);
+             CREATE INDEX IF NOT EXISTS idx_shots_video ON shots(video_id, shot_number);
+             CREATE INDEX IF NOT EXISTS idx_shots_scene ON shots(scene_id, shot_number);
+
+             PRAGMA user_version = 5;",
         )?;
     }
 
