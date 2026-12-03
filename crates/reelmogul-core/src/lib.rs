@@ -1,3 +1,6 @@
+// Copyright 2026 Bloq Inc.
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Portable native studio engine for ReelMogul.
 //!
 //! `reelmogul-core` is intentionally independent of any desktop shell or UI

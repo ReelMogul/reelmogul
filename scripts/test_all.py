@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright 2026 Bloq Inc.
+# SPDX-License-Identifier: GPL-3.0-only
+
 """Run all 3 headless test tiers for ReelMogul Studio.
 
 Tier 1: Rust core + Tauri mock_builder IPC + TypeScript bindings drift check

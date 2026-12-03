@@ -1,3 +1,6 @@
+// Copyright 2026 Bloq Inc.
+// SPDX-License-Identifier: GPL-3.0-only
+
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { commands, type PingInfo, type Project } from "./bindings";
 
