@@ -35,6 +35,8 @@ interface WritersRoomProps {
   onProjectMutated: () => Promise<void>;
 }
 
+const MAX_SCRIPT_BYTES = 2 * 1024 * 1024;
+
 const SAMPLE_FOUNTAIN_SCRIPT = `INT. ORBITAL LIGHTHOUSE BRIDGE - NIGHT
 
 Warm amber CRT consoles glow across curved glass windows overlooking deep space.
@@ -75,6 +77,8 @@ export function WritersRoom({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
+  const activeProjectIdRef = useRef<string | null>(activeProject?.id ?? null);
+  activeProjectIdRef.current = activeProject?.id ?? null;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -119,21 +123,36 @@ export function WritersRoom({
   useEffect(() => {
     setBreakdown(null);
     setNotice(null);
+    setError(null);
     void loadVideos();
   }, [activeProject?.id]);
 
   const handleSelectVideo = async (videoId: string) => {
+    const seq = ++loadSeqRef.current;
+    const targetProjectId = activeProject?.id ?? null;
     setSelectedVideoId(videoId);
     setBreakdown(null);
     setNotice(null);
     setError(null);
     try {
       const d = await api.getVideoDetail(videoId);
-      if (!mountedRef.current) return;
+      if (
+        !mountedRef.current ||
+        seq !== loadSeqRef.current ||
+        activeProjectIdRef.current !== targetProjectId
+      ) {
+        return;
+      }
       setDetail(d);
       setScriptText(d.video.script_text);
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (
+        !mountedRef.current ||
+        seq !== loadSeqRef.current ||
+        activeProjectIdRef.current !== targetProjectId
+      ) {
+        return;
+      }
       setError(err instanceof Error ? err.message : String(err));
     }
   };
@@ -141,30 +160,53 @@ export function WritersRoom({
   const handleCreateVideo = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeProject || !newTitle.trim() || busy) return;
+    const targetProjectId = activeProject.id;
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
       const created = await api.createVideo({
-        projectId: activeProject.id,
+        projectId: targetProjectId,
         title: newTitle.trim(),
         synopsis: "",
         scriptText: "",
       });
-      if (!mountedRef.current) return;
+      if (
+        !mountedRef.current ||
+        activeProjectIdRef.current !== targetProjectId
+      ) {
+        return;
+      }
       setNewTitle("");
       setSelectedVideoId(created.id);
       const d = await api.getVideoDetail(created.id);
-      if (!mountedRef.current) return;
+      if (
+        !mountedRef.current ||
+        activeProjectIdRef.current !== targetProjectId
+      ) {
+        return;
+      }
       setDetail(d);
       setScriptText(d.video.script_text);
-      const list = await api.listVideos(activeProject.id);
-      if (!mountedRef.current) return;
+      const list = await api.listVideos(targetProjectId);
+      if (
+        !mountedRef.current ||
+        activeProjectIdRef.current !== targetProjectId
+      ) {
+        return;
+      }
       setVideos(list);
-      setNotice(`Created "${created.title}" — paste or upload a screenplay below.`);
+      setNotice(
+        `Created "${created.title}" — paste or upload a screenplay below.`,
+      );
       await onProjectMutated();
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (
+        !mountedRef.current ||
+        activeProjectIdRef.current !== targetProjectId
+      ) {
+        return;
+      }
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       if (mountedRef.current) setBusy(false);
@@ -175,13 +217,20 @@ export function WritersRoom({
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file) return;
+    if (file.size > MAX_SCRIPT_BYTES) {
+      setError(`Script "${file.name}" exceeds the 2 MiB size limit.`);
+      return;
+    }
+    setError(null);
     try {
       const text = await file.text();
+      if (!mountedRef.current) return;
       setScriptText(text);
       setNotice(
         `Loaded "${file.name}" (${text.split(/\r?\n/).length} lines) — click Analyze & Extract to build your Storyboard.`,
       );
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
     }
   };
@@ -192,6 +241,18 @@ export function WritersRoom({
       setError("Paste, upload, or load a sample screenplay first.");
       return;
     }
+    if (
+      detail &&
+      detail.video.id === selectedVideoId &&
+      detail.video.storyboarded_shot_count > 0 &&
+      typeof window !== "undefined" &&
+      !window.confirm(
+        `Re-analyzing "${detail.video.title}" will replace its current ${detail.video.shot_count} shot(s) (including ${detail.video.storyboarded_shot_count} storyboard still(s)). Continue?`,
+      )
+    ) {
+      return;
+    }
+    const targetProjectId = activeProject.id;
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -199,11 +260,17 @@ export function WritersRoom({
       let targetVideoId = selectedVideoId;
       if (!targetVideoId) {
         const created = await api.createVideo({
-          projectId: activeProject.id,
+          projectId: targetProjectId,
           title: `Episode ${videos.length + 1}`,
           synopsis: "",
           scriptText,
         });
+        if (
+          !mountedRef.current ||
+          activeProjectIdRef.current !== targetProjectId
+        ) {
+          return;
+        }
         targetVideoId = created.id;
         setSelectedVideoId(created.id);
       } else {
@@ -214,18 +281,33 @@ export function WritersRoom({
         targetVideoId,
         autoCreateElements,
       );
-      if (!mountedRef.current) return;
+      if (
+        !mountedRef.current ||
+        activeProjectIdRef.current !== targetProjectId
+      ) {
+        return;
+      }
       setBreakdown(result);
       setDetail(result.detail);
-      const list = await api.listVideos(activeProject.id);
-      if (!mountedRef.current) return;
+      const list = await api.listVideos(targetProjectId);
+      if (
+        !mountedRef.current ||
+        activeProjectIdRef.current !== targetProjectId
+      ) {
+        return;
+      }
       setVideos(list);
       setNotice(
         `Extracted ${result.detail.scenes.length} scene(s), ${result.detail.shots.length} shot(s), ${result.extracted_characters.length} character(s), and ${result.extracted_locations.length} location(s) (${result.reused_element_count} reused from Library).`,
       );
       await onProjectMutated();
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (
+        !mountedRef.current ||
+        activeProjectIdRef.current !== targetProjectId
+      ) {
+        return;
+      }
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       if (mountedRef.current) setBusy(false);
@@ -233,16 +315,27 @@ export function WritersRoom({
   };
 
   const handleSaveScriptOnly = async () => {
-    if (!selectedVideoId || busy) return;
+    if (!selectedVideoId || !activeProject || busy) return;
+    const targetProjectId = activeProject.id;
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
       await api.updateVideoScript(selectedVideoId, scriptText);
-      if (!mountedRef.current) return;
+      if (
+        !mountedRef.current ||
+        activeProjectIdRef.current !== targetProjectId
+      ) {
+        return;
+      }
       setNotice("Saved screenplay text.");
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (
+        !mountedRef.current ||
+        activeProjectIdRef.current !== targetProjectId
+      ) {
+        return;
+      }
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       if (mountedRef.current) setBusy(false);
@@ -251,6 +344,7 @@ export function WritersRoom({
 
   const handleAiDraftScript = async () => {
     if (!activeProject || draftingAi) return;
+    const targetProjectId = activeProject.id;
     setDraftingAi(true);
     setError(null);
     setNotice(null);
@@ -258,7 +352,7 @@ export function WritersRoom({
       const spend = await authorizeGenerationSpend("text", 1, 1.0);
       if (!spend.authorized) return;
       const res = await api.submitGenerationJob({
-        projectId: activeProject.id,
+        projectId: targetProjectId,
         targetKind: "script_draft",
         targetId: selectedVideoId,
         modality: "text",
@@ -271,7 +365,12 @@ export function WritersRoom({
         colorHex: null,
         confirmPaid: spend.confirmPaid,
       });
-      if (!mountedRef.current) return;
+      if (
+        !mountedRef.current ||
+        activeProjectIdRef.current !== targetProjectId
+      ) {
+        return;
+      }
       if (res.job.output_text) {
         setScriptText((prev) =>
           prev.trim()
@@ -283,7 +382,12 @@ export function WritersRoom({
         setError(res.job.error_message ?? "Text generation failed");
       }
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (
+        !mountedRef.current ||
+        activeProjectIdRef.current !== targetProjectId
+      ) {
+        return;
+      }
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       if (mountedRef.current) setDraftingAi(false);

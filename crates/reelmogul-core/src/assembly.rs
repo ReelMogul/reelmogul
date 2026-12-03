@@ -22,6 +22,19 @@ pub struct AnimaticShotInput {
     pub duration_ms: u32,
 }
 
+/// Maximum shot count accepted in a single FFmpeg animatic filter graph.
+pub const MAX_ANIMATIC_SHOTS: usize = 200;
+
+struct TempFileGuard(Vec<PathBuf>);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
 /// Validates an animatic render plan before invoking FFmpeg.
 pub fn validate_animatic_plan(
     shots: &[AnimaticShotInput],
@@ -33,6 +46,12 @@ pub fn validate_animatic_plan(
         return Err(CoreError::InvalidInput(
             "cannot render animatic with zero shots".to_string(),
         ));
+    }
+    if shots.len() > MAX_ANIMATIC_SHOTS {
+        return Err(CoreError::InvalidInput(format!(
+            "animatic supports at most {MAX_ANIMATIC_SHOTS} shots (got {})",
+            shots.len()
+        )));
     }
     if width < 160 || height < 90 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
         return Err(CoreError::InvalidInput(format!(
@@ -168,7 +187,7 @@ impl StudioStore {
         let palette = [
             "#f59e0b", "#0ea5e9", "#8b5cf6", "#10b981", "#ec4899", "#ef4444",
         ];
-        let mut temp_slates: Vec<PathBuf> = Vec::new();
+        let mut temp_guard = TempFileGuard(Vec::new());
         let mut inputs: Vec<AnimaticShotInput> = Vec::with_capacity(detail.shots.len());
 
         for (idx, shot) in detail.shots.iter().enumerate() {
@@ -176,8 +195,8 @@ impl StudioStore {
                 self.cas.blob_path(sha)?
             } else {
                 let slate = next_staging_path(&self.data_dir, "animatic-slate", "png");
+                temp_guard.0.push(slate.clone());
                 media::generate_demo_image(&slate, palette[idx % palette.len()], width, height)?;
-                temp_slates.push(slate.clone());
                 slate
             };
             inputs.push(AnimaticShotInput {
@@ -187,11 +206,8 @@ impl StudioStore {
         }
 
         let out_mp4 = next_staging_path(&self.data_dir, "animatic", "mp4");
-        let compile_res = compile_animatic_mp4(&inputs, width, height, fps, &out_mp4);
-
-        for slate in temp_slates {
-            let _ = fs::remove_file(slate);
-        }
+        temp_guard.0.push(out_mp4.clone());
+        compile_animatic_mp4(&inputs, width, height, fps, &out_mp4)?;
 
         let slug: String = detail
             .video
@@ -219,24 +235,24 @@ impl StudioStore {
         })
         .to_string();
 
-        let asset_res = compile_res.and_then(|()| {
-            self.import_media_file_as(
-                &out_mp4,
-                &display_name,
-                Some(&detail.video.project_id),
-                "assembled",
-                &provenance,
-            )
-        });
-        let _ = fs::remove_file(&out_mp4);
+        let asset = self.import_media_file_as(
+            &out_mp4,
+            &display_name,
+            Some(&detail.video.project_id),
+            "assembled",
+            &provenance,
+        )?;
+        drop(temp_guard);
 
-        let asset = asset_res?;
         let now_str = unix_millis().to_string();
         let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
-        conn.execute(
+        let updated = conn.execute(
             "UPDATE videos SET animatic_asset_id = ?2, updated_at_ms = ?3 WHERE id = ?1",
             params![video_id, asset.id, now_str],
         )?;
+        if updated == 0 {
+            return Err(CoreError::NotFound(format!("video {video_id}")));
+        }
         Ok(asset)
     }
 }

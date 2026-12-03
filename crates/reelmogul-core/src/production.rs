@@ -13,7 +13,11 @@ use specta::Type;
 
 use crate::error::CoreError;
 use crate::library::{CreateElementRequest, ElementKind};
+use crate::media::MediaKind;
 use crate::storage::{StudioStore, next_id, unix_millis};
+
+/// Maximum screenplay text size accepted by Writer's Room (2 MiB).
+pub const MAX_SCRIPT_BYTES: usize = 2 * 1024 * 1024;
 
 /// A single episode, short film, or video inside a ReelMogul Project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -313,10 +317,20 @@ fn parse_scene_heading(line: &str) -> Option<(String, String, String)> {
         (l.trim(), r.trim().to_ascii_uppercase())
     } else if let Some((l, r)) = remainder.rsplit_once(" — ") {
         (l.trim(), r.trim().to_ascii_uppercase())
+    } else if let Some(r) = remainder
+        .strip_prefix("- ")
+        .or_else(|| remainder.strip_prefix("— "))
+    {
+        ("", r.trim().to_ascii_uppercase())
     } else {
         (remainder, "DAY".to_string())
     };
     let loc = title_case_phrase(raw_loc);
+    let loc = if loc.is_empty() {
+        "Main Set".to_string()
+    } else {
+        loc
+    };
     Some((clean.to_string(), loc, tod))
 }
 
@@ -367,7 +381,7 @@ fn parse_scene_body_into_shots(
         }
 
         if let Some(speaker) = is_character_cue(line) {
-            char_set.insert(speaker.clone());
+            let cue_start = i;
             i += 1;
             // Skip optional parenthetical like "(whispering)"
             let mut paren_note = String::new();
@@ -391,6 +405,7 @@ fn parse_scene_body_into_shots(
             }
             let dialogue = dialogue_parts.join(" ");
             if !dialogue.is_empty() {
+                char_set.insert(speaker.clone());
                 let words = dialogue.split_whitespace().count() as u32;
                 let dur = (1500 + words.saturating_mul(320)).clamp(2000, 6000);
                 let desc = if paren_note.is_empty() {
@@ -411,6 +426,41 @@ fn parse_scene_body_into_shots(
                 });
                 continue;
             }
+            // Standalone ALL-CAPS marker (e.g., "ACT ONE", "MONTAGE") with no dialogue:
+            // keep only the consumed cue lines as an action beat and do NOT skip the next cue!
+            let action = lines[cue_start..i]
+                .iter()
+                .map(|l| l.trim())
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !action.is_empty() {
+                let is_first = shots.is_empty();
+                shots.push(ParsedShot {
+                    title: if is_first {
+                        format!("Establishing — {location}")
+                    } else {
+                        format!("Action Beat — {location}")
+                    },
+                    description: action,
+                    dialogue_speaker: String::new(),
+                    dialogue_line: String::new(),
+                    framing: if is_first {
+                        "Wide".to_string()
+                    } else {
+                        "Medium".to_string()
+                    },
+                    camera_movement: if is_first {
+                        "Slow Pan".to_string()
+                    } else {
+                        "Static".to_string()
+                    },
+                    lens_mm: if is_first { 24 } else { 35 },
+                    duration_ms: 2000,
+                    character_names: Vec::new(),
+                });
+            }
+            continue;
         }
 
         // Action beat paragraph
@@ -656,6 +706,11 @@ impl StudioStore {
                 "video title must not be empty".to_string(),
             ));
         }
+        if req.script_text.len() > MAX_SCRIPT_BYTES {
+            return Err(CoreError::InvalidInput(
+                "script text exceeds 2 MiB limit".to_string(),
+            ));
+        }
         let now_ms = unix_millis();
         let now_str = now_ms.to_string();
 
@@ -717,6 +772,11 @@ impl StudioStore {
         synopsis: Option<&str>,
         script_text: &str,
     ) -> Result<Video, CoreError> {
+        if script_text.len() > MAX_SCRIPT_BYTES {
+            return Err(CoreError::InvalidInput(
+                "script text exceeds 2 MiB limit".to_string(),
+            ));
+        }
         let now_str = unix_millis().to_string();
         let mut conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1023,11 +1083,29 @@ impl StudioStore {
         Ok(shot)
     }
 
-    /// Assigns a storyboard still `MediaAsset` to a Shot and clears its stale flag.
+    /// Assigns an image storyboard still `MediaAsset` to a Shot and clears its stale flag.
     pub fn set_shot_still(&self, shot_id: &str, asset_id: &str) -> Result<Shot, CoreError> {
         let now_str = unix_millis().to_string();
         let mut conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let kind: Option<String> = tx
+            .query_row(
+                "SELECT kind FROM media_assets WHERE id = ?1",
+                params![asset_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match kind.as_deref() {
+            Some("image") => {}
+            Some(other) => {
+                return Err(CoreError::InvalidInput(format!(
+                    "storyboard still must be an image asset (got {other})"
+                )));
+            }
+            None => {
+                return Err(CoreError::NotFound(format!("media asset {asset_id}")));
+            }
+        }
         let updated = tx.execute(
             "UPDATE shots
              SET still_asset_id = ?2, is_stale = 0, stale_reason = NULL, updated_at_ms = ?3
@@ -1069,7 +1147,7 @@ impl StudioStore {
         let mut ref_asset_ids: Vec<String> = Vec::new();
         let mut cast_notes: Vec<String> = Vec::new();
 
-        // Pull cover assets & prompt notes from linked Library elements (respecting pinned revisions!)
+        // Pull image cover assets & prompt notes from linked Library elements (respecting pinned revisions!)
         let project_elements = self.list_library_elements(Some(&project_id), true, None)?;
         for elem_id in &shot.linked_element_ids {
             if let Some(elem) = project_elements.iter().find(|e| &e.id == elem_id) {
@@ -1078,9 +1156,41 @@ impl StudioStore {
                     desc.push_str(&format!(": {}", elem.prompt_notes));
                 }
                 cast_notes.push(desc);
-                for ea in elem.assets.iter().take(2) {
+                for ea in elem
+                    .assets
+                    .iter()
+                    .filter(|ea| ea.asset.kind == MediaKind::Image)
+                    .take(2)
+                {
                     if !ref_asset_ids.contains(&ea.asset_id) && ref_asset_ids.len() < 6 {
                         ref_asset_ids.push(ea.asset_id.clone());
+                    }
+                }
+            }
+        }
+
+        // Also pull image references from any linked Collections on this shot
+        if !shot.linked_collection_ids.is_empty() && ref_asset_ids.len() < 6 {
+            let collections = self.list_collections(Some(&project_id), true)?;
+            for coll_id in &shot.linked_collection_ids {
+                if let Some(coll) = collections.iter().find(|c| &c.id == coll_id) {
+                    for item in &coll.items {
+                        if ref_asset_ids.len() >= 6 {
+                            break;
+                        }
+                        if item.item_type == "asset" && !ref_asset_ids.contains(&item.item_id) {
+                            ref_asset_ids.push(item.item_id.clone());
+                        } else if item.item_type == "element"
+                            && let Some(elem) =
+                                project_elements.iter().find(|e| e.id == item.item_id)
+                            && let Some(img) = elem
+                                .assets
+                                .iter()
+                                .find(|ea| ea.asset.kind == MediaKind::Image)
+                            && !ref_asset_ids.contains(&img.asset_id)
+                        {
+                            ref_asset_ids.push(img.asset_id.clone());
+                        }
                     }
                 }
             }
@@ -1445,6 +1555,21 @@ Frost crawls across the circular steel hatch as the beacon pulses amber.
         assert_eq!(parsed.scenes[0].shots.len(), 3);
         assert_eq!(parsed.scenes[0].shots[1].dialogue_speaker, "Captain Mara");
         assert_eq!(parsed.scenes[1].shots.len(), 1);
+
+        // Standalone ALL-CAPS markers (ACT ONE) and consecutive cues without dialogue
+        // must NOT pollute cast list or drop the subsequent speaker!
+        let tricky = "INT. - NIGHT\n\nACT ONE\n\nMARA\nVANCE\nCopy that, standing by.\n";
+        let p2 = parse_screenplay(tricky);
+        assert_eq!(p2.scenes[0].location_name, "Main Set");
+        assert!(!p2.characters.contains(&"Act One".to_string()));
+        assert!(!p2.characters.contains(&"Mara".to_string()));
+        assert!(p2.characters.contains(&"Vance".to_string()));
+        assert!(
+            p2.scenes[0]
+                .shots
+                .iter()
+                .any(|s| s.dialogue_speaker == "Vance" && s.dialogue_line.contains("Copy that"))
+        );
     }
 
     #[test]

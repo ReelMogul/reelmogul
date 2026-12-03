@@ -67,8 +67,8 @@ export function StoryboardRoom({
   const [description, setDescription] = useState("");
   const [framing, setFraming] = useState("Medium");
   const [cameraMovement, setCameraMovement] = useState("Static");
-  const [lensMm, setLensMm] = useState(35);
-  const [durationMs, setDurationMs] = useState(2500);
+  const [lensMmInput, setLensMmInput] = useState("35");
+  const [durationMsInput, setDurationMsInput] = useState("2500");
   const [lightingNote, setLightingNote] = useState("");
   const [dialogueSpeaker, setDialogueSpeaker] = useState("");
   const [dialogueLine, setDialogueLine] = useState("");
@@ -76,6 +76,11 @@ export function StoryboardRoom({
 
   const [generatingShotId, setGeneratingShotId] = useState<string | null>(null);
   const [generatingBatch, setGeneratingBatch] = useState(false);
+  const [batchProgress, setBatchProgress] = useState<{
+    done: number;
+    total: number;
+  } | null>(null);
+  const [uploadingStill, setUploadingStill] = useState(false);
   const [renderingAnimatic, setRenderingAnimatic] = useState(false);
   const [savingShot, setSavingShot] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -84,6 +89,12 @@ export function StoryboardRoom({
   const stillInputRef = useRef<HTMLInputElement | null>(null);
   const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
+  const activeProjectIdRef = useRef<string | null>(activeProject?.id ?? null);
+  activeProjectIdRef.current = activeProject?.id ?? null;
+  const selectedVideoIdRef = useRef<string | null>(selectedVideoId);
+  selectedVideoIdRef.current = selectedVideoId;
+
+  const isGenerating = generatingBatch || generatingShotId !== null;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -96,6 +107,7 @@ export function StoryboardRoom({
     async (explicitVideoId?: string | null) => {
       if (!activeProject) {
         setVideos([]);
+        setSelectedVideoId(null);
         setDetail(null);
         setElements([]);
         return;
@@ -140,6 +152,7 @@ export function StoryboardRoom({
   useEffect(() => {
     setSelectedShotId(null);
     setNotice(null);
+    setError(null);
     void loadStoryboard(null);
   }, [activeProject?.id]);
 
@@ -154,8 +167,8 @@ export function StoryboardRoom({
       setDescription(selectedShot.description);
       setFraming(selectedShot.framing);
       setCameraMovement(selectedShot.camera_movement);
-      setLensMm(selectedShot.lens_mm);
-      setDurationMs(selectedShot.duration_ms);
+      setLensMmInput(String(selectedShot.lens_mm));
+      setDurationMsInput(String(selectedShot.duration_ms));
       setLightingNote(selectedShot.lighting_note);
       setDialogueSpeaker(selectedShot.dialogue_speaker);
       setDialogueLine(selectedShot.dialogue_line);
@@ -164,7 +177,16 @@ export function StoryboardRoom({
   }, [selectedShot?.id, selectedShot?.updated_at_ms]);
 
   const handleSaveShot = async () => {
-    if (!selectedShot || savingShot) return;
+    if (!selectedShot || !activeProject || savingShot) return;
+    const targetProjectId = activeProject.id;
+    const parsedLens = Math.max(
+      12,
+      Math.min(200, Math.round(Number(lensMmInput) || 35)),
+    );
+    const parsedDuration = Math.max(
+      500,
+      Math.min(30000, Math.round(Number(durationMsInput) || 2500)),
+    );
     setSavingShot(true);
     setError(null);
     setNotice(null);
@@ -177,17 +199,27 @@ export function StoryboardRoom({
         dialogueLine,
         framing,
         cameraMovement,
-        lensMm,
+        lensMm: parsedLens,
         lightingNote,
-        durationMs,
+        durationMs: parsedDuration,
         linkedElementIds,
         linkedCollectionIds: selectedShot.linked_collection_ids,
       });
-      if (!mountedRef.current) return;
+      if (
+        !mountedRef.current ||
+        activeProjectIdRef.current !== targetProjectId
+      ) {
+        return;
+      }
       setNotice(`Saved Shot #${selectedShot.shot_number} specifications.`);
-      await loadRef.current(selectedVideoId);
+      await loadRef.current(selectedVideoIdRef.current);
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (
+        !mountedRef.current ||
+        activeProjectIdRef.current !== targetProjectId
+      ) {
+        return;
+      }
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       if (mountedRef.current) setSavingShot(false);
@@ -195,7 +227,8 @@ export function StoryboardRoom({
   };
 
   const handleGenerateShotStill = async (shot: Shot) => {
-    if (generatingShotId) return;
+    if (!activeProject || isGenerating) return;
+    const targetProjectId = activeProject.id;
     setGeneratingShotId(shot.id);
     setError(null);
     setNotice(null);
@@ -203,14 +236,24 @@ export function StoryboardRoom({
       const spend = await authorizeGenerationSpend("image", 1, 1.0);
       if (!spend.authorized) return;
       await api.generateShotStill(shot.id, spend.confirmPaid);
-      if (!mountedRef.current) return;
+      if (
+        !mountedRef.current ||
+        activeProjectIdRef.current !== targetProjectId
+      ) {
+        return;
+      }
       setNotice(
         `Generated storyboard still for Shot #${shot.shot_number} (${shot.title}).`,
       );
-      await loadRef.current(selectedVideoId);
+      await loadRef.current(selectedVideoIdRef.current);
       await onProjectMutated();
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (
+        !mountedRef.current ||
+        activeProjectIdRef.current !== targetProjectId
+      ) {
+        return;
+      }
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       if (mountedRef.current) setGeneratingShotId(null);
@@ -218,42 +261,80 @@ export function StoryboardRoom({
   };
 
   const handleGenerateAllMissing = async () => {
-    if (!detail || generatingBatch) return;
+    if (!detail || !activeProject || isGenerating) return;
     const missing = detail.shots.filter((s) => !s.still_asset_id);
     if (missing.length === 0) {
       setNotice("All shots already have storyboard stills.");
       return;
     }
+    const targetProjectId = activeProject.id;
     setGeneratingBatch(true);
+    setBatchProgress({ done: 0, total: missing.length });
     setError(null);
     setNotice(null);
+    let succeededCount = 0;
     try {
       const spend = await authorizeGenerationSpend("image", missing.length, 1.0);
       if (!spend.authorized) return;
-      for (const shot of missing) {
-        if (!mountedRef.current) return;
+      for (let idx = 0; idx < missing.length; idx++) {
+        const shot = missing[idx];
+        if (
+          !mountedRef.current ||
+          activeProjectIdRef.current !== targetProjectId
+        ) {
+          return;
+        }
+        setGeneratingShotId(shot.id);
         await api.generateShotStill(shot.id, spend.confirmPaid);
+        succeededCount += 1;
+        if (mountedRef.current) {
+          setBatchProgress({ done: succeededCount, total: missing.length });
+        }
       }
-      if (!mountedRef.current) return;
-      setNotice(`Generated ${missing.length} storyboard still(s).`);
-      await loadRef.current(selectedVideoId);
-      await onProjectMutated();
+      if (
+        !mountedRef.current ||
+        activeProjectIdRef.current !== targetProjectId
+      ) {
+        return;
+      }
+      setNotice(`Generated ${succeededCount} storyboard still(s).`);
     } catch (err) {
-      if (!mountedRef.current) return;
-      setError(err instanceof Error ? err.message : String(err));
+      if (
+        !mountedRef.current ||
+        activeProjectIdRef.current !== targetProjectId
+      ) {
+        return;
+      }
+      setError(
+        `${err instanceof Error ? err.message : String(err)}${succeededCount > 0 ? ` (${succeededCount}/${missing.length} stills saved)` : ""}`,
+      );
     } finally {
-      if (mountedRef.current) setGeneratingBatch(false);
+      if (mountedRef.current) {
+        setGeneratingBatch(false);
+        setGeneratingShotId(null);
+        setBatchProgress(null);
+      }
+      if (
+        succeededCount > 0 &&
+        mountedRef.current &&
+        activeProjectIdRef.current === targetProjectId
+      ) {
+        await loadRef.current(selectedVideoIdRef.current);
+        await onProjectMutated();
+      }
     }
   };
 
   const handleUploadStill = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = "";
-    if (!file || !selectedShot || !activeProject) return;
+    if (!file || !selectedShot || !activeProject || uploadingStill) return;
     if (file.size > MAX_UPLOAD_BYTES) {
       setError(`File "${file.name}" exceeds the 48 MiB upload limit.`);
       return;
     }
+    const targetProjectId = activeProject.id;
+    setUploadingStill(true);
     setError(null);
     setNotice(null);
     try {
@@ -261,35 +342,65 @@ export function StoryboardRoom({
       const uploaded = await api.importMediaBase64(
         file.name,
         b64,
-        activeProject.id,
+        targetProjectId,
       );
-      if (!mountedRef.current) return;
+      if (
+        !mountedRef.current ||
+        activeProjectIdRef.current !== targetProjectId
+      ) {
+        return;
+      }
       await api.setShotStill(selectedShot.id, uploaded.id);
-      if (!mountedRef.current) return;
-      setNotice(`Uploaded storyboard still for Shot #${selectedShot.shot_number}.`);
-      await loadRef.current(selectedVideoId);
+      if (
+        !mountedRef.current ||
+        activeProjectIdRef.current !== targetProjectId
+      ) {
+        return;
+      }
+      setNotice(
+        `Uploaded storyboard still for Shot #${selectedShot.shot_number}.`,
+      );
+      await loadRef.current(selectedVideoIdRef.current);
       await onProjectMutated();
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (
+        !mountedRef.current ||
+        activeProjectIdRef.current !== targetProjectId
+      ) {
+        return;
+      }
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (mountedRef.current) setUploadingStill(false);
     }
   };
 
   const handleRenderAnimatic = async () => {
-    if (!detail || renderingAnimatic) return;
+    if (!detail || !activeProject || renderingAnimatic) return;
+    const targetProjectId = activeProject.id;
     setRenderingAnimatic(true);
     setError(null);
     setNotice(null);
     try {
       const anim = await api.renderVideoAnimatic(detail.video.id);
-      if (!mountedRef.current) return;
+      if (
+        !mountedRef.current ||
+        activeProjectIdRef.current !== targetProjectId
+      ) {
+        return;
+      }
       setNotice(
         `Compiled timed Animatic "${anim.filename}" (${((anim.duration_ms ?? 0) / 1000).toFixed(1)}s, ${anim.width}x${anim.height}).`,
       );
-      await loadRef.current(detail.video.id);
+      await loadRef.current(selectedVideoIdRef.current ?? detail.video.id);
       await onProjectMutated();
     } catch (err) {
-      if (!mountedRef.current) return;
+      if (
+        !mountedRef.current ||
+        activeProjectIdRef.current !== targetProjectId
+      ) {
+        return;
+      }
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       if (mountedRef.current) setRenderingAnimatic(false);
@@ -355,7 +466,7 @@ export function StoryboardRoom({
           )}
           <button
             type="button"
-            disabled={!detail || detail.shots.length === 0 || generatingBatch}
+            disabled={!detail || detail.shots.length === 0 || isGenerating}
             data-testid="generate-all-stills-btn"
             onClick={() => void handleGenerateAllMissing()}
             className="flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-medium disabled:opacity-40"
@@ -366,7 +477,11 @@ export function StoryboardRoom({
             }}
           >
             <Sparkles className="h-3.5 w-3.5" />
-            {generatingBatch ? "Generating Stills..." : "Generate All Stills"}
+            {generatingBatch && batchProgress
+              ? `Generating ${batchProgress.done}/${batchProgress.total}...`
+              : generatingBatch
+                ? "Generating Stills..."
+                : "Generate All Stills"}
           </button>
           <button
             type="button"
@@ -448,9 +563,12 @@ export function StoryboardRoom({
               style={{ color: "var(--rm-text-secondary)" }}
             >
               Compiled deterministically from {detail.shots.length} shots at{" "}
-              {detail.video.fps_num} fps ({detail.video.width}×
-              {detail.video.height}). Adjust shot durations below and re-render
-              anytime before generating paid video takes.
+              {detail.video.fps_den > 1
+                ? (detail.video.fps_num / detail.video.fps_den).toFixed(2)
+                : detail.video.fps_num}{" "}
+              fps ({detail.video.width}×{detail.video.height}). Adjust shot
+              durations below and re-render anytime before generating paid video
+              takes.
             </p>
           </div>
         </section>
@@ -565,7 +683,7 @@ export function StoryboardRoom({
                   <div className="flex gap-1.5">
                     <button
                       type="button"
-                      disabled={generatingShotId === selectedShot.id}
+                      disabled={isGenerating}
                       data-testid="generate-shot-still-btn"
                       onClick={() => void handleGenerateShotStill(selectedShot)}
                       className="flex items-center gap-1 rounded-xl px-3 py-1.5 text-xs font-semibold disabled:opacity-40"
@@ -588,8 +706,9 @@ export function StoryboardRoom({
                     />
                     <button
                       type="button"
+                      disabled={uploadingStill}
                       onClick={() => stillInputRef.current?.click()}
-                      className="rounded-xl px-2.5 py-1.5 text-xs"
+                      className="rounded-xl px-2.5 py-1.5 text-xs disabled:opacity-40"
                       style={{
                         background: "var(--rm-elevated)",
                         border: "1px solid var(--rm-hairline-strong)",
@@ -688,10 +807,8 @@ export function StoryboardRoom({
                         type="number"
                         min={12}
                         max={200}
-                        value={lensMm}
-                        onChange={(e) =>
-                          setLensMm(Number(e.target.value) || 35)
-                        }
+                        value={lensMmInput}
+                        onChange={(e) => setLensMmInput(e.target.value)}
                         className="w-full rounded-lg px-2.5 py-1.5 font-mono text-xs outline-none"
                         style={{
                           background: "var(--rm-elevated)",
@@ -712,10 +829,8 @@ export function StoryboardRoom({
                         step={250}
                         min={500}
                         max={30000}
-                        value={durationMs}
-                        onChange={(e) =>
-                          setDurationMs(Number(e.target.value) || 2500)
-                        }
+                        value={durationMsInput}
+                        onChange={(e) => setDurationMsInput(e.target.value)}
                         data-testid="shot-duration-input"
                         className="w-full rounded-lg px-2.5 py-1.5 font-mono text-xs outline-none"
                         style={{

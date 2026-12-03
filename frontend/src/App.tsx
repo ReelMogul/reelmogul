@@ -49,6 +49,9 @@ export default function App() {
 
   const mountedRef = useRef(true);
   const requestIdRef = useRef(0);
+  const guideSeqRef = useRef(0);
+  const activeProjectIdRef = useRef<string | null>(activeProjectId);
+  activeProjectIdRef.current = activeProjectId;
   const settingsRef = useRef<StudioSettings>(settings);
   settingsRef.current = settings;
 
@@ -183,13 +186,21 @@ export default function App() {
   };
 
   const refreshGuide = useCallback(async (projectId: string | null) => {
+    const seq = ++guideSeqRef.current;
     if (!projectId) {
       setGuide(null);
       return;
     }
     try {
       const next = await api.getProductionGuide(projectId);
-      if (mountedRef.current) setGuide(next);
+      if (
+        !mountedRef.current ||
+        seq !== guideSeqRef.current ||
+        activeProjectIdRef.current !== projectId
+      ) {
+        return;
+      }
+      setGuide(next);
     } catch {
       // Non-fatal; guide refreshes on next project mutation
     }
@@ -201,8 +212,8 @@ export default function App() {
 
   const handleProjectMutated = useCallback(async () => {
     await refresh();
-    await refreshGuide(activeProjectId);
-  }, [refresh, refreshGuide, activeProjectId]);
+    await refreshGuide(activeProjectIdRef.current);
+  }, [refresh, refreshGuide]);
 
   const activeRoomDef = ROOMS.find((r) => r.id === activeRoom) ?? ROOMS[0];
   const activeProject =
@@ -230,7 +241,10 @@ export default function App() {
 
       <main className="flex-1 overflow-y-auto px-8 py-7">
         <div className="mx-auto max-w-6xl">
-          {guide && activeProject && activeRoom !== "production-office" && (
+          {guide &&
+            activeProject &&
+            guide.project_id === activeProject.id &&
+            activeRoom !== "production-office" && (
             <ProductionGuideBanner
               guide={guide}
               activeRoom={activeRoom}
