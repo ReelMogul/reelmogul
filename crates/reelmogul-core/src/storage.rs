@@ -122,7 +122,19 @@ impl StudioStore {
             data_dir: self.data_dir.display().to_string(),
             project_count: u32::try_from(project_count).unwrap_or(u32::MAX),
             asset_count: u32::try_from(asset_count).unwrap_or(u32::MAX),
+            media_base_url: String::new(),
         })
+    }
+
+    /// Generates a cryptographically random lowercase hex token (`num_bytes * 2` hex chars).
+    pub fn random_hex_token(&self, num_bytes: u32) -> Result<String, CoreError> {
+        let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let token: String = conn.query_row(
+            "SELECT lower(hex(randomblob(?1)))",
+            params![num_bytes],
+            |row| row.get(0),
+        )?;
+        Ok(token)
     }
 
     /// Loads persisted studio preferences, falling back to defaults for unset keys.
@@ -263,6 +275,21 @@ impl StudioStore {
         provenance_json: &str,
     ) -> Result<MediaAsset, CoreError> {
         let src_path = src_path.as_ref();
+        let filename = src_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("asset.bin");
+        self.import_media_file_as(src_path, filename, project_id, source, provenance_json)
+    }
+
+    fn import_media_file_as(
+        &self,
+        src_path: &Path,
+        display_filename: &str,
+        project_id: Option<&str>,
+        source: &str,
+        provenance_json: &str,
+    ) -> Result<MediaAsset, CoreError> {
         if !src_path.is_file() {
             return Err(CoreError::NotFound(format!(
                 "media file not found: {}",
@@ -270,11 +297,7 @@ impl StudioStore {
             )));
         }
 
-        let filename = src_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("asset.bin")
-            .to_string();
+        let filename = display_filename.to_string();
 
         let stored = self.cas.ingest_file(src_path)?;
         let blob_path = self.cas.blob_path(&stored.sha256)?;
@@ -379,7 +402,13 @@ impl StudioStore {
             .join("staging")
             .join(format!("upload-{}-{safe_name}", unix_millis()));
         fs::write(&staging_file, &bytes)?;
-        let res = self.import_media_file(&staging_file, project_id, source, provenance_json);
+        let res = self.import_media_file_as(
+            &staging_file,
+            safe_name,
+            project_id,
+            source,
+            provenance_json,
+        );
         let _ = fs::remove_file(&staging_file);
         res
     }

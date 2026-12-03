@@ -95,6 +95,8 @@ export type PingInfo = {
 	project_count: number,
 	/**  Current number of persisted media assets across studio & projects. */
 	asset_count: number,
+	/**  Authenticated local base URL for streaming CAS media blobs (`{media_base_url}/{sha256}`). */
+	media_base_url: string,
 };
 
 /**  Summary of a persisted ReelMogul project. */

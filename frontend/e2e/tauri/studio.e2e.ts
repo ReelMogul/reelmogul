@@ -21,24 +21,32 @@ describe("Tier 3: Real Compiled Tauri 2 Binary E2E", () => {
     const statusBadge = await $('[data-testid="status-badge"]');
     await statusBadge.waitForDisplayed({ timeout: 15_000 });
     await browser.waitUntil(
-      async () => (await statusBadge.getText()).trim() === "ok",
+      async () => (await statusBadge.getText()).includes("ok"),
       { timeout: 15_000, timeoutMsg: "Expected status-badge to reach 'ok'" },
     );
 
-    const dataDirEl = await $('[data-testid="data-dir"]');
-    const shownDataDir = (await dataDirEl.getText()).trim();
-    if (process.env.REELMOGUL_DATA_DIR) {
-      assert.equal(shownDataDir, process.env.REELMOGUL_DATA_DIR);
-    }
-
     if (MODE === "verify-persisted") {
+      // Welcome modal should remain dismissed after restart
+      const modals = await $$('[data-testid="welcome-modal"]');
+      assert.equal(modals.length, 0);
+
       const countEl = await $('[data-testid="project-count"]');
       await browser.waitUntil(
         async () => (await countEl.getText()).trim() === "1",
-        { timeout: 10_000, timeoutMsg: "Expected persisted project count 1 after restart" },
+        {
+          timeout: 10_000,
+          timeoutMsg: "Expected persisted project count 1 after restart",
+        },
       );
+      const assetCountEl = await $('[data-testid="asset-count"]');
+      assert.equal((await assetCountEl.getText()).trim(), "1");
+
       const nameEl = await $('[data-testid="project-name"]');
       assert.equal((await nameEl.getText()).trim(), "Frontier Station");
+
+      // Verify media:// video still loads after restart
+      const videoEl = await $('[data-testid="theater-video"]');
+      await videoEl.waitForDisplayed({ timeout: 10_000 });
 
       await browser.saveScreenshot(
         path.join(ARTIFACTS_DIR, "tier3-tauri-persisted.png"),
@@ -46,9 +54,19 @@ describe("Tier 3: Real Compiled Tauri 2 Binary E2E", () => {
       return;
     }
 
-    // Fresh start assertions
-    const countEl = await $('[data-testid="project-count"]');
-    assert.equal((await countEl.getText()).trim(), "0");
+    // Complete first-run Welcome Sheet
+    const welcomeStart = await $('[data-testid="welcome-start-btn"]');
+    await welcomeStart.waitForDisplayed({ timeout: 10_000 });
+    await welcomeStart.click();
+
+    const dataDirEl = await $('[data-testid="data-dir"]');
+    await dataDirEl.waitForDisplayed({ timeout: 10_000 });
+    if (process.env.REELMOGUL_DATA_DIR) {
+      assert.equal(
+        (await dataDirEl.getText()).trim(),
+        process.env.REELMOGUL_DATA_DIR,
+      );
+    }
 
     // Validation error round-trip through real Tauri IPC
     const input = await $('[data-testid="project-name-input"]');
@@ -60,18 +78,65 @@ describe("Tier 3: Real Compiled Tauri 2 Binary E2E", () => {
     await errBanner.waitForDisplayed({ timeout: 10_000 });
     assert.match(await errBanner.getText(), /must not be empty/i);
 
-    // Create a persisted project through real Tauri IPC + SQLite
+    // Create persisted project
     await input.clearValue();
     await input.setValue("Frontier Station");
     await submit.click();
 
+    const countEl = await $('[data-testid="project-count"]');
     await browser.waitUntil(
       async () => (await countEl.getText()).trim() === "1",
-      { timeout: 10_000, timeoutMsg: "Expected project count to increment to 1" },
+      {
+        timeout: 10_000,
+        timeoutMsg: "Expected project count to increment to 1",
+      },
     );
 
-    const nameEl = await $('[data-testid="project-name"]');
-    assert.equal((await nameEl.getText()).trim(), "Frontier Station");
+    // Generate real FFmpeg demo clip and verify native media:// video load in WebKitGTK
+    const demoBtn = await $('[data-testid="generate-demo-clip-btn"]');
+    await demoBtn.click();
+
+    const videoEl = await $('[data-testid="theater-video"]');
+    await videoEl.waitForDisplayed({ timeout: 15_000 });
+
+    try {
+      await browser.waitUntil(
+        async () => {
+          const ready = await browser.execute(() => {
+            const v = document.querySelector<HTMLVideoElement>(
+              '[data-testid="theater-video"]',
+            );
+            return v
+              ? v.readyState >= 1 && v.videoWidth === 640 && !v.error
+              : false;
+          });
+          return ready === true;
+        },
+        {
+          timeout: 15_000,
+          timeoutMsg:
+            "Expected media:// video to load 640x360 metadata in WebKitGTK",
+        },
+      );
+    } catch (err) {
+      const diag = await browser.execute(() => {
+        const v = document.querySelector<HTMLVideoElement>(
+          '[data-testid="theater-video"]',
+        );
+        return v
+          ? {
+              src: v.src,
+              readyState: v.readyState,
+              networkState: v.networkState,
+              videoWidth: v.videoWidth,
+              duration: v.duration,
+              errorCode: v.error?.code ?? null,
+              errorMessage: v.error?.message ?? null,
+            }
+          : null;
+      });
+      throw new Error(`${String(err)} | videoDiag=${JSON.stringify(diag)}`);
+    }
 
     await browser.saveScreenshot(path.join(ARTIFACTS_DIR, "tier3-tauri.png"));
   });

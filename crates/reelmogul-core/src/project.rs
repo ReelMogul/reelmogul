@@ -88,4 +88,6 @@ pub struct PingInfo {
     pub project_count: u32,
     /// Current number of persisted media assets across studio & projects.
     pub asset_count: u32,
+    /// Authenticated local base URL for streaming CAS media blobs (`{media_base_url}/{sha256}`).
+    pub media_base_url: String,
 }

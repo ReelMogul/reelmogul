@@ -28,6 +28,7 @@ const DEFAULT_ORIGIN: &str = "http://127.0.0.1:1420";
 #[derive(Clone)]
 struct HarnessState {
     store: Arc<StudioStore>,
+    media_base_url: String,
 }
 
 #[derive(Deserialize)]
@@ -145,7 +146,15 @@ async fn dispatch_ipc(
 ) -> (StatusCode, Json<Value>) {
     let store = Arc::clone(&state.store);
     match cmd.as_str() {
-        "ping" => run_blocking(move || store.ping()).await,
+        "ping" => {
+            let media_base_url = state.media_base_url.clone();
+            run_blocking(move || {
+                let mut info = store.ping()?;
+                info.media_base_url = media_base_url;
+                Ok::<_, reelmogul_core::CoreError>(info)
+            })
+            .await
+        }
         "get_settings" => run_blocking(move || store.get_settings()).await,
         "update_settings" => match serde_json::from_value::<UpdateSettingsArgs>(args) {
             Ok(parsed) => run_blocking(move || store.update_settings(parsed.settings)).await,
@@ -274,6 +283,9 @@ async fn main() {
             header::CONTENT_LENGTH,
         ]);
 
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let media_base_url = format!("http://{addr}/media");
+
     let app = Router::new()
         .route("/health", get(health))
         .route("/ipc/{cmd}", post(dispatch_ipc))
@@ -281,9 +293,9 @@ async fn main() {
         .layer(cors)
         .with_state(HarnessState {
             store: Arc::new(store),
+            media_base_url,
         });
 
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .expect("failed to bind test harness port");

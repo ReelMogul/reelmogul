@@ -1,8 +1,19 @@
 // Copyright 2026 Bloq Inc.
 // SPDX-License-Identifier: GPL-3.0-only
 
-import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
-import { commands, type PingInfo, type Project } from "./bindings";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  commands,
+  type MediaAsset,
+  type PingInfo,
+  type Project,
+  type StudioSettings,
+} from "./bindings";
+import { Sidebar } from "./components/Sidebar";
+import { WelcomeModal } from "./components/WelcomeModal";
+import { setMediaBaseUrl } from "./lib/mediaUrl";
+import { ROOMS, type RoomId } from "./lib/rooms";
+import { StudioRoom } from "./rooms/StudioRoom";
 
 function formatError(err: unknown): string {
   if (typeof err === "string") return err;
@@ -12,10 +23,20 @@ function formatError(err: unknown): string {
 
 export default function App() {
   const [ping, setPing] = useState<PingInfo | null>(null);
+  const [settings, setSettings] = useState<StudioSettings>({
+    theme: "dark",
+    ai_mode: "demo",
+    onboarding_completed: true,
+  });
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [welcomeOpen, setWelcomeOpen] = useState(false);
+
   const [projects, setProjects] = useState<Project[]>([]);
-  const [projectName, setProjectName] = useState("");
-  const [loading, setLoading] = useState(true);
-  const [submitting, setSubmitting] = useState(false);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const [activeRoom, setActiveRoom] = useState<RoomId>("studio");
+
+  const [assets, setAssets] = useState<MediaAsset[]>([]);
+  const [selectedAsset, setSelectedAsset] = useState<MediaAsset | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
@@ -28,24 +49,42 @@ export default function App() {
     };
   }, []);
 
+  useEffect(() => {
+    document.documentElement.dataset.theme = settings.theme;
+  }, [settings.theme]);
+
   const refresh = useCallback(async () => {
     const reqId = ++requestIdRef.current;
     try {
-      const [pingInfo, projectList] = await Promise.all([
-        commands.ping(),
-        commands.listProjects(),
-      ]);
+      const [pingInfo, projectList, loadedSettings, assetList] =
+        await Promise.all([
+          commands.ping(),
+          commands.listProjects(),
+          commands.getSettings(),
+          commands.listMediaAssets(null),
+        ]);
       if (!mountedRef.current || reqId !== requestIdRef.current) return;
+      setMediaBaseUrl(pingInfo.media_base_url);
       setPing(pingInfo);
       setProjects(projectList);
+      setSettings(loadedSettings);
+      setSettingsLoaded(true);
+      if (!loadedSettings.onboarding_completed) {
+        setWelcomeOpen(true);
+      }
+      setActiveProjectId((prev) => {
+        if (prev && projectList.some((p) => p.id === prev)) return prev;
+        return projectList[0]?.id ?? null;
+      });
+      setAssets(assetList);
+      setSelectedAsset((prev) => {
+        if (prev && assetList.some((a) => a.id === prev.id)) return prev;
+        return assetList[0] ?? null;
+      });
       setError(null);
     } catch (err) {
       if (!mountedRef.current || reqId !== requestIdRef.current) return;
       setError(formatError(err));
-    } finally {
-      if (mountedRef.current && reqId === requestIdRef.current) {
-        setLoading(false);
-      }
     }
   }, []);
 
@@ -53,161 +92,161 @@ export default function App() {
     void refresh();
   }, [refresh]);
 
-  const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    if (submitting) return;
-    setSubmitting(true);
+  const handleSaveSettings = async (next: StudioSettings) => {
     setError(null);
-    // Invalidate any in-flight background refresh so it cannot clobber submit errors.
+    try {
+      const saved = await commands.updateSettings(next);
+      if (!mountedRef.current) return;
+      setSettings(saved);
+      setWelcomeOpen(false);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setError(formatError(err));
+    }
+  };
+
+  const handleToggleTheme = () => {
+    const nextTheme = settings.theme === "dark" ? "light" : "dark";
+    void handleSaveSettings({ ...settings, theme: nextTheme });
+  };
+
+  const handleCreateProject = async (name: string, description: string) => {
+    setError(null);
     requestIdRef.current += 1;
     try {
-      await commands.createProject(projectName, null);
+      const created = await commands.createProject(
+        name,
+        description.trim() || null,
+      );
       if (!mountedRef.current) return;
-      setProjectName("");
+      setActiveProjectId(created.id);
       await refresh();
     } catch (err) {
       if (!mountedRef.current) return;
       setError(formatError(err));
-    } finally {
-      if (mountedRef.current) {
-        setSubmitting(false);
-      }
+      throw err;
     }
   };
 
+  const handleGenerateDemoClip = async () => {
+    setError(null);
+    try {
+      const clip = await commands.createDemoVideo(
+        activeProjectId,
+        "Demo Slate",
+        "#f59e0b",
+      );
+      if (!mountedRef.current) return;
+      setSelectedAsset(clip);
+      await refresh();
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setError(formatError(err));
+    }
+  };
+
+  const handleUploadMediaFile = async (
+    filename: string,
+    dataBase64: string,
+  ) => {
+    setError(null);
+    try {
+      const uploaded = await commands.importMediaBase64(
+        filename,
+        dataBase64,
+        activeProjectId,
+      );
+      if (!mountedRef.current) return;
+      setSelectedAsset(uploaded);
+      await refresh();
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setError(formatError(err));
+    }
+  };
+
+  const activeRoomDef = ROOMS.find((r) => r.id === activeRoom) ?? ROOMS[0];
+  const activeProject =
+    projects.find((p) => p.id === activeProjectId) ?? null;
+
   return (
-    <div className="min-h-screen bg-zinc-950 text-zinc-100">
-      <header className="border-b border-zinc-800 bg-zinc-900/70">
-        <div className="mx-auto flex max-w-4xl items-center justify-between px-6 py-4">
-          <div>
-            <h1 className="text-xl font-semibold tracking-tight text-white">
-              ReelMogul Studio
-            </h1>
-            <p className="text-xs text-zinc-400">
-              Local-first open-source AI film studio
-            </p>
-          </div>
-          <div className="flex items-center gap-3 text-xs">
-            <span
-              data-testid="status-badge"
-              className={`rounded-full px-2.5 py-1 font-medium ${
-                ping?.status === "ok"
-                  ? "bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/30"
-                  : loading
-                    ? "bg-zinc-800 text-zinc-300"
-                    : "bg-red-500/15 text-red-300 ring-1 ring-red-500/30"
-              }`}
-            >
-              {ping?.status ?? (loading ? "connecting" : "error")}
-            </span>
-            {ping && (
-              <span data-testid="engine-version" className="text-zinc-400">
-                v{ping.version}
-              </span>
-            )}
-          </div>
-        </div>
-      </header>
+    <div
+      data-testid="studio-shell"
+      data-theme={settings.theme}
+      className="flex h-screen w-screen overflow-hidden"
+      style={{ background: "var(--rm-canvas)", color: "var(--rm-text)" }}
+    >
+      <Sidebar
+        activeRoom={activeRoom}
+        onSelectRoom={setActiveRoom}
+        projects={projects}
+        activeProjectId={activeProjectId}
+        onSelectProject={setActiveProjectId}
+        theme={settings.theme === "light" ? "light" : "dark"}
+        onToggleTheme={handleToggleTheme}
+        onOpenWelcome={() => setWelcomeOpen(true)}
+        ping={ping}
+      />
 
-      <main className="mx-auto max-w-4xl space-y-6 px-6 py-8">
-        {ping && (
-          <section
-            aria-label="Storage status"
-            className="rounded-lg border border-zinc-800 bg-zinc-900/50 p-4 text-xs text-zinc-400"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span>
-                Storage root:{" "}
-                <code data-testid="data-dir" className="text-zinc-200">
-                  {ping.data_dir}
-                </code>
-              </span>
-              <span>
-                Projects:{" "}
-                <strong data-testid="project-count" className="text-zinc-100">
-                  {ping.project_count}
-                </strong>
-              </span>
-            </div>
-          </section>
-        )}
-
-        <section
-          aria-label="Create project"
-          className="rounded-lg border border-zinc-800 bg-zinc-900/50 p-5"
-        >
-          <h2 className="mb-3 text-sm font-medium text-zinc-200">
-            New Production Project
-          </h2>
-          <form
-            data-testid="create-project-form"
-            onSubmit={handleSubmit}
-            className="flex gap-3"
-          >
-            <input
-              type="text"
-              data-testid="project-name-input"
-              aria-label="Project name"
-              placeholder="e.g. Frontier Station"
-              value={projectName}
-              onChange={(e) => setProjectName(e.target.value)}
-              disabled={submitting}
-              className="flex-1 rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 placeholder-zinc-500 focus:border-amber-400 focus:outline-none"
+      <main className="flex-1 overflow-y-auto px-8 py-7">
+        <div className="mx-auto max-w-6xl">
+          {activeRoom === "studio" ? (
+            <StudioRoom
+              ping={ping}
+              projects={projects}
+              activeProjectId={activeProjectId}
+              onSelectProject={setActiveProjectId}
+              onCreateProject={handleCreateProject}
+              assets={assets}
+              selectedAsset={selectedAsset}
+              onSelectAsset={setSelectedAsset}
+              onGenerateDemoClip={handleGenerateDemoClip}
+              onUploadMediaFile={handleUploadMediaFile}
+              error={error}
             />
-            <button
-              type="submit"
-              data-testid="create-project-submit"
-              disabled={submitting}
-              className="rounded-md bg-amber-500 px-4 py-2 text-sm font-medium text-zinc-950 transition hover:bg-amber-400 disabled:opacity-50"
-            >
-              {submitting ? "Creating..." : "Create Project"}
-            </button>
-          </form>
-
-          {error && (
-            <div
-              role="alert"
-              data-testid="error-banner"
-              className="mt-3 rounded-md border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-200"
-            >
-              {error}
-            </div>
-          )}
-        </section>
-
-        <section
-          aria-label="Projects"
-          className="rounded-lg border border-zinc-800 bg-zinc-900/50 p-5"
-        >
-          <h2 className="mb-3 text-sm font-medium text-zinc-200">Projects</h2>
-          {loading ? (
-            <p className="text-sm text-zinc-400">Loading studio...</p>
-          ) : projects.length === 0 ? (
-            <p data-testid="empty-state" className="text-sm text-zinc-500">
-              No projects yet. Create your first production universe above.
-            </p>
           ) : (
-            <ul data-testid="project-list" className="divide-y divide-zinc-800">
-              {projects.map((project) => (
-                <li
-                  key={project.id}
-                  data-testid="project-item"
-                  data-project-id={project.id}
-                  className="flex items-center justify-between py-3"
+            <section
+              data-testid={`room-placeholder-${activeRoom}`}
+              className="rm-card rounded-2xl p-8"
+            >
+              <div
+                className="mb-1 text-xs font-semibold uppercase tracking-wider"
+                style={{ color: "var(--rm-accent)" }}
+              >
+                {activeRoomDef.section}
+              </div>
+              <h1 className="text-2xl font-semibold tracking-tight">
+                {activeRoomDef.label}
+              </h1>
+              <p
+                className="mt-2 max-w-xl text-sm"
+                style={{ color: "var(--rm-text-secondary)" }}
+              >
+                {activeRoomDef.tagline}
+              </p>
+              {activeProject && (
+                <div
+                  className="mt-5 inline-flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs"
+                  style={{
+                    background: "var(--rm-elevated)",
+                    border: "1px solid var(--rm-hairline)",
+                  }}
                 >
-                  <span
-                    data-testid="project-name"
-                    className="text-sm font-medium text-zinc-100"
-                  >
-                    {project.name}
-                  </span>
-                  <code className="text-xs text-zinc-500">{project.id}</code>
-                </li>
-              ))}
-            </ul>
+                  Active project: <strong>{activeProject.name}</strong>
+                </div>
+              )}
+            </section>
           )}
-        </section>
+        </div>
       </main>
+
+      {settingsLoaded && welcomeOpen && ping && (
+        <WelcomeModal
+          settings={settings}
+          dataDir={ping.data_dir}
+          onComplete={handleSaveSettings}
+        />
+      )}
     </div>
   );
 }

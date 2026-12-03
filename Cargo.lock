@@ -2868,6 +2868,7 @@ dependencies = [
 name = "reelmogul-desktop"
 version = "0.0.1"
 dependencies = [
+ "axum",
  "reelmogul-core",
  "serde",
  "serde_json",
@@ -2879,6 +2880,7 @@ dependencies = [
  "tauri-plugin-wdio-webdriver",
  "tauri-specta",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

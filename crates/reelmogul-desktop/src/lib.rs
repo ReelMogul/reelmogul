@@ -10,24 +10,39 @@ compile_error!("`test-webdriver` feature must not be enabled in release builds")
 
 use std::sync::Arc;
 
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Path as AxumPath, State as AxumState};
+use axum::http::{HeaderMap, Response, StatusCode, header};
+use axum::routing::get;
 use reelmogul_core::{
     BlobSlice, MediaAsset, PingInfo, Project, StudioSettings, StudioStore, read_blob_range,
 };
-use tauri::http::{Response, StatusCode, header};
 use tauri_specta::{Builder, collect_commands};
 
 /// Managed application state shared across Tauri IPC commands.
 pub struct AppState {
     pub store: Arc<StudioStore>,
+    pub media_base_url: String,
+}
+
+#[derive(Clone)]
+struct MediaServerState {
+    store: Arc<StudioStore>,
+    token: String,
 }
 
 #[tauri::command]
 #[specta::specta]
 async fn ping(state: tauri::State<'_, AppState>) -> Result<PingInfo, String> {
     let store = Arc::clone(&state.store);
-    tauri::async_runtime::spawn_blocking(move || store.ping().map_err(|e| e.to_string()))
-        .await
-        .map_err(|e| format!("task join error: {e}"))?
+    let media_base_url = state.media_base_url.clone();
+    let mut info =
+        tauri::async_runtime::spawn_blocking(move || store.ping().map_err(|e| e.to_string()))
+            .await
+            .map_err(|e| format!("task join error: {e}"))??;
+    info.media_base_url = media_base_url;
+    Ok(info)
 }
 
 #[tauri::command]
@@ -169,25 +184,29 @@ pub fn specta_builder<R: tauri::Runtime>() -> Builder<R> {
     ])
 }
 
-/// Serves an immutable CAS blob over the custom `media://` protocol with full
-/// RFC 9110 `Range` / `206 Partial Content` support for smooth HTML5 video seeking.
-fn handle_media_request(
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.bytes().zip(b.bytes()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn build_blob_response(
     store: &StudioStore,
-    uri_path: &str,
+    sha256: &str,
     range_header: Option<&str>,
-) -> Response<Vec<u8>> {
-    let sha256 = uri_path
-        .trim_start_matches('/')
-        .split('/')
-        .next()
-        .unwrap_or("");
+) -> Response<Body> {
     let (blob_path, mime_type) = match store.resolve_blob(sha256) {
         Ok(found) => found,
         Err(_) => {
             return Response::builder()
                 .status(StatusCode::NOT_FOUND)
                 .header(header::CONTENT_TYPE, "text/plain")
-                .body(b"media blob not found".to_vec())
+                .body(Body::from("media blob not found"))
                 .expect("404 response");
         }
     };
@@ -199,7 +218,7 @@ fn handle_media_request(
             .header(header::ACCEPT_RANGES, "bytes")
             .header(header::CONTENT_LENGTH, total_size.to_string())
             .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
-            .body(bytes)
+            .body(Body::from(bytes))
             .expect("200 response"),
         Ok(BlobSlice::Partial {
             bytes,
@@ -216,42 +235,91 @@ fn handle_media_request(
             )
             .header(header::CONTENT_LENGTH, bytes.len().to_string())
             .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
-            .body(bytes)
+            .body(Body::from(bytes))
             .expect("206 response"),
         Ok(BlobSlice::RangeNotSatisfiable { total_size }) => Response::builder()
             .status(StatusCode::RANGE_NOT_SATISFIABLE)
             .header(header::CONTENT_RANGE, format!("bytes */{total_size}"))
-            .body(Vec::new())
+            .body(Body::empty())
             .expect("416 response"),
         Err(_) => Response::builder()
             .status(StatusCode::INTERNAL_SERVER_ERROR)
-            .body(b"failed to read media blob".to_vec())
+            .body(Body::from("failed to read media blob"))
             .expect("500 response"),
     }
+}
+
+async fn serve_authenticated_media(
+    AxumState(state): AxumState<MediaServerState>,
+    AxumPath((token, sha256)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+) -> Response<Body> {
+    if !constant_time_eq(&token, &state.token) {
+        return Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .body(Body::from("forbidden"))
+            .expect("403 response");
+    }
+
+    let range_hdr = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let store = Arc::clone(&state.store);
+
+    match tokio::task::spawn_blocking(move || {
+        build_blob_response(&store, &sha256, range_hdr.as_deref())
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(_) => Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .body(Body::from("media worker error"))
+            .expect("500 response"),
+    }
+}
+
+/// Starts a loopback-only, capability-token-authenticated HTTP Range media
+/// server (`http://127.0.0.1:<ephemeral>/m/<256-bit-token>`) so `<video>` and
+/// `<audio>` seeking works natively across WebKitGTK, WKWebView, and WebView2.
+fn start_media_server(store: Arc<StudioStore>) -> String {
+    let token = store
+        .random_hex_token(32)
+        .expect("failed to generate media session token");
+    let std_listener =
+        std::net::TcpListener::bind("127.0.0.1:0").expect("failed to bind local media port");
+    std_listener
+        .set_nonblocking(true)
+        .expect("failed to set nonblocking listener");
+    let addr = std_listener.local_addr().expect("media local_addr");
+    let base_url = format!("http://{addr}/m/{token}");
+
+    let state = MediaServerState { store, token };
+    let router = Router::new()
+        .route("/m/{token}/{sha256}", get(serve_authenticated_media))
+        .with_state(state);
+
+    tauri::async_runtime::spawn(async move {
+        let listener =
+            tokio::net::TcpListener::from_std(std_listener).expect("tokio media listener");
+        let _ = axum::serve(listener, router).await;
+    });
+
+    base_url
 }
 
 /// Launches the ReelMogul Studio desktop application.
 pub fn run() {
     let store = Arc::new(StudioStore::open_default().expect("failed to initialize studio storage"));
-    let media_store = Arc::clone(&store);
+    let media_base_url = start_media_server(Arc::clone(&store));
     let specta = specta_builder::<tauri::Wry>();
 
     #[allow(unused_mut)]
     let mut builder = tauri::Builder::default()
-        .manage(AppState { store })
-        .register_asynchronous_uri_scheme_protocol("media", move |_ctx, request, responder| {
-            let store = Arc::clone(&media_store);
-            let uri_path = request.uri().path().to_string();
-            let range_header = request
-                .headers()
-                .get(header::RANGE)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
-
-            tauri::async_runtime::spawn_blocking(move || {
-                let resp = handle_media_request(&store, &uri_path, range_header.as_deref());
-                responder.respond(resp);
-            });
+        .manage(AppState {
+            store,
+            media_base_url,
         })
         .invoke_handler(specta.invoke_handler());
 
@@ -325,6 +393,7 @@ mod tests {
         let app = mock_builder()
             .manage(AppState {
                 store: Arc::clone(&store),
+                media_base_url: "http://127.0.0.1:9999/m/testtoken".to_string(),
             })
             .invoke_handler(specta.invoke_handler())
             .build(tauri::generate_context!())
@@ -339,6 +408,10 @@ mod tests {
                 .expect("deserialize ping");
         assert_eq!(ping_before.status, "ok");
         assert_eq!(ping_before.project_count, 0);
+        assert_eq!(
+            ping_before.media_base_url,
+            "http://127.0.0.1:9999/m/testtoken"
+        );
 
         let created: Project = serde_json::from_value(
             invoke_json(
@@ -393,19 +466,20 @@ mod tests {
         )
         .expect("deserialize media asset");
 
-        // Verify Range 206 Partial Content handler directly
-        let resp = handle_media_request(
-            &store,
-            &format!("/{}", clip.blob_sha256),
-            Some("bytes=0-127"),
-        );
+        // Verify Range 206 Partial Content response directly
+        let resp = build_blob_response(&store, &clip.blob_sha256, Some("bytes=0-127"));
         assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
-        assert_eq!(resp.body().len(), 128);
         assert_eq!(
             resp.headers()
                 .get(header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok()),
             Some("video/mp4")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("128")
         );
     }
 
