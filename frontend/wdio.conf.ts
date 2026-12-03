@@ -7,7 +7,9 @@ const BINARY_NAME =
   process.platform === "win32" ? "reelmogul-desktop.exe" : "reelmogul-desktop";
 const APP_BINARY =
   process.env.REELMOGUL_TAURI_BIN ??
-  path.join(REPO_ROOT, "target/debug", BINARY_NAME);
+  path.join(REPO_ROOT, "target/tier3/debug", BINARY_NAME);
+
+const CREATED_DATA_DIR = !process.env.REELMOGUL_DATA_DIR;
 const DATA_DIR =
   process.env.REELMOGUL_DATA_DIR ??
   fs.mkdtempSync(path.join(os.tmpdir(), "reelmogul-tier3-"));
@@ -53,4 +55,9 @@ export const config = {
       "wdio:enforceWebDriverClassic": true,
     },
   ],
+  onComplete() {
+    if (CREATED_DATA_DIR) {
+      fs.rmSync(DATA_DIR, { recursive: true, force: true });
+    }
+  },
 };

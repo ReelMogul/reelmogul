@@ -28,7 +28,6 @@ tauri-build.workspace = true
 reelmogul-core = { path = "../reelmogul-core" }
 serde.workspace = true
 specta.workspace = true
-specta-typescript.workspace = true
 tauri.workspace = true
 tauri-plugin-wdio = { workspace = true, optional = true }
 tauri-plugin-wdio-webdriver = { workspace = true, optional = true }
@@ -36,7 +35,8 @@ tauri-specta.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
-tauri = { version = "~2.12", features = ["test"] }
+specta-typescript.workspace = true
+tauri = { workspace = true, features = ["test"] }
 tempfile.workspace = true
 
 [lints]

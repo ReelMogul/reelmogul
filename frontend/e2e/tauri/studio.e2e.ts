@@ -5,6 +5,11 @@ import path from "node:path";
 const REPO_ROOT = path.resolve(import.meta.dirname, "../../..");
 const ARTIFACTS_DIR = path.join(REPO_ROOT, "test-artifacts");
 const MODE = process.env.REELMOGUL_TIER3_MODE ?? "create";
+if (MODE !== "create" && MODE !== "verify-persisted") {
+  throw new Error(
+    `Invalid REELMOGUL_TIER3_MODE="${MODE}" (expected "create" or "verify-persisted")`,
+  );
+}
 
 describe("Tier 3: Real Compiled Tauri 2 Binary E2E", () => {
   it(`executes ${MODE} workflow inside real WebView`, async () => {

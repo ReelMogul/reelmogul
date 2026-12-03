@@ -8,16 +8,18 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use reelmogul_core::StudioStore;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::CorsLayer;
 
 const PORT_ENV: &str = "REELMOGUL_HARNESS_PORT";
+const ORIGIN_ENV: &str = "REELMOGUL_ALLOWED_ORIGIN";
 const DEFAULT_PORT: u16 = 1421;
+const DEFAULT_ORIGIN: &str = "http://127.0.0.1:1420";
 
 #[derive(Clone)]
 struct HarnessState {
@@ -38,11 +40,12 @@ async fn dispatch_ipc(
     Path(cmd): Path<String>,
     Json(args): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
+    let store = Arc::clone(&state.store);
     match cmd.as_str() {
-        "ping" => to_ipc_response(state.store.ping()),
-        "list_projects" => to_ipc_response(state.store.list_projects()),
+        "ping" => run_blocking(move || store.ping()).await,
+        "list_projects" => run_blocking(move || store.list_projects()).await,
         "create_project" => match serde_json::from_value::<CreateProjectArgs>(args) {
-            Ok(parsed) => to_ipc_response(state.store.create_project(&parsed.name)),
+            Ok(parsed) => run_blocking(move || store.create_project(&parsed.name)).await,
             Err(err) => (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "err": format!("invalid arguments: {err}") })),
@@ -51,6 +54,21 @@ async fn dispatch_ipc(
         other => (
             StatusCode::NOT_FOUND,
             Json(json!({ "err": format!("unknown IPC command: {other}") })),
+        ),
+    }
+}
+
+async fn run_blocking<T, E, F>(f: F) -> (StatusCode, Json<Value>)
+where
+    T: serde::Serialize + Send + 'static,
+    E: std::fmt::Display + Send + 'static,
+    F: FnOnce() -> Result<T, E> + Send + 'static,
+{
+    match tokio::task::spawn_blocking(f).await {
+        Ok(res) => to_ipc_response(res),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "err": format!("task join error: {err}") })),
         ),
     }
 }
@@ -74,13 +92,17 @@ async fn main() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_PORT);
 
+    let allowed_origin = std::env::var(ORIGIN_ENV).unwrap_or_else(|_| DEFAULT_ORIGIN.to_string());
+    let origin_header = HeaderValue::from_str(&allowed_origin)
+        .expect("REELMOGUL_ALLOWED_ORIGIN must be a valid HTTP header value");
+
     let store = StudioStore::open_default().expect("failed to initialize studio storage");
     let data_dir = store.data_dir().display().to_string();
 
     let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
+        .allow_origin(origin_header)
+        .allow_methods([Method::GET, Method::POST])
+        .allow_headers([header::CONTENT_TYPE]);
 
     let app = Router::new()
         .route("/health", get(health))
@@ -95,9 +117,7 @@ async fn main() {
         .await
         .expect("failed to bind test harness port");
 
-    println!(
-        "reelmogul-test-harness listening on http://{addr} (data_dir={data_dir})"
-    );
+    println!("reelmogul-test-harness listening on http://{addr} (data_dir={data_dir})");
 
     axum::serve(listener, app)
         .with_graceful_shutdown(async {

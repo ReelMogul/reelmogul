@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Run all 3 headless test tiers for ReelMogul Studio.
 
-Tier 1: Rust core + Tauri mock_builder IPC + TypeScript bindings export
+Tier 1: Rust core + Tauri mock_builder IPC + TypeScript bindings drift check
 Tier 2: Playwright Headless Chromium against real React UI + real Rust Axum harness
-Tier 3: WebdriverIO embedded WebDriver against real compiled Tauri 2 binary under xvfb-run
-        (including a full process restart verifying SQLite durability)
+Tier 3: WebdriverIO embedded WebDriver against an isolated Tier 3 Tauri 2 binary
+        under xvfb-run (including a full process restart verifying SQLite durability)
 """
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -18,6 +19,8 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = REPO_ROOT / "frontend"
+NPM = shutil.which("npm") or ("npm.cmd" if sys.platform == "win32" else "npm")
+NPX = shutil.which("npx") or ("npx.cmd" if sys.platform == "win32" else "npx")
 
 
 def run(cmd: list[str], cwd: Path, env: dict[str, str] | None = None) -> None:
@@ -29,13 +32,13 @@ def run(cmd: list[str], cwd: Path, env: dict[str, str] | None = None) -> None:
 
 
 def main() -> int:
-    # Tier 1: Rust core tests + Tauri mock IPC + bindings.ts export
+    # Tier 1: Rust core tests + Tauri mock IPC + bindings.ts drift verification
     print("\n=== Tier 1: Rust Core & Tauri Mock IPC Tests ===", flush=True)
     run(["cargo", "test", "--workspace"], cwd=REPO_ROOT)
 
-    # Build production frontend bundle first (also used by Tier 2 preview)
+    # Build clean production frontend bundle (explicitly disabling WDIO instrumentation)
     print("\n=== Building Frontend Bundle (Production) ===", flush=True)
-    run(["npm", "run", "build"], cwd=FRONTEND_DIR)
+    run([NPM, "run", "build"], cwd=FRONTEND_DIR, env={"VITE_ENABLE_WDIO": ""})
 
     # Build Tier 2 Rust test harness
     print("\n=== Building Tier 2 Test Harness ===", flush=True)
@@ -43,11 +46,23 @@ def main() -> int:
 
     # Tier 2: Playwright Headless Chromium + real Rust Axum harness
     print("\n=== Tier 2: Playwright Headless Chromium E2E ===", flush=True)
-    run(["npm", "run", "test:e2e:browser"], cwd=FRONTEND_DIR)
+    run([NPM, "run", "test:e2e:browser"], cwd=FRONTEND_DIR)
 
-    # Build frontend with WDIO test plugin enabled, then embed into Tier 3 Tauri binary
-    print("\n=== Building Tier 3 Tauri Binary (embedded WebDriver) ===", flush=True)
-    run(["npm", "run", "build"], cwd=FRONTEND_DIR, env={"VITE_ENABLE_WDIO": "1"})
+    # Build isolated Tier 3 frontend (dist-wdio/) and Tauri binary (target/tier3/)
+    # so production frontend/dist and target/debug binaries stay untouched.
+    print("\n=== Building Tier 3 Tauri Binary (isolated embedded WebDriver) ===", flush=True)
+    run(
+        [NPX, "vite", "build", "--outDir", "dist-wdio"],
+        cwd=FRONTEND_DIR,
+        env={"VITE_ENABLE_WDIO": "1"},
+    )
+    tier3_tauri_config = json.dumps(
+        {
+            "build": {"frontendDist": "../../frontend/dist-wdio"},
+            "app": {"withGlobalTauri": True},
+        }
+    )
+    tier3_target_dir = REPO_ROOT / "target" / "tier3"
     run(
         [
             "cargo",
@@ -56,9 +71,17 @@ def main() -> int:
             "reelmogul-desktop",
             "--features",
             "test-webdriver,custom-protocol",
+            "--target-dir",
+            str(tier3_target_dir),
         ],
         cwd=REPO_ROOT,
+        env={"TAURI_CONFIG": tier3_tauri_config},
     )
+
+    binary_name = (
+        "reelmogul-desktop.exe" if sys.platform == "win32" else "reelmogul-desktop"
+    )
+    tier3_binary = tier3_target_dir / "debug" / binary_name
 
     # Tier 3: Real compiled Tauri binary under xvfb-run (create + full restart verify)
     print("\n=== Tier 3: Real Compiled Tauri 2 Binary E2E (xvfb-run) ===", flush=True)
@@ -66,12 +89,13 @@ def main() -> int:
     try:
         tauri_env = {
             "REELMOGUL_DATA_DIR": tier3_data_dir,
+            "REELMOGUL_TAURI_BIN": str(tier3_binary),
             "WEBKIT_DISABLE_DMABUF_RENDERER": "1",
             "WEBKIT_DMABUF_RENDERER_FORCE_SHM": "1",
             "WEBKIT_GST_DMABUF_SINK_DISABLED": "1",
         }
 
-        wdio_cmd = ["npm", "run", "test:e2e:tauri"]
+        wdio_cmd = [NPM, "run", "test:e2e:tauri"]
         if sys.platform.startswith("linux") and not os.environ.get("DISPLAY"):
             xvfb = shutil.which("xvfb-run")
             if not xvfb:

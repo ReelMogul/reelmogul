@@ -2,11 +2,12 @@
 //!
 //! All domain logic and SQLite persistence live in `reelmogul-core`.
 
-use std::path::Path;
+#[cfg(all(feature = "test-webdriver", not(debug_assertions)))]
+compile_error!("`test-webdriver` feature must not be enabled in release builds");
+
 use std::sync::Arc;
 
 use reelmogul_core::{PingInfo, Project, StudioStore};
-use specta_typescript::Typescript;
 use tauri_specta::{Builder, collect_commands};
 
 /// Managed application state shared across Tauri IPC commands.
@@ -16,32 +17,39 @@ pub struct AppState {
 
 #[tauri::command]
 #[specta::specta]
-fn ping(state: tauri::State<'_, AppState>) -> Result<PingInfo, String> {
-    state.store.ping().map_err(|e| e.to_string())
+async fn ping(state: tauri::State<'_, AppState>) -> Result<PingInfo, String> {
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || store.ping().map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
 }
 
 #[tauri::command]
 #[specta::specta]
-fn create_project(name: String, state: tauri::State<'_, AppState>) -> Result<Project, String> {
-    state.store.create_project(&name).map_err(|e| e.to_string())
+async fn create_project(
+    name: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<Project, String> {
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || {
+        store.create_project(&name).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("task join error: {e}"))?
 }
 
 #[tauri::command]
 #[specta::specta]
-fn list_projects(state: tauri::State<'_, AppState>) -> Result<Vec<Project>, String> {
-    state.store.list_projects().map_err(|e| e.to_string())
+async fn list_projects(state: tauri::State<'_, AppState>) -> Result<Vec<Project>, String> {
+    let store = Arc::clone(&state.store);
+    tauri::async_runtime::spawn_blocking(move || store.list_projects().map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| format!("task join error: {e}"))?
 }
 
 /// Builds the `tauri-specta` command registry shared by runtime and tests.
 pub fn specta_builder<R: tauri::Runtime>() -> Builder<R> {
     Builder::<R>::new().commands(collect_commands![ping, create_project, list_projects])
-}
-
-/// Exports TypeScript bindings for all registered IPC commands to `output_path`.
-pub fn export_bindings(output_path: &Path) -> Result<(), String> {
-    specta_builder::<tauri::Wry>()
-        .export(Typescript::default(), output_path)
-        .map_err(|e| e.to_string())
 }
 
 /// Launches the ReelMogul Studio desktop application.
@@ -84,6 +92,7 @@ mod tests {
     use std::path::PathBuf;
 
     use serde_json::json;
+    use specta_typescript::Typescript;
     use tauri::ipc::{CallbackFn, InvokeBody};
     use tauri::test::{INVOKE_KEY, get_ipc_response, mock_builder};
     use tauri::webview::InvokeRequest;
@@ -160,15 +169,33 @@ mod tests {
     }
 
     #[test]
-    fn exports_typescript_bindings() {
-        let out = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../frontend/src/bindings.ts");
-        if let Some(parent) = out.parent() {
-            std::fs::create_dir_all(parent).expect("create frontend/src");
+    fn typescript_bindings_are_up_to_date() {
+        let tmp = TempDir::new().expect("temp dir");
+        let generated_path = tmp.path().join("bindings.ts");
+        specta_builder::<tauri::Wry>()
+            .export(Typescript::default(), &generated_path)
+            .expect("export bindings");
+        let generated = std::fs::read_to_string(&generated_path).expect("read generated");
+
+        let committed_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../frontend/src/bindings.ts");
+
+        if std::env::var("REELMOGUL_UPDATE_BINDINGS").as_deref() == Ok("1") {
+            if let Some(parent) = committed_path.parent() {
+                std::fs::create_dir_all(parent).expect("create frontend/src");
+            }
+            std::fs::write(&committed_path, &generated).expect("write bindings.ts");
         }
-        export_bindings(&out).expect("export bindings");
-        let content = std::fs::read_to_string(&out).expect("read bindings.ts");
-        assert!(content.contains("createProject"));
-        assert!(content.contains("listProjects"));
-        assert!(content.contains("ping"));
+
+        let committed = std::fs::read_to_string(&committed_path).unwrap_or_else(|e| {
+            panic!(
+                "missing {}: {e} (run with REELMOGUL_UPDATE_BINDINGS=1 to regenerate)",
+                committed_path.display()
+            )
+        });
+        assert_eq!(
+            committed, generated,
+            "frontend/src/bindings.ts is out of date; re-run `REELMOGUL_UPDATE_BINDINGS=1 cargo test -p reelmogul-desktop typescript_bindings_are_up_to_date`"
+        );
     }
 }

@@ -12,7 +12,7 @@
     "test:e2e:tauri": "wdio run wdio.conf.ts"
   },
   "dependencies": {
-    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/api": "~2.12.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },

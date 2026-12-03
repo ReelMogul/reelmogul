@@ -5,6 +5,7 @@
 # Frontend / Node
 node_modules/
 dist/
+dist-wdio/
 .vite/
 *.tsbuildinfo
 playwright-report/

@@ -1,4 +1,4 @@
-import { FormEvent, useCallback, useEffect, useState } from "react";
+import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { commands, type PingInfo, type Project } from "./bindings";
 
 function formatError(err: unknown): string {
@@ -15,19 +15,34 @@ export default function App() {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const mountedRef = useRef(true);
+  const requestIdRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const refresh = useCallback(async () => {
+    const reqId = ++requestIdRef.current;
     try {
       const [pingInfo, projectList] = await Promise.all([
         commands.ping(),
         commands.listProjects(),
       ]);
+      if (!mountedRef.current || reqId !== requestIdRef.current) return;
       setPing(pingInfo);
       setProjects(projectList);
       setError(null);
     } catch (err) {
+      if (!mountedRef.current || reqId !== requestIdRef.current) return;
       setError(formatError(err));
     } finally {
-      setLoading(false);
+      if (mountedRef.current && reqId === requestIdRef.current) {
+        setLoading(false);
+      }
     }
   }, []);
 
@@ -37,16 +52,23 @@ export default function App() {
 
   const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (submitting) return;
     setSubmitting(true);
     setError(null);
+    // Invalidate any in-flight background refresh so it cannot clobber submit errors.
+    requestIdRef.current += 1;
     try {
       await commands.createProject(projectName);
+      if (!mountedRef.current) return;
       setProjectName("");
       await refresh();
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(formatError(err));
     } finally {
-      setSubmitting(false);
+      if (mountedRef.current) {
+        setSubmitting(false);
+      }
     }
   };
 
