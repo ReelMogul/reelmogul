@@ -17,10 +17,12 @@ use axum::http::{HeaderMap, HeaderValue, Method, Response, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::routing::{get, post};
 use axum::{Json, response::IntoResponse};
+use base64::Engine as _;
 use reelmogul_core::{
-    BlobSlice, CoreError, CreateElementRequest, CreateVideoRequest, DirectionScope, ElementKind,
-    ElementLifecycle, Modality, ParsedRange, SecretStore, StudioSettings, StudioStore,
-    SubmitJobRequest, UpdateElementRequest, UpdateShotRequest, UpsertCreativeDirectionRequest,
+    AssemblyConfig, BlobSlice, CoreError, CreateElementRequest, CreateVideoRequest, DirectionScope,
+    ElementKind, ElementLifecycle, GenerationJobResult, MediaAsset, Modality, ParsedRange,
+    ProposedChange, SecretStore, StudioSettings, StudioStore, SubmitJobRequest,
+    UpdateAssemblyRequest, UpdateElementRequest, UpdateShotRequest, UpsertCreativeDirectionRequest,
     UpsertProjectBibleRequest, parse_byte_range_rfc9110, read_blob_range, style_presets,
     test_provider_connection,
 };
@@ -351,6 +353,116 @@ struct GenerateShotStillArgs {
     shot_id: String,
     #[serde(default)]
     confirm_paid: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ShotIdOnlyArgs {
+    shot_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TakeIdOnlyArgs {
+    take_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateTakeArgs {
+    shot_id: String,
+    modality: String,
+    asset_id: String,
+    #[serde(default)]
+    notes: String,
+    #[serde(default = "default_true")]
+    auto_select: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateTakeTrimArgs {
+    take_id: String,
+    trim_in_ms: u32,
+    #[serde(default)]
+    trim_out_ms: Option<u32>,
+    #[serde(default)]
+    notes: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GenerateShotTakeArgs {
+    shot_id: String,
+    modality: String,
+    #[serde(default)]
+    confirm_paid: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GenerateVideoAudioArgs {
+    video_id: String,
+    modality: String,
+    #[serde(default)]
+    prompt: String,
+    #[serde(default)]
+    confirm_paid: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProposeDirectorArgs {
+    project_id: String,
+    #[serde(default)]
+    video_id: Option<String>,
+    #[serde(default)]
+    selected_shot_id: Option<String>,
+    note: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApplyDirectorArgs {
+    project_id: String,
+    changes: Vec<ProposedChange>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImportArchiveBase64Args {
+    data_base64: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExportLibraryArgs {
+    #[serde(default)]
+    element_ids: Vec<String>,
+    #[serde(default)]
+    collection_ids: Vec<String>,
+}
+
+/// Combined response when assembling a Master Cut MP4.
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct AssembleMasterResult {
+    pub asset: MediaAsset,
+    pub assembly: AssemblyConfig,
+}
+
+/// Combined response when generating a Music or SFX track for an Assembly.
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct AssemblyTrackResult {
+    pub assembly: AssemblyConfig,
+    pub job_result: GenerationJobResult,
+}
+
+/// Downloadable base64-encoded `.rmproject` or `.rmlibrary` archive payload.
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct ExportArchiveResult {
+    pub filename: String,
+    pub byte_size: String,
+    pub data_base64: String,
 }
 
 fn constant_time_eq(a: &str, b: &str) -> bool {
@@ -1106,6 +1218,206 @@ async fn dispatch_api(
             }
             Err(err) => bad_args(err),
         },
+        "list_video_takes" => match serde_json::from_value::<VideoIdOnlyArgs>(args) {
+            Ok(parsed) => run_blocking(move || store.list_video_takes(&parsed.video_id)).await,
+            Err(err) => bad_args(err),
+        },
+        "list_shot_takes" => match serde_json::from_value::<ShotIdOnlyArgs>(args) {
+            Ok(parsed) => run_blocking(move || store.list_shot_takes(&parsed.shot_id)).await,
+            Err(err) => bad_args(err),
+        },
+        "create_take" => match serde_json::from_value::<CreateTakeArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || {
+                    store.create_take(
+                        &parsed.shot_id,
+                        &parsed.modality,
+                        &parsed.asset_id,
+                        None,
+                        &parsed.notes,
+                        parsed.auto_select,
+                    )
+                })
+                .await
+            }
+            Err(err) => bad_args(err),
+        },
+        "select_take" => match serde_json::from_value::<TakeIdOnlyArgs>(args) {
+            Ok(parsed) => run_blocking(move || store.select_take(&parsed.take_id)).await,
+            Err(err) => bad_args(err),
+        },
+        "update_take_trim" => match serde_json::from_value::<UpdateTakeTrimArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || {
+                    store.update_take_trim(
+                        &parsed.take_id,
+                        parsed.trim_in_ms,
+                        parsed.trim_out_ms,
+                        &parsed.notes,
+                    )
+                })
+                .await
+            }
+            Err(err) => bad_args(err),
+        },
+        "generate_shot_take" => match serde_json::from_value::<GenerateShotTakeArgs>(args) {
+            Ok(parsed) => api_result(
+                store
+                    .generate_shot_take(
+                        &state.secrets,
+                        &parsed.shot_id,
+                        &parsed.modality,
+                        parsed.confirm_paid,
+                    )
+                    .await,
+            ),
+            Err(err) => bad_args(err),
+        },
+        "get_assembly" => match serde_json::from_value::<VideoIdOnlyArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || store.get_or_create_assembly(&parsed.video_id)).await
+            }
+            Err(err) => bad_args(err),
+        },
+        "update_assembly" => match serde_json::from_value::<UpdateAssemblyRequest>(args) {
+            Ok(parsed) => run_blocking(move || store.update_assembly(parsed)).await,
+            Err(err) => bad_args(err),
+        },
+        "generate_video_audio_track" => {
+            match serde_json::from_value::<GenerateVideoAudioArgs>(args) {
+                Ok(parsed) => {
+                    let res = store
+                        .generate_video_audio_track(
+                            &state.secrets,
+                            &parsed.video_id,
+                            &parsed.modality,
+                            &parsed.prompt,
+                            parsed.confirm_paid,
+                        )
+                        .await
+                        .map(|(assembly, job_result)| AssemblyTrackResult {
+                            assembly,
+                            job_result,
+                        });
+                    api_result(res)
+                }
+                Err(err) => bad_args(err),
+            }
+        }
+        "assemble_video_master" => match serde_json::from_value::<VideoIdOnlyArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || {
+                    let (asset, assembly) = store.assemble_video_master(&parsed.video_id)?;
+                    Ok::<_, CoreError>(AssembleMasterResult { asset, assembly })
+                })
+                .await
+            }
+            Err(err) => bad_args(err),
+        },
+        "propose_director_changes" => match serde_json::from_value::<ProposeDirectorArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || {
+                    store.propose_director_changes(
+                        &parsed.project_id,
+                        parsed.video_id.as_deref(),
+                        parsed.selected_shot_id.as_deref(),
+                        &parsed.note,
+                    )
+                })
+                .await
+            }
+            Err(err) => bad_args(err),
+        },
+        "apply_director_proposal" => match serde_json::from_value::<ApplyDirectorArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || {
+                    store.apply_director_proposal(&parsed.project_id, &parsed.changes)
+                })
+                .await
+            }
+            Err(err) => bad_args(err),
+        },
+        "export_rmproject_base64" => match serde_json::from_value::<ProjectIdOnlyArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || {
+                    let proj = store
+                        .list_projects()?
+                        .into_iter()
+                        .find(|p| p.id == parsed.project_id)
+                        .ok_or_else(|| {
+                            CoreError::NotFound(format!("project {}", parsed.project_id))
+                        })?;
+                    let bytes = store.export_rmproject_bytes(&parsed.project_id)?;
+                    let slug: String = proj
+                        .name
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() {
+                                c.to_ascii_lowercase()
+                            } else {
+                                '-'
+                            }
+                        })
+                        .collect();
+                    let clean = slug.trim_matches('-');
+                    let filename = if clean.is_empty() {
+                        "project.rmproject".to_string()
+                    } else {
+                        format!("{clean}.rmproject")
+                    };
+                    Ok::<_, CoreError>(ExportArchiveResult {
+                        filename,
+                        byte_size: bytes.len().to_string(),
+                        data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                    })
+                })
+                .await
+            }
+            Err(err) => bad_args(err),
+        },
+        "import_rmproject_base64" => {
+            match serde_json::from_value::<ImportArchiveBase64Args>(args) {
+                Ok(parsed) => {
+                    run_blocking(move || {
+                        let bytes = base64::engine::general_purpose::STANDARD
+                            .decode(parsed.data_base64.trim())
+                            .map_err(|e| CoreError::InvalidInput(format!("invalid base64: {e}")))?;
+                        store.import_rmproject_bytes(&bytes)
+                    })
+                    .await
+                }
+                Err(err) => bad_args(err),
+            }
+        }
+        "export_rmlibrary_base64" => match serde_json::from_value::<ExportLibraryArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || {
+                    let bytes = store
+                        .export_rmlibrary_bytes(&parsed.element_ids, &parsed.collection_ids)?;
+                    Ok::<_, CoreError>(ExportArchiveResult {
+                        filename: "reelmogul-library.rmlibrary".to_string(),
+                        byte_size: bytes.len().to_string(),
+                        data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                    })
+                })
+                .await
+            }
+            Err(err) => bad_args(err),
+        },
+        "import_rmlibrary_base64" => {
+            match serde_json::from_value::<ImportArchiveBase64Args>(args) {
+                Ok(parsed) => {
+                    run_blocking(move || {
+                        let bytes = base64::engine::general_purpose::STANDARD
+                            .decode(parsed.data_base64.trim())
+                            .map_err(|e| CoreError::InvalidInput(format!("invalid base64: {e}")))?;
+                        store.import_rmlibrary_bytes(&bytes)
+                    })
+                    .await
+                }
+                Err(err) => bad_args(err),
+            }
+        }
         other => (
             StatusCode::NOT_FOUND,
             Json(json!({ "err": format!("unknown API command: {other}") })),
@@ -1253,12 +1565,13 @@ mod tests {
     use std::path::PathBuf;
 
     use reelmogul_core::{
-        BudgetSummary, Collection, CollectionItem, CostEstimate, CreativeDirection,
-        EffectiveDirection, ElementAsset, ElementRevision, GenerationJob, GenerationJobResult,
-        GuideStep, JobStatus, LibraryElement, MediaAsset, MediaKind, ModalityRoute, PingInfo,
-        ProductionGuide, Project, ProjectAttachment, ProjectBible, ProviderCapabilities,
+        ApplyDirectorProposalResult, BudgetSummary, Collection, CollectionItem, CostEstimate,
+        CreativeDirection, DirectorProposal, EffectiveDirection, ElementAsset, ElementRevision,
+        GeneratedTakeResult, GenerationJob, GenerationJobResult, GuideStep, ImportLibraryResult,
+        ImportProjectResult, JobStatus, LibraryElement, MediaAsset, MediaKind, ModalityRoute,
+        PingInfo, ProductionGuide, Project, ProjectAttachment, ProjectBible, ProviderCapabilities,
         ProviderConfig, ProviderModelInfo, ProviderOverview, ProviderStatus, ProviderTestResult,
-        Scene, ScriptBreakdownResult, SecretStatus, Shot, StudioSettings, StylePreset, Video,
+        Scene, ScriptBreakdownResult, SecretStatus, Shot, StudioSettings, StylePreset, Take, Video,
         VideoDetail,
     };
     use specta::Types;
@@ -1449,7 +1762,19 @@ mod tests {
             .register::<GuideStep>()
             .register::<ProductionGuide>()
             .register::<CreateVideoRequest>()
-            .register::<UpdateShotRequest>();
+            .register::<UpdateShotRequest>()
+            .register::<Take>()
+            .register::<AssemblyConfig>()
+            .register::<UpdateAssemblyRequest>()
+            .register::<GeneratedTakeResult>()
+            .register::<AssembleMasterResult>()
+            .register::<AssemblyTrackResult>()
+            .register::<ProposedChange>()
+            .register::<DirectorProposal>()
+            .register::<ApplyDirectorProposalResult>()
+            .register::<ImportProjectResult>()
+            .register::<ImportLibraryResult>()
+            .register::<ExportArchiveResult>();
 
         let body = Typescript::default()
             .export(&types, specta_serde::Format)

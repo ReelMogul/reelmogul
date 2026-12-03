@@ -3624,6 +3624,7 @@ name = "reelmogul-server"
 version = "0.0.1"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "reelmogul-core",
  "serde",
  "serde_json",

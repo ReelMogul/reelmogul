@@ -4,6 +4,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import { setMediaBaseUrl } from "../lib/mediaUrl";
 import type {
+  ApplyDirectorProposalResult,
+  AssembleMasterResult,
+  AssemblyConfig,
+  AssemblyTrackResult,
   BudgetSummary,
   Collection,
   CostEstimate,
@@ -11,11 +15,16 @@ import type {
   CreateVideoRequest,
   CreativeDirection,
   DirectionScope,
+  DirectorProposal,
   EffectiveDirection,
   ElementKind,
   ElementLifecycle,
+  ExportArchiveResult,
+  GeneratedTakeResult,
   GenerationJob,
   GenerationJobResult,
+  ImportLibraryResult,
+  ImportProjectResult,
   LibraryElement,
   MediaAsset,
   Modality,
@@ -25,6 +34,7 @@ import type {
   Project,
   ProjectAttachment,
   ProjectBible,
+  ProposedChange,
   ProviderConfig,
   ProviderOverview,
   ProviderTestResult,
@@ -35,6 +45,8 @@ import type {
   StudioSettings,
   StylePreset,
   SubmitJobRequest,
+  Take,
+  UpdateAssemblyRequest,
   UpdateElementRequest,
   UpdateShotRequest,
   UpsertCreativeDirectionRequest,
@@ -367,4 +379,97 @@ export const api = {
     callApi<MediaAsset>("render_video_animatic", { videoId }),
   getProductionGuide: (projectId: string) =>
     callApi<ProductionGuide>("get_production_guide", { projectId }),
+  listVideoTakes: (videoId: string) =>
+    callApi<Take[]>("list_video_takes", { videoId }),
+  listShotTakes: (shotId: string) =>
+    callApi<Take[]>("list_shot_takes", { shotId }),
+  createTake: (
+    shotId: string,
+    modality: "video" | "speech" | "music" | "sfx",
+    assetId: string,
+    notes = "",
+    autoSelect = true,
+  ) =>
+    callApi<Take>("create_take", {
+      shotId,
+      modality,
+      assetId,
+      notes,
+      autoSelect,
+    }),
+  selectTake: (takeId: string) => callApi<Take>("select_take", { takeId }),
+  updateTakeTrim: (
+    takeId: string,
+    trimInMs: number,
+    trimOutMs: number | null,
+    notes = "",
+  ) =>
+    callApi<Take>("update_take_trim", {
+      takeId,
+      trimInMs,
+      trimOutMs,
+      notes,
+    }),
+  generateShotTake: (
+    shotId: string,
+    modality: "video" | "speech",
+    confirmPaid = false,
+  ) =>
+    callApi<GeneratedTakeResult>("generate_shot_take", {
+      shotId,
+      modality,
+      confirmPaid,
+    }),
+  getAssembly: (videoId: string) =>
+    callApi<AssemblyConfig>("get_assembly", { videoId }),
+  updateAssembly: (req: UpdateAssemblyRequest) =>
+    callApi<AssemblyConfig>(
+      "update_assembly",
+      req as unknown as Record<string, unknown>,
+    ),
+  generateVideoAudioTrack: (
+    videoId: string,
+    modality: "music" | "sfx",
+    prompt = "",
+    confirmPaid = false,
+  ) =>
+    callApi<AssemblyTrackResult>("generate_video_audio_track", {
+      videoId,
+      modality,
+      prompt,
+      confirmPaid,
+    }),
+  assembleVideoMaster: (videoId: string) =>
+    callApi<AssembleMasterResult>("assemble_video_master", { videoId }),
+  proposeDirectorChanges: (
+    projectId: string,
+    videoId: string | null,
+    selectedShotId: string | null,
+    note: string,
+  ) =>
+    callApi<DirectorProposal>("propose_director_changes", {
+      projectId,
+      ...(videoId ? { videoId } : {}),
+      ...(selectedShotId ? { selectedShotId } : {}),
+      note,
+    }),
+  applyDirectorProposal: (projectId: string, changes: ProposedChange[]) =>
+    callApi<ApplyDirectorProposalResult>("apply_director_proposal", {
+      projectId,
+      changes,
+    }),
+  exportRmProjectBase64: (projectId: string) =>
+    callApi<ExportArchiveResult>("export_rmproject_base64", { projectId }),
+  importRmProjectBase64: (dataBase64: string) =>
+    callApi<ImportProjectResult>("import_rmproject_base64", { dataBase64 }),
+  exportRmLibraryBase64: (
+    elementIds: string[] = [],
+    collectionIds: string[] = [],
+  ) =>
+    callApi<ExportArchiveResult>("export_rmlibrary_base64", {
+      elementIds,
+      collectionIds,
+    }),
+  importRmLibraryBase64: (dataBase64: string) =>
+    callApi<ImportLibraryResult>("import_rmlibrary_base64", { dataBase64 }),
 };

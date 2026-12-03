@@ -10,14 +10,17 @@ import type {
   Project,
   StudioSettings,
 } from "./api/types";
+import { DirectorBarModal } from "./components/DirectorBarModal";
 import { ProductionGuideBanner } from "./components/ProductionGuideBanner";
 import { Sidebar } from "./components/Sidebar";
 import { WelcomeModal } from "./components/WelcomeModal";
 import { setMediaBaseUrl } from "./lib/mediaUrl";
-import { ROOMS, type RoomId } from "./lib/rooms";
+import type { RoomId } from "./lib/rooms";
 import { CreativeDirectionRoom } from "./rooms/CreativeDirectionRoom";
+import { DirectorsRoom } from "./rooms/DirectorsRoom";
 import { LibraryRoom } from "./rooms/LibraryRoom";
 import { ProductionOfficeRoom } from "./rooms/ProductionOfficeRoom";
+import { ScreeningRoom } from "./rooms/ScreeningRoom";
 import { StoryboardRoom } from "./rooms/StoryboardRoom";
 import { StudioRoom } from "./rooms/StudioRoom";
 import { WritersRoom } from "./rooms/WritersRoom";
@@ -46,6 +49,12 @@ export default function App() {
   const [selectedAsset, setSelectedAsset] = useState<MediaAsset | null>(null);
   const [guide, setGuide] = useState<ProductionGuide | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [directorBarOpen, setDirectorBarOpen] = useState(false);
+  const [directorBarContext, setDirectorBarContext] = useState<{
+    videoId: string | null;
+    shotId: string | null;
+  }>({ videoId: null, shotId: null });
+  const [screeningRefreshNonce, setScreeningRefreshNonce] = useState(0);
 
   const mountedRef = useRef(true);
   const requestIdRef = useRef(0);
@@ -65,6 +74,17 @@ export default function App() {
   useEffect(() => {
     document.documentElement.dataset.theme = settings.theme;
   }, [settings.theme]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setDirectorBarOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   const refresh = useCallback(async () => {
     const reqId = ++requestIdRef.current;
@@ -215,7 +235,24 @@ export default function App() {
     await refreshGuide(activeProjectIdRef.current);
   }, [refresh, refreshGuide]);
 
-  const activeRoomDef = ROOMS.find((r) => r.id === activeRoom) ?? ROOMS[0];
+  const handleProjectImported = useCallback(
+    async (projectId: string) => {
+      setActiveProjectId(projectId);
+      await refresh();
+      await refreshGuide(projectId);
+      setScreeningRefreshNonce((n) => n + 1);
+    },
+    [refresh, refreshGuide],
+  );
+
+  const handleOpenDirectorBar = useCallback(
+    (videoId: string | null, shotId: string | null) => {
+      setDirectorBarContext({ videoId, shotId });
+      setDirectorBarOpen(true);
+    },
+    [],
+  );
+
   const activeProject =
     projects.find((p) => p.id === activeProjectId) ?? null;
 
@@ -287,46 +324,40 @@ export default function App() {
               activeProject={activeProject}
               onProjectMutated={handleProjectMutated}
             />
-          ) : activeRoom === "production-office" ? (
+          ) : activeRoom === "directors-room" ? (
+            <DirectorsRoom
+              activeProject={activeProject}
+              onNavigate={setActiveRoom}
+              onProjectMutated={handleProjectMutated}
+            />
+          ) : activeRoom === "screening-room" ? (
+            <ScreeningRoom
+              activeProject={activeProject}
+              onOpenDirectorBar={handleOpenDirectorBar}
+              onProjectMutated={handleProjectMutated}
+              onProjectImported={handleProjectImported}
+              refreshNonce={screeningRefreshNonce}
+            />
+          ) : (
             <ProductionOfficeRoom
               activeProjectId={activeProjectId}
               onMediaGenerated={refresh}
             />
-          ) : (
-            <section
-              data-testid={`room-placeholder-${activeRoom}`}
-              className="rm-card rounded-2xl p-8"
-            >
-              <div
-                className="mb-1 text-xs font-semibold uppercase tracking-wider"
-                style={{ color: "var(--rm-accent)" }}
-              >
-                {activeRoomDef.section}
-              </div>
-              <h1 className="text-2xl font-semibold tracking-tight">
-                {activeRoomDef.label}
-              </h1>
-              <p
-                className="mt-2 max-w-xl text-sm"
-                style={{ color: "var(--rm-text-secondary)" }}
-              >
-                {activeRoomDef.tagline}
-              </p>
-              {activeProject && (
-                <div
-                  className="mt-5 inline-flex items-center gap-2 rounded-xl px-3.5 py-2 text-xs"
-                  style={{
-                    background: "var(--rm-elevated)",
-                    border: "1px solid var(--rm-hairline)",
-                  }}
-                >
-                  Active project: <strong>{activeProject.name}</strong>
-                </div>
-              )}
-            </section>
           )}
         </div>
       </main>
+
+      <DirectorBarModal
+        open={directorBarOpen}
+        activeProject={activeProject}
+        videoId={directorBarContext.videoId}
+        selectedShotId={directorBarContext.shotId}
+        onClose={() => setDirectorBarOpen(false)}
+        onApplied={async () => {
+          setScreeningRefreshNonce((n) => n + 1);
+          await handleProjectMutated();
+        }}
+      />
 
       {settingsLoaded && welcomeOpen && ping && (
         <WelcomeModal

@@ -757,3 +757,193 @@ test("Phase 4 Tier 2: Script-First SLOPCANNON Guided Flow, Writer's Room breakdo
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
+
+test("Phase 5 Tier 2: Director's Room takes & selective staleness, Screening Room mix, Cmd+K Director Bar, Master MP4 & .rmproject export", async ({
+  page,
+}) => {
+  const dataDir = fs.mkdtempSync(
+    path.join(os.tmpdir(), "reelmogul-tier2-p5-"),
+  );
+  const serverPort = await allocateFreePort();
+  const serverToken = crypto.randomBytes(32).toString("hex");
+  const serverUrl = `http://127.0.0.1:${serverPort}`;
+  fs.mkdirSync(ARTIFACTS_DIR, { recursive: true });
+
+  let server: ChildProcess | null = startServer(
+    dataDir,
+    serverPort,
+    serverToken,
+  );
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  page.on("pageerror", (err) => pageErrors.push(err.message));
+
+  try {
+    await waitForHealth(serverUrl, server);
+    await page.addInitScript(
+      (conn: { base_url: string; token: string; media_base_url: string }) => {
+        (
+          window as unknown as {
+            __REELMOGUL_SERVER__: {
+              base_url: string;
+              token: string;
+              media_base_url: string;
+            };
+          }
+        ).__REELMOGUL_SERVER__ = conn;
+      },
+      {
+        base_url: serverUrl,
+        token: serverToken,
+        media_base_url: `${serverUrl}/m/${serverToken}`,
+      },
+    );
+
+    await page.goto("/");
+    await page.getByTestId("welcome-start-btn").click();
+    await expect(page.getByTestId("welcome-modal")).toHaveCount(0);
+
+    // 1. Create Project & extract Sample Screenplay in Writer's Room
+    await page.getByTestId("project-name-input").fill("Orbital Lighthouse");
+    await page.getByTestId("create-project-submit").click();
+    await expect(page.getByTestId("production-guide-banner")).toBeVisible();
+
+    await page.getByTestId("nav-room-writers-room").click();
+    await page.getByTestId("load-sample-script-btn").click();
+    await page.getByTestId("analyze-script-btn").click();
+    await expect(page.getByTestId("extracted-shot-item")).toHaveCount(5, {
+      timeout: 15_000,
+    });
+
+    // 2. Open Director's Room -> shoot 2 video takes + 1 speech take for Shot 1, then shoot remaining shots
+    await page.getByTestId("nav-room-directors-room").click();
+    await expect(page.getByTestId("directors-room")).toBeVisible();
+
+    await page.getByTestId("shoot-video-shot-1").click();
+    await expect(page.getByTestId("video-take-card-1-1")).toBeVisible({
+      timeout: 20_000,
+    });
+    await page.getByTestId("shoot-video-shot-1").click();
+    await expect(page.getByTestId("video-take-card-1-2")).toBeVisible({
+      timeout: 20_000,
+    });
+
+    // Swap winning take back to Take #1 on Shot 1
+    await page.getByTestId("select-take-1-1").click();
+    await expect(page.getByTestId("select-take-1-1")).toContainText("Winner");
+
+    // Shoot speech take on Shot 1 & batch shoot missing video takes for Shots 2..5
+    await page.getByTestId("shoot-speech-shot-1").click();
+    await expect(page.getByTestId("directors-notice")).toContainText(
+      "speech Take #1",
+      { timeout: 20_000 },
+    );
+    await page.getByTestId("shoot-missing-takes-btn").click();
+    await expect(page.getByTestId("video-take-card-5-1")).toBeVisible({
+      timeout: 30_000,
+    });
+
+    // 3. Edit ONLY Shot 1 in Storyboard -> prove ONLY Shot 1 flags stale in Director's Room!
+    await page.getByTestId("nav-room-storyboard").click();
+    await page.getByTestId("shot-card-1").click();
+    await page.getByTestId("shot-duration-input").fill("3000");
+    await page.getByTestId("save-shot-btn").click();
+    await expect(page.getByTestId("storyboard-notice")).toContainText(
+      "Saved Shot #1",
+    );
+
+    await page.getByTestId("nav-room-directors-room").click();
+    await expect(page.getByTestId("shot-stale-badge-1")).toBeVisible();
+    await expect(page.getByTestId("shot-stale-badge-2")).toHaveCount(0);
+
+    // Capture Director's Room Dark screenshot
+    await page.screenshot({
+      path: path.join(ARTIFACTS_DIR, "phase5-directors-dark.png"),
+      fullPage: false,
+    });
+
+    // 4. Open Screening Room -> add Music -> use Cmd+K Director Bar -> Assemble Master MP4!
+    await page.getByTestId("goto-screening-btn").click();
+    await expect(page.getByTestId("screening-room")).toBeVisible();
+
+    await page.getByTestId("generate-music-btn").click();
+    await expect(page.getByTestId("screening-notice")).toContainText(
+      "Generated MUSIC track",
+      { timeout: 20_000 },
+    );
+
+    // Open Contextual Director Bar via button (and Cmd+K works identically)
+    await page.getByTestId("open-director-bar-btn").click();
+    await expect(page.getByTestId("director-bar-modal")).toBeVisible();
+    await page
+      .getByTestId("director-bar-input")
+      .fill("Lower music, boost dialogue, and switch to crossfade");
+    await page.getByTestId("director-bar-propose-btn").click();
+    await expect(page.getByTestId("director-proposal-cards")).toBeVisible();
+    await expect(page.getByTestId("proposal-change-assembly_mix")).toBeVisible();
+    await expect(
+      page.getByTestId("proposal-change-assembly_transition"),
+    ).toBeVisible();
+    await page.getByTestId("director-bar-apply-btn").click();
+    await expect(page.getByTestId("director-bar-modal")).toHaveCount(0);
+
+    // Assemble unwatermarked Master MP4 and verify real HTML5 playback + dimensions
+    await page.getByTestId("assemble-master-btn").click();
+    const masterVideo = page.getByTestId("master-video");
+    await expect(masterVideo).toBeVisible({ timeout: 30_000 });
+    await expect
+      .poll(
+        async () =>
+          await masterVideo.evaluate(
+            (el) =>
+              el instanceof HTMLVideoElement &&
+              el.readyState >= 1 &&
+              el.videoWidth === 640 &&
+              el.duration >= 7.0 &&
+              !el.error,
+          ),
+        { timeout: 20_000 },
+      )
+      .toBe(true);
+
+    // Export .rmproject portable archive and verify download succeeded
+    const downloadPromise = page.waitForEvent("download");
+    await page.getByTestId("export-rmproject-btn").click();
+    const download = await downloadPromise;
+    expect(download.suggestedFilename()).toContain(".rmproject");
+    const dlPath = await download.path();
+    expect(dlPath).toBeTruthy();
+    if (dlPath) {
+      const stat = fs.statSync(dlPath);
+      expect(stat.size).toBeGreaterThan(1000);
+    }
+
+    // Capture Screening Room Dark & Light screenshots
+    await page.screenshot({
+      path: path.join(ARTIFACTS_DIR, "phase5-screening-dark.png"),
+      fullPage: false,
+    });
+    await page.getByTestId("theme-toggle").click();
+    await page.screenshot({
+      path: path.join(ARTIFACTS_DIR, "phase5-screening-light.png"),
+      fullPage: false,
+    });
+
+    // Also capture Director's Room Light mode
+    await page.getByTestId("nav-room-directors-room").click();
+    await expect(page.getByTestId("director-shot-1")).toBeVisible();
+    await page.screenshot({
+      path: path.join(ARTIFACTS_DIR, "phase5-directors-light.png"),
+      fullPage: false,
+    });
+
+    expect(consoleErrors, "unexpected browser console errors").toEqual([]);
+    expect(pageErrors, "unexpected uncaught page errors").toEqual([]);
+  } finally {
+    await stopProcess(server);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
