@@ -1,3 +1,6 @@
+// Copyright 2026 Bloq Inc.
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Thin Tauri 2 desktop adapter for ReelMogul Studio.
 //!
 //! All domain logic and SQLite persistence live in `reelmogul-core`.
@@ -143,10 +146,9 @@ mod tests {
             .build()
             .expect("build mock webview");
 
-        let ping_before: PingInfo = serde_json::from_value(
-            invoke_json(&webview, "ping", json!({})).expect("ping ok"),
-        )
-        .expect("deserialize ping");
+        let ping_before: PingInfo =
+            serde_json::from_value(invoke_json(&webview, "ping", json!({})).expect("ping ok"))
+                .expect("deserialize ping");
         assert_eq!(ping_before.status, "ok");
         assert_eq!(ping_before.project_count, 0);
 

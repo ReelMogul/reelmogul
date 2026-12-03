@@ -1,3 +1,6 @@
+// Copyright 2026 Bloq Inc.
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Dev/test-only loopback HTTP IPC harness for Tier 2 headless Playwright E2E.
 //!
 //! Exposes the exact same `reelmogul-core` operations as `reelmogul-desktop`

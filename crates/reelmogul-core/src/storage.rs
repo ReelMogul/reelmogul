@@ -1,3 +1,6 @@
+// Copyright 2026 Bloq Inc.
+// SPDX-License-Identifier: GPL-3.0-only
+
 //! Native storage layer: SQLite metadata catalog and SHA-256 content-addressable blobs.
 
 use std::fs;
@@ -102,9 +105,8 @@ impl StudioStore {
     /// Lists all persisted projects ordered from oldest to newest.
     pub fn list_projects(&self) -> Result<Vec<Project>, CoreError> {
         let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
-        let mut stmt = conn.prepare(
-            "SELECT id, name, created_at_ms FROM projects ORDER BY rowid ASC",
-        )?;
+        let mut stmt =
+            conn.prepare("SELECT id, name, created_at_ms FROM projects ORDER BY rowid ASC")?;
         let rows = stmt.query_map([], |row| {
             Ok(Project {
                 id: row.get(0)?,
@@ -219,7 +221,9 @@ mod tests {
 
         let created = {
             let store = StudioStore::open_in_dir(dir.path()).expect("open store");
-            let p1 = store.create_project("  Frontier Station  ").expect("create p1");
+            let p1 = store
+                .create_project("  Frontier Station  ")
+                .expect("create p1");
             let p2 = store.create_project("Noir Detective").expect("create p2");
             assert_eq!(p1.name, "Frontier Station");
             assert_ne!(p1.id, p2.id);
@@ -239,7 +243,9 @@ mod tests {
     fn rejects_blank_project_name() {
         let dir = TempDir::new().expect("temp dir");
         let store = StudioStore::open_in_dir(dir.path()).expect("open store");
-        let err = store.create_project("   ").expect_err("blank name should fail");
+        let err = store
+            .create_project("   ")
+            .expect_err("blank name should fail");
         assert!(matches!(err, CoreError::InvalidInput(_)));
     }
 

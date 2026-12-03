@@ -39,5 +39,7 @@ python3 scripts/test_all.py
 
 ## Licensing
 
+Copyright 2026 Bloq Inc.
+
 - **ReelMogul Studio** (this repository, except where noted): [GNU General Public License v3.0](LICENSE) (`GPL-3.0-only`).
 - **Open Format Specifications** (`specs/`): dual-licensed under [MIT](specs/LICENSE-MIT) or [Apache-2.0](specs/LICENSE-APACHE) (`MIT OR Apache-2.0`) so third-party tools and asset creators can freely implement `.rmproject` and `.rmlibrary` interoperability.

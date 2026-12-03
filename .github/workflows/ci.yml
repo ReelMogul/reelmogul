@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-linux:
+    name: Lint & 3-Tier Headless Tests (Ubuntu 24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Linux Tauri & headless media dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libxdo-dev \
+            libsecret-1-dev \
+            patchelf \
+            xvfb \
+            dbus-x11 \
+            gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad \
+            gstreamer1.0-plugins-ugly \
+            gstreamer1.0-libav
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies & Playwright Chromium
+        working-directory: frontend
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p reelmogul-desktop --features test-webdriver -- -D warnings
+
+      - name: Run 3-tier headless test suite
+        run: python3 scripts/test_all.py
+
+      - name: Verify production frontend bundle is clean
+        run: |
+          if grep -rn "wdioTauri" frontend/dist/; then
+            echo "ERROR: WDIO test code leaked into production frontend/dist/"
+            exit 1
+          fi
+
+      - name: Upload test artifacts (screenshots & traces)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: headless-test-artifacts
+          path: |
+            test-artifacts/
+            frontend/test-results/
+          if-no-files-found: ignore
+          retention-days: 7

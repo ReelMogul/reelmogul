@@ -1,3 +1,6 @@
+// Copyright 2026 Bloq Inc.
+// SPDX-License-Identifier: GPL-3.0-only
+
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
