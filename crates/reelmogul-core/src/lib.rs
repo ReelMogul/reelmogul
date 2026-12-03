@@ -28,6 +28,10 @@ pub use generation::{
     GenerationJob, GenerationJobResult, JobStatus, ModalityRoute, ProviderConfig, ProviderOverview,
     ProviderStatus, SubmitJobRequest, evaluate_batch_budget,
 };
+pub use library::{
+    Collection, CollectionItem, CreateElementRequest, ElementAsset, ElementKind, ElementLifecycle,
+    ElementRevision, LibraryElement, ProjectAttachment, UpdateElementRequest,
+};
 pub use media::{MediaKind, MediaProbe};
 pub use project::{MediaAsset, PingInfo, Project, StudioSettings};
 pub use providers::{

@@ -18,7 +18,7 @@ use crate::project::{MediaAsset, PingInfo, Project, StudioSettings};
 /// Environment variable overriding the studio storage root directory.
 pub const DATA_DIR_ENV: &str = "REELMOGUL_DATA_DIR";
 
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
 
 /// Thread-safe native studio metadata store backed by SQLite (WAL + FULL sync)
 /// and a SHA-256 content-addressable blob store.
@@ -673,6 +673,114 @@ fn migrate(conn: &mut Connection) -> Result<(), CoreError> {
              CREATE INDEX IF NOT EXISTS idx_jobs_created ON generation_jobs(created_at_ms);
 
              PRAGMA user_version = 3;",
+        )?;
+    }
+
+    if current < 4 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS library_elements (
+                 id TEXT PRIMARY KEY,
+                 scope TEXT NOT NULL,
+                 project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+                 kind TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 description TEXT NOT NULL DEFAULT '',
+                 prompt_notes TEXT NOT NULL DEFAULT '',
+                 current_revision INTEGER NOT NULL DEFAULT 1,
+                 lifecycle TEXT NOT NULL DEFAULT 'draft',
+                 created_at_ms TEXT NOT NULL,
+                 updated_at_ms TEXT NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS element_revisions (
+                 id TEXT PRIMARY KEY,
+                 element_id TEXT NOT NULL REFERENCES library_elements(id) ON DELETE CASCADE,
+                 revision_number INTEGER NOT NULL,
+                 lifecycle TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 description TEXT NOT NULL DEFAULT '',
+                 prompt_notes TEXT NOT NULL DEFAULT '',
+                 created_at_ms TEXT NOT NULL,
+                 UNIQUE(element_id, revision_number)
+             );
+
+             CREATE TABLE IF NOT EXISTS element_assets (
+                 id TEXT PRIMARY KEY,
+                 element_id TEXT NOT NULL REFERENCES library_elements(id) ON DELETE CASCADE,
+                 revision_number INTEGER NOT NULL,
+                 asset_id TEXT NOT NULL REFERENCES media_assets(id) ON DELETE CASCADE,
+                 angle_label TEXT NOT NULL DEFAULT 'Reference',
+                 is_cover INTEGER NOT NULL DEFAULT 0,
+                 sort_order INTEGER NOT NULL DEFAULT 0,
+                 created_at_ms TEXT NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS collections (
+                 id TEXT PRIMARY KEY,
+                 scope TEXT NOT NULL,
+                 project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+                 name TEXT NOT NULL,
+                 description TEXT NOT NULL DEFAULT '',
+                 created_at_ms TEXT NOT NULL,
+                 updated_at_ms TEXT NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS collection_items (
+                 id TEXT PRIMARY KEY,
+                 collection_id TEXT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+                 item_type TEXT NOT NULL,
+                 item_id TEXT NOT NULL,
+                 sort_order INTEGER NOT NULL DEFAULT 0,
+                 created_at_ms TEXT NOT NULL,
+                 UNIQUE(collection_id, item_type, item_id)
+             );
+
+             CREATE TABLE IF NOT EXISTS project_attachments (
+                 id TEXT PRIMARY KEY,
+                 project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                 target_type TEXT NOT NULL,
+                 target_id TEXT NOT NULL,
+                 pinned_revision INTEGER,
+                 created_at_ms TEXT NOT NULL,
+                 UNIQUE(project_id, target_type, target_id)
+             );
+
+             CREATE TABLE IF NOT EXISTS creative_directions (
+                 id TEXT PRIMARY KEY,
+                 project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                 scope_kind TEXT NOT NULL,
+                 scope_id TEXT NOT NULL,
+                 preset_id TEXT,
+                 visual_style TEXT NOT NULL DEFAULT '',
+                 lighting TEXT NOT NULL DEFAULT '',
+                 color_palette TEXT NOT NULL DEFAULT '',
+                 camera_grammar TEXT NOT NULL DEFAULT '',
+                 lens_language TEXT NOT NULL DEFAULT '',
+                 pacing TEXT NOT NULL DEFAULT '',
+                 audio_mood TEXT NOT NULL DEFAULT '',
+                 negative_prompt TEXT NOT NULL DEFAULT '',
+                 revision INTEGER NOT NULL DEFAULT 1,
+                 updated_at_ms TEXT NOT NULL,
+                 UNIQUE(project_id, scope_kind, scope_id)
+             );
+
+             CREATE TABLE IF NOT EXISTS project_bibles (
+                 project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+                 logline TEXT NOT NULL DEFAULT '',
+                 world_rules TEXT NOT NULL DEFAULT '',
+                 character_relationships TEXT NOT NULL DEFAULT '',
+                 continuity_notes TEXT NOT NULL DEFAULT '',
+                 episode_arc TEXT NOT NULL DEFAULT '',
+                 updated_at_ms TEXT NOT NULL
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_elements_scope ON library_elements(scope, project_id);
+             CREATE INDEX IF NOT EXISTS idx_element_assets_rev ON element_assets(element_id, revision_number);
+             CREATE INDEX IF NOT EXISTS idx_collections_scope ON collections(scope, project_id);
+             CREATE INDEX IF NOT EXISTS idx_attachments_project ON project_attachments(project_id);
+             CREATE INDEX IF NOT EXISTS idx_directions_project ON creative_directions(project_id, scope_kind, scope_id);
+
+             PRAGMA user_version = 4;",
         )?;
     }
 
