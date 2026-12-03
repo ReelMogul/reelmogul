@@ -46,34 +46,45 @@ export function DirectorBarModal({
   const [error, setError] = useState<string | null>(null);
 
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const mountedRef = useRef(true);
+  const proposeSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (open) {
       setError(null);
-      window.setTimeout(() => inputRef.current?.focus(), 40);
-    } else {
-      setProposal(null);
-      setCheckedIds([]);
-      setNote("");
-      setError(null);
+      const timer = window.setTimeout(() => inputRef.current?.focus(), 40);
+      return () => window.clearTimeout(timer);
     }
+    proposeSeqRef.current += 1;
+    setProposal(null);
+    setCheckedIds([]);
+    setNote("");
+    setError(null);
   }, [open]);
 
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape" && !applying) onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  }, [open, applying, onClose]);
 
   if (!open) return null;
 
   const handlePropose = async (overrideNote?: string) => {
-    if (!activeProject || proposing) return;
+    if (!activeProject || proposing || applying) return;
     const text = (overrideNote ?? note).trim();
     if (!text) return;
+    const seq = ++proposeSeqRef.current;
     setProposing(true);
     setError(null);
     try {
@@ -83,16 +94,21 @@ export function DirectorBarModal({
         selectedShotId,
         text,
       );
+      if (!mountedRef.current || seq !== proposeSeqRef.current) return;
       setProposal(next);
       setCheckedIds(next.changes.map((c) => c.id));
     } catch (err) {
+      if (!mountedRef.current || seq !== proposeSeqRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setProposing(false);
+      if (mountedRef.current && seq === proposeSeqRef.current) {
+        setProposing(false);
+      }
     }
   };
 
   const toggleChange = (id: string) => {
+    if (applying) return;
     setCheckedIds((prev) =>
       prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
     );
@@ -106,21 +122,27 @@ export function DirectorBarModal({
     setError(null);
     try {
       const res = await api.applyDirectorProposal(activeProject.id, selected);
+      if (!mountedRef.current) return;
       await onApplied(res.summary);
+      if (!mountedRef.current) return;
       onClose();
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setApplying(false);
+      if (mountedRef.current) setApplying(false);
     }
   };
 
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="director-bar-title"
       data-testid="director-bar-modal"
       className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 px-4 pt-20 backdrop-blur-sm"
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget && !applying) onClose();
       }}
     >
       <div
@@ -133,7 +155,7 @@ export function DirectorBarModal({
               className="h-4 w-4"
               style={{ color: "var(--rm-accent)" }}
             />
-            <h2 className="text-sm font-semibold">
+            <h2 id="director-bar-title" className="text-sm font-semibold">
               Contextual Director Bar (⌘K)
             </h2>
             {activeProject && (
@@ -150,9 +172,10 @@ export function DirectorBarModal({
           </div>
           <button
             type="button"
+            disabled={applying}
             onClick={onClose}
             aria-label="Close Director Bar"
-            className="rounded-lg p-1"
+            className="rounded-lg p-1 disabled:opacity-40"
             style={{ color: "var(--rm-text-muted)" }}
           >
             <X className="h-4 w-4" />
@@ -207,11 +230,12 @@ export function DirectorBarModal({
                 <button
                   key={preset}
                   type="button"
+                  disabled={proposing || applying}
                   onClick={() => {
                     setNote(preset);
                     void handlePropose(preset);
                   }}
-                  className="rounded-full px-2.5 py-1 text-[11px]"
+                  className="rounded-full px-2.5 py-1 text-[11px] disabled:opacity-40"
                   style={{
                     background: "var(--rm-elevated)",
                     border: "1px solid var(--rm-hairline)",
@@ -251,6 +275,8 @@ export function DirectorBarModal({
                       <button
                         key={chg.id}
                         type="button"
+                        aria-pressed={checked}
+                        disabled={applying}
                         data-testid={`proposal-change-${chg.kind}`}
                         onClick={() => toggleChange(chg.id)}
                         className="flex w-full items-start gap-3 rounded-xl p-3 text-left"
@@ -325,8 +351,9 @@ export function DirectorBarModal({
                 <div className="flex items-center justify-end gap-2 pt-2">
                   <button
                     type="button"
+                    disabled={applying}
                     onClick={onClose}
-                    className="rounded-xl px-4 py-2 text-xs font-medium"
+                    className="rounded-xl px-4 py-2 text-xs font-medium disabled:opacity-40"
                     style={{
                       background: "var(--rm-elevated)",
                       color: "var(--rm-text)",

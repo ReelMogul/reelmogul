@@ -38,6 +38,7 @@ interface DirectorsRoomProps {
   activeProject: Project | null;
   onNavigate: (room: RoomId) => void;
   onProjectMutated: () => Promise<void>;
+  refreshNonce: number;
 }
 
 const MAX_UPLOAD_BYTES = 48 * 1024 * 1024;
@@ -50,6 +51,7 @@ export function DirectorsRoom({
   activeProject,
   onNavigate,
   onProjectMutated,
+  refreshNonce,
 }: DirectorsRoomProps) {
   const [videos, setVideos] = useState<Video[]>([]);
   const [selectedVideoId, setSelectedVideoId] = useState<string | null>(null);
@@ -60,6 +62,7 @@ export function DirectorsRoom({
 
   const [busyShotId, setBusyShotId] = useState<string | null>(null);
   const [busyBatch, setBusyBatch] = useState(false);
+  const [selectingTakeId, setSelectingTakeId] = useState<string | null>(null);
   const [batchProgress, setBatchProgress] = useState<{
     done: number;
     total: number;
@@ -79,7 +82,7 @@ export function DirectorsRoom({
   const selectedVideoIdRef = useRef<string | null>(selectedVideoId);
   selectedVideoIdRef.current = selectedVideoId;
 
-  const isBusy = busyBatch || busyShotId !== null;
+  const isBusy = busyBatch || busyShotId !== null || selectingTakeId !== null;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -184,10 +187,19 @@ export function DirectorsRoom({
   loadRef.current = loadRoom;
 
   useEffect(() => {
+    setDetail(null);
+    setTakes([]);
+    setSelectedVideoId(null);
     setNotice(null);
     setError(null);
     void loadRoom(null);
   }, [activeProjectId, loadRoom]);
+
+  useEffect(() => {
+    if (refreshNonce > 0) {
+      void loadRef.current(selectedVideoIdRef.current);
+    }
+  }, [refreshNonce]);
 
   const handleGenerateShotTake = async (
     shot: Shot,
@@ -230,7 +242,8 @@ export function DirectorsRoom({
       if (mode === "missing") {
         return vidTakes.length === 0;
       }
-      return vidTakes.some((t) => t.is_stale) || sh.is_stale;
+      const selectedTake = vidTakes.find((t) => t.is_selected);
+      return sh.is_stale || Boolean(selectedTake?.is_stale);
     });
     if (targets.length === 0) {
       setNotice(
@@ -297,6 +310,7 @@ export function DirectorsRoom({
   const handleSelectTake = async (take: Take) => {
     if (!activeProject || isBusy) return;
     const pid = activeProject.id;
+    setSelectingTakeId(take.id);
     setError(null);
     setNotice(null);
     try {
@@ -310,6 +324,8 @@ export function DirectorsRoom({
     } catch (err) {
       if (!mountedRef.current || activeProjectIdRef.current !== pid) return;
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (mountedRef.current) setSelectingTakeId(null);
     }
   };
 
@@ -373,13 +389,12 @@ export function DirectorsRoom({
     ).length ?? 0;
 
   const staleShotCount =
-    detail?.shots.filter(
-      (sh) =>
-        sh.is_stale ||
-        takes.some(
-          (t) => t.shot_id === sh.id && t.modality === "video" && t.is_stale,
-        ),
-    ).length ?? 0;
+    detail?.shots.filter((sh) => {
+      const selectedVideo = takes.find(
+        (t) => t.shot_id === sh.id && t.modality === "video" && t.is_selected,
+      );
+      return sh.is_stale || Boolean(selectedVideo?.is_stale);
+    }).length ?? 0;
 
   return (
     <div data-testid="directors-room" className="space-y-6">
@@ -409,9 +424,11 @@ export function DirectorsRoom({
           {videos.length > 0 && (
             <select
               value={selectedVideoId ?? ""}
+              disabled={isBusy}
+              aria-label="Select episode"
               onChange={(e) => void loadRoom(e.target.value)}
               data-testid="directors-video-select"
-              className="rounded-xl px-3 py-2 text-xs outline-none"
+              className="rounded-xl px-3 py-2 text-xs outline-none disabled:opacity-40"
               style={{
                 background: "var(--rm-surface)",
                 border: "1px solid var(--rm-hairline-strong)",
@@ -584,11 +601,14 @@ export function DirectorsRoom({
             const shotSpeechTakes = takes.filter(
               (t) => t.shot_id === shot.id && t.modality === "speech",
             );
+            const selectedVideoTake = shotVideoTakes.find((t) => t.is_selected);
             const hasStale =
-              shot.is_stale || shotVideoTakes.some((t) => t.is_stale);
+              shot.is_stale || Boolean(selectedVideoTake?.is_stale);
             const staleReason =
               shot.stale_reason ??
-              shotVideoTakes.find((t) => t.is_stale)?.stale_reason;
+              (selectedVideoTake?.is_stale
+                ? selectedVideoTake.stale_reason
+                : null);
 
             return (
               <section
@@ -689,6 +709,7 @@ export function DirectorsRoom({
                         border: "1px solid var(--rm-hairline-strong)",
                         color: "var(--rm-text)",
                       }}
+                      aria-label={`Upload custom video or audio take for Shot #${shot.shot_number}`}
                       title="Upload custom video or audio take"
                     >
                       <Upload className="h-3.5 w-3.5" />

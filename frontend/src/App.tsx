@@ -77,6 +77,7 @@ export default function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (welcomeOpen) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setDirectorBarOpen((prev) => !prev);
@@ -84,7 +85,12 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [welcomeOpen]);
+
+  useEffect(() => {
+    setDirectorBarContext({ videoId: null, shotId: null });
+    setDirectorBarOpen(false);
+  }, [activeProjectId]);
 
   const refresh = useCallback(async () => {
     const reqId = ++requestIdRef.current;
@@ -329,6 +335,7 @@ export default function App() {
               activeProject={activeProject}
               onNavigate={setActiveRoom}
               onProjectMutated={handleProjectMutated}
+              refreshNonce={screeningRefreshNonce}
             />
           ) : activeRoom === "screening-room" ? (
             <ScreeningRoom

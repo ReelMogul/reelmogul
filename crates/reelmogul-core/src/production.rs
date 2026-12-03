@@ -968,6 +968,12 @@ impl StudioStore {
                 "UPDATE videos SET animatic_asset_id = NULL, updated_at_ms = ?2 WHERE id = ?1",
                 params![video_id, now_str],
             )?;
+            crate::takes::mark_video_assembly_stale(
+                &tx,
+                video_id,
+                "Script re-analyzed — re-assemble master cut",
+                &now_str,
+            )?;
             let detail = load_video_detail(&tx, video_id)?;
             tx.commit()?;
             detail
@@ -1088,6 +1094,12 @@ impl StudioStore {
             ],
         )?;
         let shot = load_shot(&tx, &id)?;
+        crate::takes::mark_video_assembly_stale(
+            &tx,
+            &video_id,
+            "New shot added — re-assemble master cut (free)",
+            &now_str,
+        )?;
         tx.commit()?;
         Ok(shot)
     }
@@ -1125,6 +1137,12 @@ impl StudioStore {
             return Err(CoreError::NotFound(format!("shot {shot_id}")));
         }
         let shot = load_shot(&tx, shot_id)?;
+        crate::takes::mark_video_assembly_stale(
+            &tx,
+            &shot.video_id,
+            "Storyboard still updated — re-assemble master cut (free)",
+            &now_str,
+        )?;
         tx.commit()?;
         Ok(shot)
     }

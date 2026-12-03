@@ -165,7 +165,7 @@ impl StudioStore {
             }
         }
 
-        // 2. Audio mix adjustments (free re-assembly, zero paid re-generation!)
+        // 2. Audio mix adjustments (clause-scoped so "boost music and lower dialogue" never cross-talks!)
         if let Some(ref d) = detail {
             let asm = self.get_or_create_assembly(&d.video.id)?;
             let mut next_dlg = asm.dialogue_gain_db;
@@ -173,50 +173,64 @@ impl StudioStore {
             let mut next_sfx = asm.sfx_gain_db;
             let mut mix_changed = false;
 
-            if (lower.contains("music") || lower.contains("score"))
-                && (lower.contains("lower")
-                    || lower.contains("quieter")
-                    || lower.contains("duck")
-                    || lower.contains("softer")
-                    || lower.contains("down"))
-            {
-                next_mus = (next_mus - 4.0).clamp(-40.0, 12.0);
-                mix_changed = true;
-            } else if (lower.contains("music") || lower.contains("score"))
-                && (lower.contains("louder")
-                    || lower.contains("raise")
-                    || lower.contains("boost")
-                    || lower.contains("up"))
-            {
-                next_mus = (next_mus + 3.0).clamp(-40.0, 12.0);
-                mix_changed = true;
-            }
+            let clauses: Vec<String> = lower
+                .replace(" and ", ",")
+                .replace(" then ", ",")
+                .split([',', ';', '.'])
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty())
+                .collect();
 
-            if (lower.contains("dialogue") || lower.contains("voice") || lower.contains("speech"))
-                && (lower.contains("boost")
-                    || lower.contains("louder")
-                    || lower.contains("clearer")
-                    || lower.contains("up"))
-            {
-                next_dlg = (next_dlg + 3.0).clamp(-40.0, 12.0);
-                mix_changed = true;
-            } else if (lower.contains("dialogue") || lower.contains("voice"))
-                && (lower.contains("lower") || lower.contains("quieter"))
-            {
-                next_dlg = (next_dlg - 3.0).clamp(-40.0, 12.0);
-                mix_changed = true;
-            }
-
-            if lower.contains("sfx") || lower.contains("sound effects") {
-                if lower.contains("mute") {
-                    next_sfx = -36.0;
-                    mix_changed = true;
-                } else if lower.contains("lower") || lower.contains("quieter") {
-                    next_sfx = (next_sfx - 4.0).clamp(-40.0, 12.0);
-                    mix_changed = true;
-                } else if lower.contains("boost") || lower.contains("louder") {
-                    next_sfx = (next_sfx + 3.0).clamp(-40.0, 12.0);
-                    mix_changed = true;
+            for cl in &clauses {
+                if cl.contains("music") || cl.contains("score") {
+                    if cl.contains("lower")
+                        || cl.contains("quieter")
+                        || cl.contains("duck")
+                        || cl.contains("softer")
+                        || cl.contains("down")
+                    {
+                        next_mus = (next_mus - 4.0).clamp(-40.0, 12.0);
+                        mix_changed = true;
+                    } else if cl.contains("louder")
+                        || cl.contains("raise")
+                        || cl.contains("boost")
+                        || cl.contains("up")
+                    {
+                        next_mus = (next_mus + 3.0).clamp(-40.0, 12.0);
+                        mix_changed = true;
+                    }
+                }
+                if cl.contains("dialogue") || cl.contains("voice") || cl.contains("speech") {
+                    if cl.contains("boost")
+                        || cl.contains("louder")
+                        || cl.contains("clearer")
+                        || cl.contains("raise")
+                        || cl.contains("up")
+                    {
+                        next_dlg = (next_dlg + 3.0).clamp(-40.0, 12.0);
+                        mix_changed = true;
+                    } else if cl.contains("lower") || cl.contains("quieter") || cl.contains("down")
+                    {
+                        next_dlg = (next_dlg - 3.0).clamp(-40.0, 12.0);
+                        mix_changed = true;
+                    }
+                }
+                if cl.contains("sfx") || cl.contains("sound effects") {
+                    if cl.contains("mute") {
+                        next_sfx = -36.0;
+                        mix_changed = true;
+                    } else if cl.contains("lower") || cl.contains("quieter") || cl.contains("down")
+                    {
+                        next_sfx = (next_sfx - 4.0).clamp(-40.0, 12.0);
+                        mix_changed = true;
+                    } else if cl.contains("boost")
+                        || cl.contains("louder")
+                        || cl.contains("raise")
+                        || cl.contains("up")
+                    {
+                        next_sfx = (next_sfx + 3.0).clamp(-40.0, 12.0);
+                        mix_changed = true;
+                    }
                 }
             }
 
@@ -458,52 +472,16 @@ impl StudioStore {
             ));
         }
 
-        let mut applied_count: u32 = 0;
-
+        // Pre-validate every change's JSON payload, kind, and project ownership BEFORE mutating anything
+        let mut parsed_changes: Vec<(&ProposedChange, serde_json::Value)> =
+            Vec::with_capacity(changes.len());
         for ch in changes {
             let payload: serde_json::Value = serde_json::from_str(&ch.payload_json)?;
             match ch.kind.as_str() {
                 "shot_duration" | "shot_lighting" | "shot_framing" => {
-                    let shot = self.load_project_shot(project_id, &ch.target_id)?;
-                    let duration_ms = payload
-                        .get("duration_ms")
-                        .and_then(|v| v.as_u64())
-                        .map(|v| v.clamp(500, 30_000) as u32)
-                        .unwrap_or(shot.duration_ms);
-                    let lighting_note = payload
-                        .get("lighting_note")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string)
-                        .unwrap_or(shot.lighting_note);
-                    let framing = payload
-                        .get("framing")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string)
-                        .unwrap_or(shot.framing);
-                    let camera_movement = payload
-                        .get("camera_movement")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string)
-                        .unwrap_or(shot.camera_movement);
-
-                    self.update_shot(UpdateShotRequest {
-                        shot_id: shot.id,
-                        title: shot.title,
-                        description: shot.description,
-                        dialogue_speaker: shot.dialogue_speaker,
-                        dialogue_line: shot.dialogue_line,
-                        framing,
-                        camera_movement,
-                        lens_mm: shot.lens_mm,
-                        lighting_note,
-                        duration_ms,
-                        linked_element_ids: shot.linked_element_ids,
-                        linked_collection_ids: shot.linked_collection_ids,
-                    })?;
-                    applied_count += 1;
+                    let _ = self.load_project_shot(project_id, &ch.target_id)?;
                 }
                 "add_reaction_shot" => {
-                    // Verify scene belongs to project
                     let belongs: bool = {
                         let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
                         conn.query_row(
@@ -520,6 +498,117 @@ impl StudioStore {
                             ch.target_id
                         )));
                     }
+                }
+                "assembly_mix" | "assembly_transition" => {
+                    let detail = self.get_video_detail(&ch.target_id)?;
+                    if detail.video.project_id != project_id {
+                        return Err(CoreError::InvalidInput(format!(
+                            "video {} does not belong to project {project_id}",
+                            ch.target_id
+                        )));
+                    }
+                }
+                "direction_mood" => {
+                    if ch.target_id != project_id {
+                        return Err(CoreError::InvalidInput(format!(
+                            "direction target {} does not match project {project_id}",
+                            ch.target_id
+                        )));
+                    }
+                    if payload.get("lighting").and_then(|v| v.as_str()).is_none() {
+                        return Err(CoreError::InvalidInput(
+                            "direction_mood payload requires string field 'lighting'".to_string(),
+                        ));
+                    }
+                }
+                other => {
+                    return Err(CoreError::InvalidInput(format!(
+                        "unsupported proposed change kind '{other}'"
+                    )));
+                }
+            }
+            parsed_changes.push((ch, payload));
+        }
+
+        let mut applied_count: u32 = 0;
+
+        for (ch, payload) in parsed_changes {
+            match ch.kind.as_str() {
+                "shot_duration" => {
+                    let shot = self.load_project_shot(project_id, &ch.target_id)?;
+                    let duration_ms = payload
+                        .get("duration_ms")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v.clamp(500, 30_000) as u32)
+                        .unwrap_or(shot.duration_ms);
+                    self.update_shot(UpdateShotRequest {
+                        shot_id: shot.id,
+                        title: shot.title,
+                        description: shot.description,
+                        dialogue_speaker: shot.dialogue_speaker,
+                        dialogue_line: shot.dialogue_line,
+                        framing: shot.framing,
+                        camera_movement: shot.camera_movement,
+                        lens_mm: shot.lens_mm,
+                        lighting_note: shot.lighting_note,
+                        duration_ms,
+                        linked_element_ids: shot.linked_element_ids,
+                        linked_collection_ids: shot.linked_collection_ids,
+                    })?;
+                    applied_count += 1;
+                }
+                "shot_lighting" => {
+                    let shot = self.load_project_shot(project_id, &ch.target_id)?;
+                    let lighting_note = payload
+                        .get("lighting_note")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .unwrap_or(shot.lighting_note);
+                    self.update_shot(UpdateShotRequest {
+                        shot_id: shot.id,
+                        title: shot.title,
+                        description: shot.description,
+                        dialogue_speaker: shot.dialogue_speaker,
+                        dialogue_line: shot.dialogue_line,
+                        framing: shot.framing,
+                        camera_movement: shot.camera_movement,
+                        lens_mm: shot.lens_mm,
+                        lighting_note,
+                        duration_ms: shot.duration_ms,
+                        linked_element_ids: shot.linked_element_ids,
+                        linked_collection_ids: shot.linked_collection_ids,
+                    })?;
+                    applied_count += 1;
+                }
+                "shot_framing" => {
+                    let shot = self.load_project_shot(project_id, &ch.target_id)?;
+                    let framing = payload
+                        .get("framing")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .unwrap_or(shot.framing);
+                    let camera_movement = payload
+                        .get("camera_movement")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .unwrap_or(shot.camera_movement);
+                    self.update_shot(UpdateShotRequest {
+                        shot_id: shot.id,
+                        title: shot.title,
+                        description: shot.description,
+                        dialogue_speaker: shot.dialogue_speaker,
+                        dialogue_line: shot.dialogue_line,
+                        framing,
+                        camera_movement,
+                        lens_mm: shot.lens_mm,
+                        lighting_note: shot.lighting_note,
+                        duration_ms: shot.duration_ms,
+                        linked_element_ids: shot.linked_element_ids,
+                        linked_collection_ids: shot.linked_collection_ids,
+                    })?;
+                    applied_count += 1;
+                }
+                "add_reaction_shot" => {
                     let title = payload
                         .get("title")
                         .and_then(|v| v.as_str())
@@ -531,30 +620,27 @@ impl StudioStore {
                     let duration_ms = payload
                         .get("duration_ms")
                         .and_then(|v| v.as_u64())
-                        .unwrap_or(1800) as u32;
+                        .unwrap_or(1800)
+                        .clamp(500, 30_000) as u32;
                     self.create_shot(&ch.target_id, title, description, duration_ms)?;
                     applied_count += 1;
                 }
                 "assembly_mix" | "assembly_transition" => {
-                    let detail = self.get_video_detail(&ch.target_id)?;
-                    if detail.video.project_id != project_id {
-                        return Err(CoreError::InvalidInput(format!(
-                            "video {} does not belong to project {project_id}",
-                            ch.target_id
-                        )));
-                    }
                     let asm = self.get_or_create_assembly(&ch.target_id)?;
                     let dialogue_gain_db = payload
                         .get("dialogue_gain_db")
                         .and_then(|v| v.as_f64())
+                        .filter(|v| v.is_finite())
                         .unwrap_or(asm.dialogue_gain_db);
                     let music_gain_db = payload
                         .get("music_gain_db")
                         .and_then(|v| v.as_f64())
+                        .filter(|v| v.is_finite())
                         .unwrap_or(asm.music_gain_db);
                     let sfx_gain_db = payload
                         .get("sfx_gain_db")
                         .and_then(|v| v.as_f64())
+                        .filter(|v| v.is_finite())
                         .unwrap_or(asm.sfx_gain_db);
                     let transition_kind = payload
                         .get("transition_kind")
@@ -564,7 +650,7 @@ impl StudioStore {
                     let transition_ms = payload
                         .get("transition_ms")
                         .and_then(|v| v.as_u64())
-                        .map(|v| v as u32)
+                        .map(|v| v.clamp(100, 1500) as u32)
                         .unwrap_or(asm.transition_ms);
 
                     self.update_assembly(UpdateAssemblyRequest {
@@ -588,7 +674,9 @@ impl StudioStore {
                     let next_lighting = payload
                         .get("lighting")
                         .and_then(|v| v.as_str())
-                        .unwrap_or("")
+                        .ok_or_else(|| {
+                            CoreError::InvalidInput("missing lighting string".to_string())
+                        })?
                         .to_string();
                     let cur = existing.unwrap_or(crate::direction::CreativeDirection {
                         id: String::new(),
@@ -623,11 +711,7 @@ impl StudioStore {
                     })?;
                     applied_count += 1;
                 }
-                other => {
-                    return Err(CoreError::InvalidInput(format!(
-                        "unsupported proposed change kind '{other}'"
-                    )));
-                }
+                _ => unreachable!(),
             }
         }
 

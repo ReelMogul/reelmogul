@@ -409,9 +409,10 @@ impl StudioStore {
         let saved = query_creative_direction(&tx, &req.project_id, req.scope_kind, &scope_id)?
             .ok_or_else(|| CoreError::NotFound("creative direction".to_string()))?;
 
-        // Selective downstream staleness when an existing Creative Direction layer is edited:
-        // marks ONLY shots/takes/assemblies inside the edited scope (never auto-regenerates paid takes).
-        if saved.revision > 1 {
+        // Selective downstream staleness when an existing Creative Direction layer is edited
+        // OR when a child-scope override (Video/Scene/Shot) is introduced over existing shots/takes.
+        // Every UPDATE strictly scopes by `req.project_id` so cross-project IDs can never be touched.
+        if saved.revision > 1 || req.scope_kind != DirectionScope::Project {
             let reason = format!(
                 "{} Creative Direction updated (rev {})",
                 req.scope_kind.as_str(),
@@ -437,50 +438,61 @@ impl StudioStore {
                     )?;
                 }
                 DirectionScope::Video => {
-                    tx.execute(
-                        "UPDATE shots SET is_stale = 1, stale_reason = ?2 WHERE video_id = ?1",
-                        params![scope_id, reason],
-                    )?;
-                    tx.execute(
-                        "UPDATE takes SET is_stale = 1, stale_reason = ?2 WHERE video_id = ?1",
-                        params![scope_id, reason],
-                    )?;
-                    crate::takes::mark_video_assembly_stale(&tx, &scope_id, &reason, &now_str)?;
+                    let owns_video: bool = tx.query_row(
+                        "SELECT COUNT(*) FROM videos WHERE id = ?1 AND project_id = ?2",
+                        params![scope_id, req.project_id],
+                        |r| r.get::<_, i64>(0),
+                    )? > 0;
+                    if owns_video {
+                        tx.execute(
+                            "UPDATE shots SET is_stale = 1, stale_reason = ?2 WHERE video_id = ?1",
+                            params![scope_id, reason],
+                        )?;
+                        tx.execute(
+                            "UPDATE takes SET is_stale = 1, stale_reason = ?2 WHERE video_id = ?1",
+                            params![scope_id, reason],
+                        )?;
+                        crate::takes::mark_video_assembly_stale(&tx, &scope_id, &reason, &now_str)?;
+                    }
                 }
                 DirectionScope::Scene => {
-                    tx.execute(
-                        "UPDATE shots SET is_stale = 1, stale_reason = ?2 WHERE scene_id = ?1",
-                        params![scope_id, reason],
-                    )?;
-                    tx.execute(
-                        "UPDATE takes SET is_stale = 1, stale_reason = ?2
-                         WHERE shot_id IN (SELECT id FROM shots WHERE scene_id = ?1)",
-                        params![scope_id, reason],
-                    )?;
                     if let Some(vid) = tx
                         .query_row(
-                            "SELECT video_id FROM scenes WHERE id = ?1",
-                            params![scope_id],
+                            "SELECT sc.video_id FROM scenes sc
+                             JOIN videos v ON v.id = sc.video_id
+                             WHERE sc.id = ?1 AND v.project_id = ?2",
+                            params![scope_id, req.project_id],
                             |r| r.get::<_, String>(0),
                         )
                         .optional()?
                     {
+                        tx.execute(
+                            "UPDATE shots SET is_stale = 1, stale_reason = ?2 WHERE scene_id = ?1",
+                            params![scope_id, reason],
+                        )?;
+                        tx.execute(
+                            "UPDATE takes SET is_stale = 1, stale_reason = ?2
+                             WHERE shot_id IN (SELECT id FROM shots WHERE scene_id = ?1)",
+                            params![scope_id, reason],
+                        )?;
                         crate::takes::mark_video_assembly_stale(&tx, &vid, &reason, &now_str)?;
                     }
                 }
                 DirectionScope::Shot => {
-                    tx.execute(
-                        "UPDATE shots SET is_stale = 1, stale_reason = ?2 WHERE id = ?1",
-                        params![scope_id, reason],
-                    )?;
                     if let Some(vid) = tx
                         .query_row(
-                            "SELECT video_id FROM shots WHERE id = ?1",
-                            params![scope_id],
+                            "SELECT sh.video_id FROM shots sh
+                             JOIN videos v ON v.id = sh.video_id
+                             WHERE sh.id = ?1 AND v.project_id = ?2",
+                            params![scope_id, req.project_id],
                             |r| r.get::<_, String>(0),
                         )
                         .optional()?
                     {
+                        tx.execute(
+                            "UPDATE shots SET is_stale = 1, stale_reason = ?2 WHERE id = ?1",
+                            params![scope_id, reason],
+                        )?;
                         crate::takes::mark_shot_downstream_stale(
                             &tx, &scope_id, &vid, &reason, &now_str,
                         )?;

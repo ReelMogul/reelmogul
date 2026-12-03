@@ -535,9 +535,25 @@ async fn health() -> Json<Value> {
 }
 
 fn safe_content_type(mime_type: &str) -> HeaderValue {
-    HeaderValue::from_str(mime_type)
-        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"))
+    match mime_type.trim().to_ascii_lowercase().as_str() {
+        "image/png" => HeaderValue::from_static("image/png"),
+        "image/jpeg" => HeaderValue::from_static("image/jpeg"),
+        "image/webp" => HeaderValue::from_static("image/webp"),
+        "image/gif" => HeaderValue::from_static("image/gif"),
+        "video/mp4" => HeaderValue::from_static("video/mp4"),
+        "video/webm" => HeaderValue::from_static("video/webm"),
+        "video/quicktime" => HeaderValue::from_static("video/quicktime"),
+        "audio/wav" | "audio/x-wav" => HeaderValue::from_static("audio/wav"),
+        "audio/mpeg" => HeaderValue::from_static("audio/mpeg"),
+        "audio/mp4" => HeaderValue::from_static("audio/mp4"),
+        "audio/ogg" => HeaderValue::from_static("audio/ogg"),
+        "audio/flac" => HeaderValue::from_static("audio/flac"),
+        "audio/webm" => HeaderValue::from_static("audio/webm"),
+        _ => HeaderValue::from_static("application/octet-stream"),
+    }
 }
+
+const MEDIA_CSP_SANDBOX: &str = "default-src 'none'; sandbox";
 
 async fn serve_media(
     State(state): State<AppServerState>,
@@ -594,6 +610,7 @@ async fn serve_media(
                 "private, max-age=31536000, immutable",
             )
             .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+            .header(header::CONTENT_SECURITY_POLICY, MEDIA_CSP_SANDBOX)
             .body(Body::empty())
             .expect("HEAD response");
     }
@@ -640,6 +657,7 @@ async fn serve_media(
                             "private, max-age=31536000, immutable",
                         )
                         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                        .header(header::CONTENT_SECURITY_POLICY, MEDIA_CSP_SANDBOX)
                         .body(Body::from(bytes))
                         .expect("206 response"),
                     Ok(Ok(BlobSlice::RangeNotSatisfiable { total_size })) => Response::builder()
@@ -678,6 +696,7 @@ async fn serve_media(
             "private, max-age=31536000, immutable",
         )
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::CONTENT_SECURITY_POLICY, MEDIA_CSP_SANDBOX)
         .body(Body::from_stream(stream))
         .expect("200 streaming response")
 }
@@ -1379,9 +1398,22 @@ async fn dispatch_api(
             match serde_json::from_value::<ImportArchiveBase64Args>(args) {
                 Ok(parsed) => {
                     run_blocking(move || {
+                        let trimmed = parsed.data_base64.trim();
+                        if trimmed.len()
+                            > reelmogul_core::storage::MAX_BASE64_UPLOAD_BYTES * 4 / 3 + 16
+                        {
+                            return Err(CoreError::InvalidInput(
+                                "archive upload exceeds maximum allowed size (48 MiB)".to_string(),
+                            ));
+                        }
                         let bytes = base64::engine::general_purpose::STANDARD
-                            .decode(parsed.data_base64.trim())
+                            .decode(trimmed)
                             .map_err(|e| CoreError::InvalidInput(format!("invalid base64: {e}")))?;
+                        if bytes.len() > reelmogul_core::storage::MAX_BASE64_UPLOAD_BYTES {
+                            return Err(CoreError::InvalidInput(
+                                "decoded archive exceeds maximum allowed size (48 MiB)".to_string(),
+                            ));
+                        }
                         store.import_rmproject_bytes(&bytes)
                     })
                     .await
@@ -1408,9 +1440,22 @@ async fn dispatch_api(
             match serde_json::from_value::<ImportArchiveBase64Args>(args) {
                 Ok(parsed) => {
                     run_blocking(move || {
+                        let trimmed = parsed.data_base64.trim();
+                        if trimmed.len()
+                            > reelmogul_core::storage::MAX_BASE64_UPLOAD_BYTES * 4 / 3 + 16
+                        {
+                            return Err(CoreError::InvalidInput(
+                                "archive upload exceeds maximum allowed size (48 MiB)".to_string(),
+                            ));
+                        }
                         let bytes = base64::engine::general_purpose::STANDARD
-                            .decode(parsed.data_base64.trim())
+                            .decode(trimmed)
                             .map_err(|e| CoreError::InvalidInput(format!("invalid base64: {e}")))?;
+                        if bytes.len() > reelmogul_core::storage::MAX_BASE64_UPLOAD_BYTES {
+                            return Err(CoreError::InvalidInput(
+                                "decoded archive exceeds maximum allowed size (48 MiB)".to_string(),
+                            ));
+                        }
                         store.import_rmlibrary_bytes(&bytes)
                     })
                     .await

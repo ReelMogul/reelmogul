@@ -231,6 +231,14 @@ pub fn compile_master_mp4(plan: &MasterAssemblyPlan, dst: &Path) -> Result<(), C
             plan.fps
         )));
     }
+    if !plan.dialogue_gain_db.is_finite()
+        || !plan.music_gain_db.is_finite()
+        || !plan.sfx_gain_db.is_finite()
+    {
+        return Err(CoreError::InvalidInput(
+            "master audio mix dB gains must be finite numbers".to_string(),
+        ));
+    }
 
     let mut min_shot_ms = u32::MAX;
     for (idx, sh) in plan.shots.iter().enumerate() {
@@ -260,7 +268,8 @@ pub fn compile_master_mp4(plan: &MasterAssemblyPlan, dst: &Path) -> Result<(), C
         min_shot_ms = min_shot_ms.min(sh.duration_ms);
     }
 
-    let use_crossfade = plan.transition_kind == "crossfade" && plan.shots.len() >= 2;
+    let use_crossfade =
+        plan.transition_kind == "crossfade" && plan.shots.len() >= 2 && min_shot_ms >= 400;
     let fade_ms = if use_crossfade {
         let max_safe = (min_shot_ms / 3).max(100);
         plan.transition_ms.clamp(100, max_safe)
@@ -367,13 +376,13 @@ pub fn compile_master_mp4(plan: &MasterAssemblyPlan, dst: &Path) -> Result<(), C
     {
         let dur_s = format!("{:.3}", f64::from(sh.duration_ms) / 1000.0);
         if sh.is_video {
-            // Normalize, pad tail frame if a short clip finishes early, and exact-trim to shot duration
+            // Reset PTS to 0 BEFORE fps/tpad/trim and normalize timebase so mixed video+still xfade never mismatches!
             filter_parts.push(format!(
-                "[{in_idx}:v]scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={fps},format=yuv420p,tpad=stop_mode=clone:stop_duration={dur_s},trim=duration={dur_s},setpts=PTS-STARTPTS[v{i}]"
+                "[{in_idx}:v]setpts=PTS-STARTPTS,scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={fps},settb=1/{fps},format=yuv420p,tpad=stop_mode=clone:stop_duration={dur_s},trim=duration={dur_s},setpts=PTS-STARTPTS[v{i}]"
             ));
         } else {
             filter_parts.push(format!(
-                "[{in_idx}:v]scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={fps},format=yuv420p,setpts=PTS-STARTPTS[v{i}]"
+                "[{in_idx}:v]setpts=PTS-STARTPTS,scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={fps},settb=1/{fps},format=yuv420p[v{i}]"
             ));
         }
     }
@@ -613,15 +622,23 @@ impl StudioStore {
 
             if let Some(vt) = selected_video {
                 let path = self.cas.blob_path(&vt.blob_sha256)?;
+                let safe_trim_in = vt.trim_in_ms.min(vt.duration_ms.saturating_sub(200));
                 let eff_dur = match vt.trim_out_ms {
-                    Some(out) => out.saturating_sub(vt.trim_in_ms).max(200),
-                    None => shot.duration_ms.max(200),
+                    Some(out) => out.saturating_sub(safe_trim_in).max(200),
+                    None => {
+                        let base = if safe_trim_in > 0 {
+                            vt.duration_ms.saturating_sub(safe_trim_in)
+                        } else {
+                            shot.duration_ms
+                        };
+                        base.clamp(200, 60_000)
+                    }
                 };
                 shot_inputs.push(MasterShotInput {
                     media_path: path,
                     is_video: true,
                     duration_ms: eff_dur,
-                    trim_in_ms: vt.trim_in_ms,
+                    trim_in_ms: safe_trim_in,
                     speech_path,
                 });
             } else if let Some(ref still_sha) = shot.still_blob_sha256 {

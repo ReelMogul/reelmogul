@@ -2,27 +2,32 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 //! Self-contained, portable `.rmproject` and `.rmlibrary` ZIP+JSON archive
-//! export and offline import with SHA-256 blob verification and archive-bomb
-//! / path-traversal defenses. Never exports secrets or API keys.
+//! export and offline import with SHA-256 blob verification, strict MIME &
+//! relational validation, and archive-bomb / path-traversal defenses.
+//! Never exports secrets or API keys.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
 
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::cas::validate_sha256;
 use crate::direction::{CreativeDirection, DirectionScope, ProjectBible};
 use crate::error::CoreError;
-use crate::library::{Collection, ElementKind, ElementLifecycle, ElementRevision, LibraryElement};
+use crate::library::{Collection, ElementLifecycle, ElementRevision, LibraryElement};
+use crate::media::MediaKind;
 use crate::production::{Scene, Shot, Video};
 use crate::project::{MediaAsset, Project};
 use crate::storage::{StudioStore, next_id, unix_millis};
-use crate::takes::{AssemblyConfig, Take};
+use crate::takes::{
+    AssemblyConfig, Take, expected_media_kind_for_take, load_assembly, normalize_transition_kind,
+};
 
 /// Current portable archive format version.
 pub const ARCHIVE_FORMAT_VERSION: u32 = 1;
@@ -30,6 +35,8 @@ pub const ARCHIVE_FORMAT_VERSION: u32 = 1;
 pub const MAX_ARCHIVE_ENTRIES: usize = 2_000;
 /// Hard ceiling on total uncompressed bytes read during import (256 MiB).
 pub const MAX_ARCHIVE_UNCOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
+/// Hard ceiling on raw compressed archive file size read from disk (256 MiB).
+pub const MAX_ARCHIVE_FILE_BYTES: u64 = 256 * 1024 * 1024;
 /// Hard ceiling on JSON metadata entry size (16 MiB).
 const MAX_JSON_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -107,10 +114,56 @@ pub struct ImportLibraryResult {
     pub imported_blobs: u32,
 }
 
+/// Strict allowlist of safe raster image, video, and audio MIME types accepted on import.
+/// Explicitly rejects active web content (`text/html`, `image/svg+xml`, `application/javascript`, etc.)
+/// to prevent same-origin stored XSS when served over `/m/{token}/{sha256}`.
+fn validate_safe_media_mime(kind: MediaKind, raw_mime: &str) -> Result<&'static str, CoreError> {
+    let lower = raw_mime.trim().to_ascii_lowercase();
+    let canonical = match (kind, lower.as_str()) {
+        (MediaKind::Image, "image/png") => "image/png",
+        (MediaKind::Image, "image/jpeg") => "image/jpeg",
+        (MediaKind::Image, "image/webp") => "image/webp",
+        (MediaKind::Image, "image/gif") => "image/gif",
+        (MediaKind::Video, "video/mp4") => "video/mp4",
+        (MediaKind::Video, "video/webm") => "video/webm",
+        (MediaKind::Video, "video/quicktime") => "video/quicktime",
+        (MediaKind::Audio, "audio/wav" | "audio/x-wav") => "audio/wav",
+        (MediaKind::Audio, "audio/mpeg") => "audio/mpeg",
+        (MediaKind::Audio, "audio/mp4") => "audio/mp4",
+        (MediaKind::Audio, "audio/ogg") => "audio/ogg",
+        (MediaKind::Audio, "audio/flac") => "audio/flac",
+        (MediaKind::Audio, "audio/webm") => "audio/webm",
+        _ => {
+            return Err(CoreError::InvalidInput(format!(
+                "disallowed or mismatched media MIME type '{}' for kind '{}'",
+                raw_mime,
+                kind.as_str()
+            )));
+        }
+    };
+    Ok(canonical)
+}
+
+fn validate_collection_item_type(raw: &str) -> Result<&'static str, CoreError> {
+    match raw {
+        "asset" => Ok("asset"),
+        "element" => Ok("element"),
+        other => Err(CoreError::InvalidInput(format!(
+            "invalid collection item_type '{other}' (expected 'asset' or 'element')"
+        ))),
+    }
+}
+
+struct VerifiedArchivePayload {
+    payload_bytes: Vec<u8>,
+    /// Verified `(sha256, bytes)` pairs checked BEFORE touching CAS.
+    verified_blobs: HashMap<String, Vec<u8>>,
+}
+
 impl StudioStore {
     /// Exports a Project and its full closure of media blobs, locked Library elements,
     /// Collections, Creative Direction, Bible, Videos, Scenes, Shots, Takes, and Assemblies
-    /// as a self-contained `.rmproject` ZIP archive in memory. Never includes secrets.
+    /// as a self-contained `.rmproject` ZIP archive in memory. Strictly read-only; never includes secrets.
     pub fn export_rmproject_bytes(&self, project_id: &str) -> Result<Vec<u8>, CoreError> {
         let project = self
             .list_projects()?
@@ -126,27 +179,40 @@ impl StudioStore {
         let mut scenes = Vec::new();
         let mut shots = Vec::new();
         let mut takes = Vec::new();
-        let mut assemblies = Vec::new();
         for v in &videos {
             let detail = self.get_video_detail(&v.id)?;
             scenes.extend(detail.scenes);
             shots.extend(detail.shots);
             takes.extend(self.list_video_takes(&v.id)?);
-            assemblies.push(self.get_or_create_assembly(&v.id)?);
         }
 
-        let (creative_directions, element_revisions, element_assets, media_assets) = {
+        let (assemblies, creative_directions, element_revisions, element_assets, media_assets) = {
             let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+
+            // Read existing assembly rows strictly read-only (never mutate DB during export!)
+            let mut assemblies = Vec::new();
+            for v in &videos {
+                let exists: bool = conn
+                    .query_row(
+                        "SELECT 1 FROM assemblies WHERE video_id = ?1",
+                        params![v.id],
+                        |_| Ok(true),
+                    )
+                    .optional()?
+                    .unwrap_or(false);
+                if exists {
+                    assemblies.push(load_assembly(&conn, &v.id)?);
+                }
+            }
+
             let dirs = load_all_project_directions(&conn, project_id)?;
             let elem_ids: Vec<String> = elements.iter().map(|e| e.id.clone()).collect();
             let (revs, eassets) = load_element_revs_and_assets(&conn, &elem_ids)?;
 
-            // Collect closure of all referenced media_asset IDs
             let mut asset_ids: BTreeSet<String> = BTreeSet::new();
             if let Some(ref cid) = project.cover_asset_id {
                 asset_ids.insert(cid.clone());
             }
-            // All project-owned media assets
             let mut stmt = conn.prepare("SELECT id FROM media_assets WHERE project_id = ?1")?;
             for row in stmt.query_map(params![project_id], |r| r.get::<_, String>(0))? {
                 asset_ids.insert(row?);
@@ -187,7 +253,7 @@ impl StudioStore {
             }
 
             let assets = load_media_assets_by_ids(&conn, &asset_ids)?;
-            (dirs, revs, eassets, assets)
+            (assemblies, dirs, revs, eassets, assets)
         };
 
         let bundle = ProjectBundle {
@@ -300,16 +366,28 @@ impl StudioStore {
     }
 
     /// Imports a `.rmproject` ZIP archive from raw bytes into this `StudioStore`,
-    /// verifying archive safety, SHA-256 blob integrity, and remapping IDs cleanly.
+    /// verifying archive safety, MIME allowlist, relational invariants, and SHA-256
+    /// integrity BEFORE writing anything to CAS or SQLite.
     pub fn import_rmproject_bytes(&self, bytes: &[u8]) -> Result<ImportProjectResult, CoreError> {
-        let (manifest, json_bytes, verified_blobs) =
-            self.read_and_verify_zip(bytes, "rmproject")?;
-        let bundle: ProjectBundle = serde_json::from_slice(&json_bytes)?;
+        let verified = self.parse_and_verify_zip(bytes, "rmproject")?;
+        let bundle: ProjectBundle = serde_json::from_slice(&verified.payload_bytes)?;
 
-        // Ensure every blob referenced by media_assets exists in our CAS
+        // --- Pre-commit validation of EVERY untrusted field BEFORE touching CAS or SQLite ---
+        let proj_name = bundle.project.name.trim();
+        if proj_name.is_empty() {
+            return Err(CoreError::InvalidInput(
+                "archive project name must not be empty".to_string(),
+            ));
+        }
+
+        let mut asset_kinds: HashMap<&str, MediaKind> = HashMap::new();
+        let mut validated_mimes: HashMap<&str, &'static str> = HashMap::new();
         for ma in &bundle.media_assets {
+            let safe_mime = validate_safe_media_mime(ma.kind, &ma.mime_type)?;
             validate_sha256(&ma.blob_sha256)?;
-            if !self.cas.blob_path(&ma.blob_sha256)?.is_file() {
+            if !verified.verified_blobs.contains_key(&ma.blob_sha256)
+                && !self.cas.blob_path(&ma.blob_sha256)?.is_file()
+            {
                 return Err(CoreError::InvalidInput(format!(
                     "archive missing required media blob {}",
                     ma.blob_sha256
@@ -317,13 +395,60 @@ impl StudioStore {
             }
             if let Some(ref thumb) = ma.thumbnail_sha256 {
                 validate_sha256(thumb)?;
-                if !self.cas.blob_path(thumb)?.is_file() {
+                if !verified.verified_blobs.contains_key(thumb)
+                    && !self.cas.blob_path(thumb)?.is_file()
+                {
                     return Err(CoreError::InvalidInput(format!(
                         "archive missing required thumbnail blob {thumb}"
                     )));
                 }
             }
+            asset_kinds.insert(ma.id.as_str(), ma.kind);
+            validated_mimes.insert(ma.id.as_str(), safe_mime);
         }
+
+        for c in &bundle.collections {
+            for item in &c.items {
+                validate_collection_item_type(&item.item_type)?;
+            }
+        }
+        for t in &bundle.takes {
+            let expected_kind = expected_media_kind_for_take(&t.modality)?;
+            if let Some(&actual_kind) = asset_kinds.get(t.asset_id.as_str())
+                && actual_kind != expected_kind
+            {
+                return Err(CoreError::InvalidInput(format!(
+                    "take {} modality '{}' mismatches asset kind '{}'",
+                    t.id,
+                    t.modality,
+                    actual_kind.as_str()
+                )));
+            }
+        }
+        for a in &bundle.assemblies {
+            normalize_transition_kind(&a.transition_kind)?;
+            if !a.dialogue_gain_db.is_finite()
+                || !a.music_gain_db.is_finite()
+                || !a.sfx_gain_db.is_finite()
+            {
+                return Err(CoreError::InvalidInput(
+                    "archive assembly gains must be finite".to_string(),
+                ));
+            }
+        }
+
+        // All validation passed! Now ingest verified blobs into CAS (zero pollution on error!)
+        let mut blob_sizes: HashMap<String, u64> = HashMap::new();
+        for (sha, data) in &verified.verified_blobs {
+            let stored = self.cas.ingest_bytes(data)?;
+            if &stored.sha256 != sha {
+                return Err(CoreError::InvalidInput(format!(
+                    "CAS hash verification mismatch for {sha}"
+                )));
+            }
+            blob_sizes.insert(sha.clone(), stored.byte_size);
+        }
+        let imported_blobs = u32::try_from(verified.verified_blobs.len()).unwrap_or(0);
 
         let now_ms = unix_millis();
         let now_str = now_ms.to_string();
@@ -336,18 +461,21 @@ impl StudioStore {
              VALUES (?1, ?2, ?3, NULL, ?4, ?4)",
             params![
                 new_project_id,
-                bundle.project.name.trim(),
+                proj_name,
                 bundle.project.description.trim(),
                 now_str,
             ],
         )?;
 
-        // 1. Media assets (remapped IDs)
+        // 1. Media assets (remapped IDs, verified byte_size from CAS, allowlisted MIME)
         let mut asset_map: HashMap<String, String> = HashMap::new();
         for ma in &bundle.media_assets {
             let new_aid = next_id(&tx, "asset", now_ms)?;
-            let proj_ref = Some(new_project_id.as_str());
-            let byte_size_i64: i64 = ma.byte_size.parse().unwrap_or(0);
+            let safe_mime = validated_mimes[ma.id.as_str()];
+            let actual_size = match blob_sizes.get(&ma.blob_sha256) {
+                Some(&sz) => sz,
+                None => fs::metadata(self.cas.blob_path(&ma.blob_sha256)?)?.len(),
+            };
             tx.execute(
                 "INSERT INTO media_assets (
                     id, project_id, kind, filename, mime_type, byte_size, blob_sha256,
@@ -355,11 +483,11 @@ impl StudioStore {
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, '{}', ?13)",
                 params![
                     new_aid,
-                    proj_ref,
+                    new_project_id,
                     ma.kind.as_str(),
                     ma.filename,
-                    ma.mime_type,
-                    byte_size_i64,
+                    safe_mime,
+                    i64::try_from(actual_size).unwrap_or(i64::MAX),
                     ma.blob_sha256,
                     ma.thumbnail_sha256,
                     ma.width.map(i64::from),
@@ -402,7 +530,7 @@ impl StudioStore {
             ],
         )?;
 
-        // 3. Elements, Revisions, Element Assets (scoped to the imported project for clean isolation)
+        // 3. Elements, Revisions (deduped), Element Assets
         let mut elem_map: HashMap<String, String> = HashMap::new();
         for el in &bundle.elements {
             let new_eid = next_id(&tx, "elem", now_ms)?;
@@ -418,7 +546,7 @@ impl StudioStore {
                     el.name,
                     el.description,
                     el.prompt_notes,
-                    i64::from(el.current_revision),
+                    i64::from(el.current_revision.max(1)),
                     el.lifecycle.as_str(),
                     el.created_at_ms,
                     el.updated_at_ms,
@@ -431,13 +559,13 @@ impl StudioStore {
             if let Some(new_eid) = elem_map.get(&rev.element_id) {
                 let new_rid = next_id(&tx, "erev", now_ms)?;
                 tx.execute(
-                    "INSERT INTO element_revisions (
+                    "INSERT OR IGNORE INTO element_revisions (
                         id, element_id, revision_number, lifecycle, name, description, prompt_notes, created_at_ms
                      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                     params![
                         new_rid,
                         new_eid,
-                        i64::from(rev.revision_number),
+                        i64::from(rev.revision_number.max(1)),
                         rev.lifecycle.as_str(),
                         rev.name,
                         rev.description,
@@ -460,7 +588,7 @@ impl StudioStore {
                     params![
                         new_eaid,
                         new_eid,
-                        i64::from(ea.revision_number),
+                        i64::from(ea.revision_number.max(1)),
                         new_aid,
                         ea.angle_label,
                         i64::from(ea.is_cover),
@@ -488,7 +616,8 @@ impl StudioStore {
                 ],
             )?;
             for item in &c.items {
-                let mapped_item = if item.item_type == "element" {
+                let item_type = validate_collection_item_type(&item.item_type)?;
+                let mapped_item = if item_type == "element" {
                     elem_map.get(&item.item_id)
                 } else {
                     asset_map.get(&item.item_id)
@@ -501,7 +630,7 @@ impl StudioStore {
                         params![
                             new_ci,
                             new_cid,
-                            item.item_type,
+                            item_type,
                             new_target,
                             i64::from(item.sort_order),
                             now_str,
@@ -512,7 +641,7 @@ impl StudioStore {
             coll_map.insert(c.id.clone(), new_cid);
         }
 
-        // 5. Videos, Scenes, Shots, Takes, Assemblies
+        // 5. Videos, Scenes, Shots, Takes, Assemblies (with strict parent consistency & single-winner take enforcement)
         let mut video_map: HashMap<String, String> = HashMap::new();
         for v in &bundle.videos {
             let new_vid = next_id(&tx, "vid", now_ms)?;
@@ -521,6 +650,10 @@ impl StudioStore {
                 .as_ref()
                 .and_then(|old| asset_map.get(old))
                 .cloned();
+            let safe_fps_num = v.fps_num.clamp(1, 60);
+            let safe_fps_den = v.fps_den.clamp(1, 1001);
+            let safe_w = (v.width.clamp(160, 3840) / 2) * 2;
+            let safe_h = (v.height.clamp(90, 2160) / 2) * 2;
             tx.execute(
                 "INSERT INTO videos (
                     id, project_id, title, episode_number, synopsis, script_text,
@@ -530,13 +663,13 @@ impl StudioStore {
                     new_vid,
                     new_project_id,
                     v.title,
-                    i64::from(v.episode_number),
+                    i64::from(v.episode_number.max(1)),
                     v.synopsis,
                     v.script_text,
-                    i64::from(v.fps_num),
-                    i64::from(v.fps_den),
-                    i64::from(v.width),
-                    i64::from(v.height),
+                    i64::from(safe_fps_num),
+                    i64::from(safe_fps_den),
+                    i64::from(safe_w),
+                    i64::from(safe_h),
                     anim_id,
                     v.created_at_ms,
                     v.updated_at_ms,
@@ -545,7 +678,7 @@ impl StudioStore {
             video_map.insert(v.id.clone(), new_vid);
         }
 
-        let mut scene_map: HashMap<String, String> = HashMap::new();
+        let mut scene_map: HashMap<String, (String, String)> = HashMap::new();
         for sc in &bundle.scenes {
             if let Some(new_vid) = video_map.get(&sc.video_id) {
                 let new_scid = next_id(&tx, "scn", now_ms)?;
@@ -556,7 +689,7 @@ impl StudioStore {
                     params![
                         new_scid,
                         new_vid,
-                        i64::from(sc.scene_number),
+                        i64::from(sc.scene_number.max(1)),
                         sc.heading,
                         sc.location_name,
                         sc.time_of_day,
@@ -564,15 +697,21 @@ impl StudioStore {
                         now_str,
                     ],
                 )?;
-                scene_map.insert(sc.id.clone(), new_scid);
+                scene_map.insert(sc.id.clone(), (new_scid, new_vid.clone()));
             }
         }
 
-        let mut shot_map: HashMap<String, String> = HashMap::new();
+        let mut shot_map: HashMap<String, (String, String)> = HashMap::new();
         for sh in &bundle.shots {
-            if let (Some(new_vid), Some(new_scid)) =
+            if let (Some(new_vid), Some((new_scid, scene_vid))) =
                 (video_map.get(&sh.video_id), scene_map.get(&sh.scene_id))
             {
+                if new_vid != scene_vid {
+                    return Err(CoreError::InvalidInput(format!(
+                        "shot {} references scene {} in a different video",
+                        sh.id, sh.scene_id
+                    )));
+                }
                 let new_shid = next_id(&tx, "shot", now_ms)?;
                 let still_id = sh
                     .still_asset_id
@@ -601,16 +740,16 @@ impl StudioStore {
                         new_shid,
                         new_scid,
                         new_vid,
-                        i64::from(sh.shot_number),
+                        i64::from(sh.shot_number.max(1)),
                         sh.title,
                         sh.description,
                         sh.dialogue_speaker,
                         sh.dialogue_line,
                         sh.framing,
                         sh.camera_movement,
-                        i64::from(sh.lens_mm),
+                        i64::from(sh.lens_mm.clamp(12, 200)),
                         sh.lighting_note,
-                        i64::from(sh.duration_ms),
+                        i64::from(sh.duration_ms.clamp(200, 60_000)),
                         still_id,
                         serde_json::to_string(&mapped_elems)?,
                         serde_json::to_string(&mapped_colls)?,
@@ -619,18 +758,33 @@ impl StudioStore {
                         sh.updated_at_ms,
                     ],
                 )?;
-                shot_map.insert(sh.id.clone(), new_shid);
+                shot_map.insert(sh.id.clone(), (new_shid, new_vid.clone()));
             }
         }
 
         let mut imported_takes: u32 = 0;
+        let mut selected_winners: HashSet<(String, String)> = HashSet::new();
         for t in &bundle.takes {
-            if let (Some(new_vid), Some(new_shid), Some(new_aid)) = (
+            if let (Some(new_vid), Some((new_shid, shot_vid)), Some(new_aid)) = (
                 video_map.get(&t.video_id),
                 shot_map.get(&t.shot_id),
                 asset_map.get(&t.asset_id),
             ) {
+                if new_vid != shot_vid {
+                    return Err(CoreError::InvalidInput(format!(
+                        "take {} references shot {} in a different video",
+                        t.id, t.shot_id
+                    )));
+                }
                 let new_tid = next_id(&tx, "take", now_ms)?;
+                let safe_dur = t.duration_ms.clamp(200, 60_000);
+                let safe_in = t.trim_in_ms.min(safe_dur.saturating_sub(200));
+                let safe_out = t
+                    .trim_out_ms
+                    .map(|o| o.clamp(safe_in.saturating_add(200), safe_dur));
+                // Enforce single-winner invariant per (shot_id, modality)
+                let will_select = t.is_selected
+                    && selected_winners.insert((new_shid.clone(), t.modality.clone()));
                 tx.execute(
                     "INSERT INTO takes (
                         id, shot_id, video_id, modality, take_number, asset_id, job_id,
@@ -642,14 +796,14 @@ impl StudioStore {
                         new_shid,
                         new_vid,
                         t.modality,
-                        i64::from(t.take_number),
+                        i64::from(t.take_number.max(1)),
                         new_aid,
-                        i64::from(t.is_selected),
+                        i64::from(will_select),
                         i64::from(t.is_stale),
                         t.stale_reason,
-                        i64::from(t.duration_ms),
-                        i64::from(t.trim_in_ms),
-                        t.trim_out_ms.map(i64::from),
+                        i64::from(safe_dur),
+                        i64::from(safe_in),
+                        safe_out.map(i64::from),
                         t.notes,
                         t.created_at_ms,
                     ],
@@ -658,9 +812,13 @@ impl StudioStore {
             }
         }
 
+        let mut seen_asm_videos: HashSet<String> = HashSet::new();
         for a in &bundle.assemblies {
-            if let Some(new_vid) = video_map.get(&a.video_id) {
+            if let Some(new_vid) = video_map.get(&a.video_id)
+                && seen_asm_videos.insert(new_vid.clone())
+            {
                 let new_asmid = next_id(&tx, "asm", now_ms)?;
+                let trans = normalize_transition_kind(&a.transition_kind)?;
                 let music_id = a
                     .music_asset_id
                     .as_ref()
@@ -686,11 +844,11 @@ impl StudioStore {
                     params![
                         new_asmid,
                         new_vid,
-                        a.transition_kind,
-                        i64::from(a.transition_ms),
-                        a.dialogue_gain_db,
-                        a.music_gain_db,
-                        a.sfx_gain_db,
+                        trans,
+                        i64::from(a.transition_ms.clamp(100, 1500)),
+                        a.dialogue_gain_db.clamp(-40.0, 12.0),
+                        a.music_gain_db.clamp(-40.0, 12.0),
+                        a.sfx_gain_db.clamp(-40.0, 12.0),
                         music_id,
                         sfx_id,
                         master_id,
@@ -702,13 +860,13 @@ impl StudioStore {
             }
         }
 
-        // 6. Creative Directions (remapping scope_id per scope_kind)
+        // 6. Creative Directions
         for cd in &bundle.creative_directions {
             let mapped_scope = match cd.scope_kind {
                 DirectionScope::Project => Some(new_project_id.clone()),
                 DirectionScope::Video => video_map.get(&cd.scope_id).cloned(),
-                DirectionScope::Scene => scene_map.get(&cd.scope_id).cloned(),
-                DirectionScope::Shot => shot_map.get(&cd.scope_id).cloned(),
+                DirectionScope::Scene => scene_map.get(&cd.scope_id).map(|(id, _)| id.clone()),
+                DirectionScope::Shot => shot_map.get(&cd.scope_id).map(|(id, _)| id.clone()),
             };
             if let Some(new_scope_id) = mapped_scope {
                 let new_cdid = next_id(&tx, "cdir", now_ms)?;
@@ -732,7 +890,7 @@ impl StudioStore {
                         cd.pacing,
                         cd.audio_mood,
                         cd.negative_prompt,
-                        i64::from(cd.revision),
+                        i64::from(cd.revision.max(1)),
                         cd.updated_at_ms,
                     ],
                 )?;
@@ -743,7 +901,7 @@ impl StudioStore {
 
         let imported_project = Project {
             id: new_project_id,
-            name: bundle.project.name.trim().to_string(),
+            name: proj_name.to_string(),
             description: bundle.project.description.trim().to_string(),
             cover_asset_id: mapped_cover,
             created_at_ms: now_str,
@@ -756,34 +914,73 @@ impl StudioStore {
             imported_videos: u32::try_from(video_map.len()).unwrap_or(0),
             imported_shots: u32::try_from(shot_map.len()).unwrap_or(0),
             imported_takes,
-            imported_blobs: verified_blobs.max(manifest.blob_count),
+            imported_blobs,
         })
     }
 
-    /// Imports a `.rmproject` archive from a filesystem path.
+    /// Imports a `.rmproject` archive from a filesystem path (capped at `MAX_ARCHIVE_FILE_BYTES`).
     pub fn import_rmproject(
         &self,
         src_path: impl AsRef<Path>,
     ) -> Result<ImportProjectResult, CoreError> {
+        let meta = fs::metadata(src_path.as_ref())?;
+        if meta.len() > MAX_ARCHIVE_FILE_BYTES {
+            return Err(CoreError::InvalidInput(format!(
+                "archive file exceeds maximum allowed size ({MAX_ARCHIVE_FILE_BYTES} bytes)"
+            )));
+        }
         let bytes = fs::read(src_path.as_ref())?;
         self.import_rmproject_bytes(&bytes)
     }
 
-    /// Imports a `.rmlibrary` pack into the Global Library with SHA-256 blob verification.
+    /// Imports a `.rmlibrary` pack into the Global Library with SHA-256 & MIME verification.
     pub fn import_rmlibrary_bytes(&self, bytes: &[u8]) -> Result<ImportLibraryResult, CoreError> {
-        let (_manifest, json_bytes, verified_blobs) =
-            self.read_and_verify_zip(bytes, "rmlibrary")?;
-        let bundle: LibraryBundle = serde_json::from_slice(&json_bytes)?;
+        let verified = self.parse_and_verify_zip(bytes, "rmlibrary")?;
+        let bundle: LibraryBundle = serde_json::from_slice(&verified.payload_bytes)?;
 
+        // Validate every asset (including thumbnail_sha256 & safe MIME) BEFORE touching CAS or SQLite
+        let mut validated_mimes: HashMap<&str, &'static str> = HashMap::new();
         for ma in &bundle.media_assets {
+            let safe_mime = validate_safe_media_mime(ma.kind, &ma.mime_type)?;
             validate_sha256(&ma.blob_sha256)?;
-            if !self.cas.blob_path(&ma.blob_sha256)?.is_file() {
+            if !verified.verified_blobs.contains_key(&ma.blob_sha256)
+                && !self.cas.blob_path(&ma.blob_sha256)?.is_file()
+            {
                 return Err(CoreError::InvalidInput(format!(
                     "library pack missing blob {}",
                     ma.blob_sha256
                 )));
             }
+            if let Some(ref thumb) = ma.thumbnail_sha256 {
+                validate_sha256(thumb)?;
+                if !verified.verified_blobs.contains_key(thumb)
+                    && !self.cas.blob_path(thumb)?.is_file()
+                {
+                    return Err(CoreError::InvalidInput(format!(
+                        "library pack missing thumbnail blob {thumb}"
+                    )));
+                }
+            }
+            validated_mimes.insert(ma.id.as_str(), safe_mime);
         }
+        for c in &bundle.collections {
+            for item in &c.items {
+                validate_collection_item_type(&item.item_type)?;
+            }
+        }
+
+        // Ingest verified blobs into CAS only after all JSON & hash checks succeeded
+        let mut blob_sizes: HashMap<String, u64> = HashMap::new();
+        for (sha, data) in &verified.verified_blobs {
+            let stored = self.cas.ingest_bytes(data)?;
+            if &stored.sha256 != sha {
+                return Err(CoreError::InvalidInput(format!(
+                    "CAS hash verification mismatch for {sha}"
+                )));
+            }
+            blob_sizes.insert(sha.clone(), stored.byte_size);
+        }
+        let imported_blobs = u32::try_from(verified.verified_blobs.len()).unwrap_or(0);
 
         let now_ms = unix_millis();
         let now_str = now_ms.to_string();
@@ -793,7 +990,11 @@ impl StudioStore {
         let mut asset_map: HashMap<String, String> = HashMap::new();
         for ma in &bundle.media_assets {
             let new_aid = next_id(&tx, "asset", now_ms)?;
-            let byte_size_i64: i64 = ma.byte_size.parse().unwrap_or(0);
+            let safe_mime = validated_mimes[ma.id.as_str()];
+            let actual_size = match blob_sizes.get(&ma.blob_sha256) {
+                Some(&sz) => sz,
+                None => fs::metadata(self.cas.blob_path(&ma.blob_sha256)?)?.len(),
+            };
             tx.execute(
                 "INSERT INTO media_assets (
                     id, project_id, kind, filename, mime_type, byte_size, blob_sha256,
@@ -803,8 +1004,8 @@ impl StudioStore {
                     new_aid,
                     ma.kind.as_str(),
                     ma.filename,
-                    ma.mime_type,
-                    byte_size_i64,
+                    safe_mime,
+                    i64::try_from(actual_size).unwrap_or(i64::MAX),
                     ma.blob_sha256,
                     ma.thumbnail_sha256,
                     ma.width.map(i64::from),
@@ -831,7 +1032,7 @@ impl StudioStore {
                     el.name,
                     el.description,
                     el.prompt_notes,
-                    i64::from(el.current_revision),
+                    i64::from(el.current_revision.max(1)),
                     el.lifecycle.as_str(),
                     el.created_at_ms,
                     el.updated_at_ms,
@@ -844,13 +1045,13 @@ impl StudioStore {
             if let Some(new_eid) = elem_map.get(&rev.element_id) {
                 let new_rid = next_id(&tx, "erev", now_ms)?;
                 tx.execute(
-                    "INSERT INTO element_revisions (
+                    "INSERT OR IGNORE INTO element_revisions (
                         id, element_id, revision_number, lifecycle, name, description, prompt_notes, created_at_ms
                      ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                     params![
                         new_rid,
                         new_eid,
-                        i64::from(rev.revision_number),
+                        i64::from(rev.revision_number.max(1)),
                         rev.lifecycle.as_str(),
                         rev.name,
                         rev.description,
@@ -873,7 +1074,7 @@ impl StudioStore {
                     params![
                         new_eaid,
                         new_eid,
-                        i64::from(ea.revision_number),
+                        i64::from(ea.revision_number.max(1)),
                         new_aid,
                         ea.angle_label,
                         i64::from(ea.is_cover),
@@ -893,7 +1094,8 @@ impl StudioStore {
                 params![new_cid, c.name, c.description, c.created_at_ms, c.updated_at_ms],
             )?;
             for item in &c.items {
-                let mapped = if item.item_type == "element" {
+                let item_type = validate_collection_item_type(&item.item_type)?;
+                let mapped = if item_type == "element" {
                     elem_map.get(&item.item_id)
                 } else {
                     asset_map.get(&item.item_id)
@@ -906,7 +1108,7 @@ impl StudioStore {
                         params![
                             new_ci,
                             new_cid,
-                            item.item_type,
+                            item_type,
                             new_target,
                             i64::from(item.sort_order),
                             now_str,
@@ -922,15 +1124,21 @@ impl StudioStore {
         Ok(ImportLibraryResult {
             imported_elements: u32::try_from(elem_map.len()).unwrap_or(0),
             imported_collections: imported_colls,
-            imported_blobs: verified_blobs,
+            imported_blobs,
         })
     }
 
-    /// Imports a `.rmlibrary` archive from a filesystem path.
+    /// Imports a `.rmlibrary` archive from a filesystem path (capped at `MAX_ARCHIVE_FILE_BYTES`).
     pub fn import_rmlibrary(
         &self,
         src_path: impl AsRef<Path>,
     ) -> Result<ImportLibraryResult, CoreError> {
+        let meta = fs::metadata(src_path.as_ref())?;
+        if meta.len() > MAX_ARCHIVE_FILE_BYTES {
+            return Err(CoreError::InvalidInput(format!(
+                "archive file exceeds maximum allowed size ({MAX_ARCHIVE_FILE_BYTES} bytes)"
+            )));
+        }
         let bytes = fs::read(src_path.as_ref())?;
         self.import_rmlibrary_bytes(&bytes)
     }
@@ -996,11 +1204,13 @@ impl StudioStore {
         Ok(buf.into_inner())
     }
 
-    fn read_and_verify_zip(
+    /// Reads, bounds-checks, and SHA-256-verifies a ZIP archive in memory WITHOUT
+    /// writing any bytes to the CAS until callers finish validating bundle JSON.
+    fn parse_and_verify_zip(
         &self,
         bytes: &[u8],
         expected_kind: &str,
-    ) -> Result<(ArchiveManifest, Vec<u8>, u32), CoreError> {
+    ) -> Result<VerifiedArchivePayload, CoreError> {
         let mut archive = ZipArchive::new(Cursor::new(bytes))
             .map_err(|e| CoreError::InvalidInput(format!("invalid archive zip: {e}")))?;
 
@@ -1016,10 +1226,11 @@ impl StudioStore {
             "library.json"
         };
 
+        let mut seen_names: HashSet<String> = HashSet::new();
         let mut total_read: u64 = 0;
         let mut manifest_bytes: Option<Vec<u8>> = None;
         let mut payload_bytes: Option<Vec<u8>> = None;
-        let mut verified_blobs: u32 = 0;
+        let mut verified_blobs: HashMap<String, Vec<u8>> = HashMap::new();
 
         for idx in 0..archive.len() {
             let entry = archive
@@ -1030,7 +1241,6 @@ impl StudioStore {
                 .name()
                 .map_err(|e| CoreError::InvalidInput(format!("invalid zip entry name: {e}")))?
                 .into_owned();
-            // Reject directory traversal, absolute paths, backslashes, or symlinks
             if name.is_empty()
                 || name.starts_with('/')
                 || name.contains('\\')
@@ -1041,15 +1251,28 @@ impl StudioStore {
                     "unsafe archive entry path rejected: {name}"
                 )));
             }
-            if let Some(mode) = entry.unix_mode()
-                && (mode & 0o170000) == 0o120000
-            {
+            if !seen_names.insert(name.clone()) {
                 return Err(CoreError::InvalidInput(format!(
-                    "symlink archive entry rejected: {name}"
+                    "duplicate archive entry rejected: {name}"
                 )));
             }
+            if let Some(mode) = entry.unix_mode() {
+                let ftype = mode & 0o170000;
+                // Allow unset file type (0), regular file (0o100000), or directory (0o040000);
+                // reject symlinks, FIFOs, sockets, and device nodes.
+                if ftype != 0 && ftype != 0o100000 && ftype != 0o040000 {
+                    return Err(CoreError::InvalidInput(format!(
+                        "unsupported special file mode in archive entry: {name}"
+                    )));
+                }
+            }
             if entry.is_dir() {
-                continue;
+                if name == "blobs/" {
+                    continue;
+                }
+                return Err(CoreError::InvalidInput(format!(
+                    "unexpected directory entry in archive: {name}"
+                )));
             }
 
             let remaining = MAX_ARCHIVE_UNCOMPRESSED_BYTES.saturating_sub(total_read);
@@ -1084,15 +1307,14 @@ impl StudioStore {
                     ));
                 }
                 total_read = total_read.saturating_add(data.len() as u64);
-                // Re-hash into CAS and verify digest matches strictly!
-                let stored = self.cas.ingest_bytes(&data)?;
-                if stored.sha256 != sha {
+                // Verify SHA-256 BEFORE ever touching CAS on disk!
+                let computed = hex::encode(Sha256::digest(&data));
+                if computed != sha {
                     return Err(CoreError::InvalidInput(format!(
-                        "corrupted blob in archive: expected {sha}, computed {}",
-                        stored.sha256
+                        "corrupted blob in archive: expected {sha}, computed {computed}"
                     )));
                 }
-                verified_blobs += 1;
+                verified_blobs.insert(sha.to_string(), data);
             } else {
                 return Err(CoreError::InvalidInput(format!(
                     "unexpected archive entry '{name}'"
@@ -1115,12 +1337,31 @@ impl StudioStore {
                 manifest.kind
             )));
         }
+        // Cross-check manifest blob entries against verified archive blobs
+        for entry in &manifest.blobs {
+            validate_sha256(&entry.sha256)?;
+            let Some(blob_data) = verified_blobs.get(&entry.sha256) else {
+                return Err(CoreError::InvalidInput(format!(
+                    "manifest declares missing blob {}",
+                    entry.sha256
+                )));
+            };
+            if (blob_data.len() as u64) != entry.byte_len {
+                return Err(CoreError::InvalidInput(format!(
+                    "manifest byte_len mismatch for blob {}",
+                    entry.sha256
+                )));
+            }
+        }
 
         let payload_raw = payload_bytes.ok_or_else(|| {
             CoreError::InvalidInput(format!("archive missing {expected_payload_name}"))
         })?;
 
-        Ok((manifest, payload_raw, verified_blobs))
+        Ok(VerifiedArchivePayload {
+            payload_bytes: payload_raw,
+            verified_blobs,
+        })
     }
 }
 
@@ -1303,7 +1544,7 @@ fn load_media_assets_by_ids(
             out.push(MediaAsset {
                 id: raw.id,
                 project_id: raw.project_id,
-                kind: crate::media::MediaKind::parse(&raw.kind_str)?,
+                kind: MediaKind::parse(&raw.kind_str)?,
                 filename: raw.filename,
                 mime_type: raw.mime_type,
                 byte_size: raw.byte_size.max(0).to_string(),
@@ -1320,14 +1561,11 @@ fn load_media_assets_by_ids(
     Ok(out)
 }
 
-#[allow(dead_code)]
-fn _assert_element_kind_imported(_: ElementKind) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::direction::UpsertCreativeDirectionRequest;
-    use crate::library::CreateElementRequest;
+    use crate::library::{CreateElementRequest, ElementKind};
     use crate::production::CreateVideoRequest;
     use crate::secrets::SecretStore;
     use tempfile::TempDir;
@@ -1451,7 +1689,7 @@ mod tests {
         assert_eq!(lib_res.imported_elements, 1);
         assert!(lib_res.imported_blobs >= 1);
 
-        // Security check: path traversal zip MUST be rejected
+        // Security check 1: path traversal zip MUST be rejected
         let mut evil_buf = Cursor::new(Vec::new());
         {
             let mut zw = ZipWriter::new(&mut evil_buf);
@@ -1466,14 +1704,16 @@ mod tests {
                 .is_err()
         );
 
-        // Security check: tampered blob hash MUST be rejected
+        // Security check 2: tampered blob hash MUST be rejected AND leave zero bytes in CAS!
+        let tampered_bytes = b"tampered attacker payload";
+        let tampered_actual_sha = hex::encode(Sha256::digest(tampered_bytes));
         let mut bad_hash_buf = Cursor::new(Vec::new());
         {
             let mut zw = ZipWriter::new(&mut bad_hash_buf);
             let fake_sha = "0".repeat(64);
             zw.start_file(format!("blobs/{fake_sha}"), SimpleFileOptions::default())
                 .unwrap();
-            zw.write_all(b"tampered bytes").unwrap();
+            zw.write_all(tampered_bytes).unwrap();
             zw.finish().unwrap();
         }
         assert!(
@@ -1481,5 +1721,18 @@ mod tests {
                 .import_rmproject_bytes(bad_hash_buf.get_ref())
                 .is_err()
         );
+        assert!(
+            !dst_store
+                .cas()
+                .blob_path(&tampered_actual_sha)
+                .unwrap()
+                .exists(),
+            "rejected archive must NOT pollute CAS on disk"
+        );
+
+        // Security check 3: disallowed MIME type (text/html XSS) MUST be rejected!
+        assert!(validate_safe_media_mime(MediaKind::Image, "text/html").is_err());
+        assert!(validate_safe_media_mime(MediaKind::Image, "image/svg+xml").is_err());
+        assert!(validate_safe_media_mime(MediaKind::Video, "video/mp4").is_ok());
     }
 }

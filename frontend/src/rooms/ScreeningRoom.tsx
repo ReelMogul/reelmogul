@@ -62,7 +62,7 @@ function triggerBase64Download(
   document.body.appendChild(a);
   a.click();
   a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  window.setTimeout(() => URL.revokeObjectURL(url), 15_000);
 }
 
 export function ScreeningRoom({
@@ -106,6 +106,8 @@ export function ScreeningRoom({
   activeProjectIdRef.current = activeProjectId;
   const selectedVideoIdRef = useRef<string | null>(selectedVideoId);
   selectedVideoIdRef.current = selectedVideoId;
+
+  const isTimelineBusy = assembling || savingMix || generatingAudio !== null;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -197,19 +199,31 @@ export function ScreeningRoom({
   loadRef.current = loadScreening;
 
   useEffect(() => {
+    setDetail(null);
+    setTakes([]);
+    setAssembly(null);
+    setSelectedVideoId(null);
+    setNotice(null);
     setError(null);
     void loadScreening(null);
-  }, [activeProjectId, refreshNonce, loadScreening]);
+  }, [activeProjectId, loadScreening]);
+
+  useEffect(() => {
+    if (refreshNonce > 0) {
+      void loadRef.current(selectedVideoIdRef.current);
+    }
+  }, [refreshNonce]);
 
   const handleSaveMix = async () => {
-    if (!assembly || !activeProject || savingMix) return;
+    if (!assembly || !activeProject || isTimelineBusy) return;
     const pid = activeProject.id;
+    const vid = assembly.video_id;
     setSavingMix(true);
     setError(null);
     setNotice(null);
     try {
       const updated = await api.updateAssembly({
-        video_id: assembly.video_id,
+        video_id: vid,
         transition_kind: transitionKind,
         transition_ms: transitionMs,
         dialogue_gain_db: dialogueDb,
@@ -218,7 +232,13 @@ export function ScreeningRoom({
         music_asset_id: assembly.music_asset_id,
         sfx_asset_id: assembly.sfx_asset_id,
       });
-      if (!mountedRef.current || activeProjectIdRef.current !== pid) return;
+      if (
+        !mountedRef.current ||
+        activeProjectIdRef.current !== pid ||
+        selectedVideoIdRef.current !== vid
+      ) {
+        return;
+      }
       setAssembly(updated);
       setNotice(
         "Saved transition & audio mix settings. Click Assemble Master Cut to render (free).",
@@ -232,8 +252,9 @@ export function ScreeningRoom({
   };
 
   const handleGenerateAudioTrack = async (modality: "music" | "sfx") => {
-    if (!detail || !activeProject || generatingAudio) return;
+    if (!detail || !activeProject || isTimelineBusy) return;
     const pid = activeProject.id;
+    const vid = detail.video.id;
     setGeneratingAudio(modality);
     setError(null);
     setNotice(null);
@@ -241,12 +262,18 @@ export function ScreeningRoom({
       const spend = await authorizeGenerationSpend(modality, 1, 5.0);
       if (!spend.authorized) return;
       const res = await api.generateVideoAudioTrack(
-        detail.video.id,
+        vid,
         modality,
         "",
         spend.confirmPaid,
       );
-      if (!mountedRef.current || activeProjectIdRef.current !== pid) return;
+      if (
+        !mountedRef.current ||
+        activeProjectIdRef.current !== pid ||
+        selectedVideoIdRef.current !== vid
+      ) {
+        return;
+      }
       setAssembly(res.assembly);
       setNotice(
         `Generated ${modality.toUpperCase()} track and attached to timeline.`,
@@ -261,8 +288,9 @@ export function ScreeningRoom({
   };
 
   const handleAssembleMaster = async () => {
-    if (!detail || !activeProject || assembling) return;
+    if (!detail || !activeProject || isTimelineBusy) return;
     const pid = activeProject.id;
+    const vid = detail.video.id;
     setAssembling(true);
     setError(null);
     setNotice(null);
@@ -270,7 +298,7 @@ export function ScreeningRoom({
       // Save any pending mix edits before compiling so the render matches sliders exactly
       if (assembly) {
         await api.updateAssembly({
-          video_id: detail.video.id,
+          video_id: vid,
           transition_kind: transitionKind,
           transition_ms: transitionMs,
           dialogue_gain_db: dialogueDb,
@@ -280,13 +308,19 @@ export function ScreeningRoom({
           sfx_asset_id: assembly.sfx_asset_id,
         });
       }
-      const res = await api.assembleVideoMaster(detail.video.id);
-      if (!mountedRef.current || activeProjectIdRef.current !== pid) return;
+      const res = await api.assembleVideoMaster(vid);
+      if (
+        !mountedRef.current ||
+        activeProjectIdRef.current !== pid ||
+        selectedVideoIdRef.current !== vid
+      ) {
+        return;
+      }
       setAssembly(res.assembly);
       setNotice(
         `Assembled unwatermarked Master MP4 "${res.asset.filename}" (${((res.asset.duration_ms ?? 0) / 1000).toFixed(1)}s, ${res.asset.width}x${res.asset.height}).`,
       );
-      await loadRef.current(selectedVideoIdRef.current ?? detail.video.id);
+      await loadRef.current(vid);
       await onProjectMutated();
     } catch (err) {
       if (!mountedRef.current || activeProjectIdRef.current !== pid) return;
@@ -393,9 +427,11 @@ export function ScreeningRoom({
           {videos.length > 0 && (
             <select
               value={selectedVideoId ?? ""}
+              disabled={isTimelineBusy}
+              aria-label="Select episode"
               onChange={(e) => void loadScreening(e.target.value)}
               data-testid="screening-video-select"
-              className="rounded-xl px-3 py-2 text-xs outline-none"
+              className="rounded-xl px-3 py-2 text-xs outline-none disabled:opacity-40"
               style={{
                 background: "var(--rm-surface)",
                 border: "1px solid var(--rm-hairline-strong)",
@@ -427,7 +463,7 @@ export function ScreeningRoom({
           </button>
           <button
             type="button"
-            disabled={!detail || detail.shots.length === 0 || assembling}
+            disabled={!detail || detail.shots.length === 0 || isTimelineBusy}
             data-testid="assemble-master-btn"
             onClick={() => void handleAssembleMaster()}
             className="flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-40"
@@ -587,6 +623,7 @@ export function ScreeningRoom({
                     <button
                       key={shot.id}
                       type="button"
+                      aria-pressed={active}
                       data-testid={`filmstrip-shot-${shot.shot_number}`}
                       onClick={() => setSelectedShotId(shot.id)}
                       className="w-40 shrink-0 rounded-xl p-2.5 text-left"
@@ -643,7 +680,7 @@ export function ScreeningRoom({
               </div>
               <button
                 type="button"
-                disabled={!assembly || savingMix}
+                disabled={!assembly || isTimelineBusy}
                 data-testid="save-mix-btn"
                 onClick={() => void handleSaveMix()}
                 className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold disabled:opacity-40"
@@ -665,6 +702,7 @@ export function ScreeningRoom({
                   <button
                     key={kind}
                     type="button"
+                    aria-pressed={active}
                     data-testid={`transition-${kind}-btn`}
                     onClick={() => setTransitionKind(kind)}
                     className="rounded-xl px-3 py-2 text-xs font-semibold capitalize"
@@ -772,7 +810,7 @@ export function ScreeningRoom({
             <div className="grid grid-cols-2 gap-2 pt-1">
               <button
                 type="button"
-                disabled={!detail || generatingAudio !== null}
+                disabled={!detail || isTimelineBusy}
                 data-testid="generate-music-btn"
                 onClick={() => void handleGenerateAudioTrack("music")}
                 className="flex items-center justify-center gap-1 rounded-xl px-3 py-2 text-xs font-medium disabled:opacity-40"
@@ -791,7 +829,7 @@ export function ScreeningRoom({
               </button>
               <button
                 type="button"
-                disabled={!detail || generatingAudio !== null}
+                disabled={!detail || isTimelineBusy}
                 data-testid="generate-sfx-btn"
                 onClick={() => void handleGenerateAudioTrack("sfx")}
                 className="flex items-center justify-center gap-1 rounded-xl px-3 py-2 text-xs font-medium disabled:opacity-40"

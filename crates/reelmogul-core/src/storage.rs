@@ -891,6 +891,7 @@ fn migrate(conn: &mut Connection) -> Result<(), CoreError> {
              );
 
              CREATE INDEX IF NOT EXISTS idx_takes_shot ON takes(shot_id, modality, take_number);
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_takes_single_winner ON takes(shot_id, modality) WHERE is_selected = 1;
              CREATE INDEX IF NOT EXISTS idx_takes_video ON takes(video_id, is_selected);
              CREATE INDEX IF NOT EXISTS idx_assemblies_video ON assemblies(video_id);
 

@@ -81,7 +81,7 @@ pub struct GeneratedTakeResult {
 }
 
 /// Validates a take modality string and returns its required `MediaKind`.
-fn expected_media_kind_for_take(modality: &str) -> Result<MediaKind, CoreError> {
+pub(crate) fn expected_media_kind_for_take(modality: &str) -> Result<MediaKind, CoreError> {
     match modality {
         "video" => Ok(MediaKind::Video),
         "speech" | "music" | "sfx" => Ok(MediaKind::Audio),
@@ -311,11 +311,11 @@ impl StudioStore {
         let mut conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let (video_id, duration_ms): (String, i64) = tx
+        let (video_id, duration_ms, is_selected): (String, i64, i64) = tx
             .query_row(
-                "SELECT video_id, duration_ms FROM takes WHERE id = ?1",
+                "SELECT video_id, duration_ms, is_selected FROM takes WHERE id = ?1",
                 params![take_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?
             .ok_or_else(|| CoreError::NotFound(format!("take {take_id}")))?;
@@ -333,12 +333,14 @@ impl StudioStore {
                 notes.trim(),
             ],
         )?;
-        mark_video_assembly_stale(
-            &tx,
-            &video_id,
-            "Take trim adjusted — re-assemble master cut (free)",
-            &now_str,
-        )?;
+        if is_selected != 0 {
+            mark_video_assembly_stale(
+                &tx,
+                &video_id,
+                "Take trim adjusted — re-assemble master cut (free)",
+                &now_str,
+            )?;
+        }
 
         let take = load_take(&tx, take_id)?;
         tx.commit()?;
@@ -388,6 +390,14 @@ impl StudioStore {
     /// Updates Screening Room transition settings, audio mix gains, and background music/SFX tracks.
     pub fn update_assembly(&self, req: UpdateAssemblyRequest) -> Result<AssemblyConfig, CoreError> {
         let transition_kind = normalize_transition_kind(&req.transition_kind)?;
+        if !req.dialogue_gain_db.is_finite()
+            || !req.music_gain_db.is_finite()
+            || !req.sfx_gain_db.is_finite()
+        {
+            return Err(CoreError::InvalidInput(
+                "audio mix dB gains must be finite numbers".to_string(),
+            ));
+        }
         let transition_ms = req.transition_ms.clamp(100, 1500);
         let dialogue_gain_db = req.dialogue_gain_db.clamp(-40.0, 12.0);
         let music_gain_db = req.music_gain_db.clamp(-40.0, 12.0);
@@ -442,7 +452,7 @@ impl StudioStore {
                 id, video_id, transition_kind, transition_ms,
                 dialogue_gain_db, music_gain_db, sfx_gain_db,
                 music_asset_id, sfx_asset_id, is_stale, stale_reason, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, 'Mix or transition updated — re-assemble master cut (free)', ?10)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, NULL, ?10)
              ON CONFLICT(video_id) DO UPDATE SET
                 transition_kind = excluded.transition_kind,
                 transition_ms = excluded.transition_ms,
@@ -599,7 +609,6 @@ impl StudioStore {
         };
 
         let detail = self.get_video_detail(video_id)?;
-        let current_asm = self.get_or_create_assembly(video_id)?;
         let eff =
             self.get_effective_direction(&detail.video.project_id, Some(video_id), None, None)?;
 
@@ -654,24 +663,45 @@ impl StudioStore {
             )
         })?;
 
-        let updated = self.update_assembly(UpdateAssemblyRequest {
-            video_id: video_id.to_string(),
-            transition_kind: current_asm.transition_kind,
-            transition_ms: current_asm.transition_ms,
-            dialogue_gain_db: current_asm.dialogue_gain_db,
-            music_gain_db: current_asm.music_gain_db,
-            sfx_gain_db: current_asm.sfx_gain_db,
-            music_asset_id: if modality == "music" {
-                Some(asset.id.clone())
+        // Targeted atomic column update after async job completes so concurrent
+        // mix slider saves or parallel music/SFX generations are never clobbered.
+        let now_ms = unix_millis();
+        let now_str = now_ms.to_string();
+        let updated = {
+            let mut conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let asm_id = next_id(&tx, "asm", now_ms)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO assemblies (id, video_id, updated_at_ms) VALUES (?1, ?2, ?3)",
+                params![asm_id, video_id, now_str],
+            )?;
+            if modality == "music" {
+                tx.execute(
+                    "UPDATE assemblies
+                     SET music_asset_id = ?2,
+                         is_stale = CASE WHEN master_asset_id IS NOT NULL THEN 1 ELSE 0 END,
+                         stale_reason = CASE WHEN master_asset_id IS NOT NULL
+                             THEN 'Music track updated — re-assemble master cut (free)' ELSE NULL END,
+                         updated_at_ms = ?3
+                     WHERE video_id = ?1",
+                    params![video_id, asset.id, now_str],
+                )?;
             } else {
-                current_asm.music_asset_id
-            },
-            sfx_asset_id: if modality == "sfx" {
-                Some(asset.id.clone())
-            } else {
-                current_asm.sfx_asset_id
-            },
-        })?;
+                tx.execute(
+                    "UPDATE assemblies
+                     SET sfx_asset_id = ?2,
+                         is_stale = CASE WHEN master_asset_id IS NOT NULL THEN 1 ELSE 0 END,
+                         stale_reason = CASE WHEN master_asset_id IS NOT NULL
+                             THEN 'SFX track updated — re-assemble master cut (free)' ELSE NULL END,
+                         updated_at_ms = ?3
+                     WHERE video_id = ?1",
+                    params![video_id, asset.id, now_str],
+                )?;
+            }
+            let cfg = load_assembly(&tx, video_id)?;
+            tx.commit()?;
+            cfg
+        };
 
         Ok((updated, job_result))
     }
