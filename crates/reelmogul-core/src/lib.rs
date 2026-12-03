@@ -15,6 +15,7 @@ pub mod library;
 pub mod media;
 pub mod project;
 pub mod providers;
+pub mod secrets;
 pub mod storage;
 
 pub use cas::{
@@ -24,6 +25,13 @@ pub use cas::{
 pub use error::CoreError;
 pub use media::{MediaKind, MediaProbe};
 pub use project::{MediaAsset, PingInfo, Project, StudioSettings};
+pub use providers::{
+    GeneratedOutput, GenerationRequest, Modality, ProviderCapabilities, ProviderModelInfo,
+    ProviderTestResult, ReferenceImageInput, default_model_for, estimate_generation_cost_cents,
+    execute_generation, provider_catalog, test_provider_connection, validate_provider_id,
+    wrap_pcm_s16le_to_wav,
+};
+pub use secrets::{SECRETS_FILE_ENV, SecretStatus, SecretStore};
 pub use storage::{DATA_DIR_ENV, StudioStore};
 
 /// Returns the crate version string.

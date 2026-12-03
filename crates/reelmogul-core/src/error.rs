@@ -28,6 +28,14 @@ pub enum CoreError {
     #[error("media tool error: {0}")]
     MediaTool(String),
 
+    /// External AI provider API error or configuration issue.
+    #[error("provider error: {0}")]
+    Provider(String),
+
+    /// Budget cap prevented a paid generation job or batch.
+    #[error("budget exceeded: {0}")]
+    BudgetExceeded(String),
+
     /// Filesystem I/O failure while creating or accessing the studio storage root.
     #[error("storage I/O error: {0}")]
     Io(#[from] std::io::Error),
