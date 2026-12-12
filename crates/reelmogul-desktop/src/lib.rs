@@ -69,7 +69,7 @@ pub fn run() {
 mod tests {
     use serde_json::json;
     use tauri::ipc::{CallbackFn, InvokeBody};
-    use tauri::test::{INVOKE_KEY, get_ipc_response, mock_builder};
+    use tauri::test::{INVOKE_KEY, get_ipc_response, mock_builder, mock_context, noop_assets};
     use tauri::webview::InvokeRequest;
 
     use super::*;
@@ -87,7 +87,10 @@ mod tests {
                 connection: expected.clone(),
             })
             .invoke_handler(tauri::generate_handler![bootstrap_connection])
-            .build(tauri::generate_context!())
+            // `mock_context` rather than a second `generate_context!()`: on macOS the
+            // macro embeds an `_EMBED_INFO_PLIST` symbol, so expanding it twice in one
+            // crate (here and in `run`) fails to compile.
+            .build(mock_context(noop_assets()))
             .expect("build mock app");
 
         let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
