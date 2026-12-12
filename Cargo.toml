@@ -27,12 +27,12 @@ sha2 = "0.11"
 specta = { version = "=2.0.0-rc.28", features = ["derive", "function"] }
 specta-serde = "0.0.15"
 specta-typescript = "0.0.15"
-# Pinned to 2.12.x while tauri-plugin-wdio-webdriver 1.5.x depends on gtk 0.18
-# (tauri 2.13.0 bumped gtk to 0.19).
-tauri = { version = "~2.12", default-features = true }
-tauri-build = "2.7"
-tauri-plugin-wdio = "1.5"
-tauri-plugin-wdio-webdriver = "1.5"
+tauri = { version = "2", default-features = true }
+tauri-build = "2"
+# Test-only (Tier 3). The 2.0 prerelease line is required for tauri >= 2.13
+# (gtk 0.19 / glib 0.22); the caret range floats onto 2.0 stable when released.
+tauri-plugin-wdio = "2.0.0-next.1"
+tauri-plugin-wdio-webdriver = "2.0.0-next.1"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "io-util", "fs"] }
