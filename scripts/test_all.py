@@ -49,6 +49,9 @@ def main() -> int:
 
     # Tier 2: Playwright Headless Chromium + real reelmogul-server
     print("\n=== Tier 2: Playwright Headless Chromium E2E ===", flush=True)
+    # Each Playwright release expects its own Chromium build; fetch it if a
+    # dependency refresh moved Playwright forward (no-op when already present).
+    run([NPX, "playwright", "install", "chromium"], cwd=FRONTEND_DIR)
     run([NPM, "run", "test:e2e:browser"], cwd=FRONTEND_DIR)
 
     # Build isolated Tier 3 frontend (dist-wdio/) and Tauri binary (target/tier3/)
