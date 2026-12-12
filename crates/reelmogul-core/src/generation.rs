@@ -143,6 +143,7 @@ pub struct CostEstimate {
 /// Parameters accepted when submitting a new generation job.
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 pub struct SubmitJobRequest {
     #[serde(default)]
     pub project_id: Option<String>,

@@ -87,6 +87,7 @@ pub struct CreativeDirection {
 /// Request payload to create or update a Creative Direction layer.
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 pub struct UpsertCreativeDirectionRequest {
     pub project_id: String,
     pub scope_kind: DirectionScope,
@@ -141,6 +142,7 @@ pub struct ProjectBible {
 /// Request payload to save a Project Bible.
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 pub struct UpsertProjectBibleRequest {
     pub project_id: String,
     #[serde(default)]

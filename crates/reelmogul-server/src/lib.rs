@@ -57,6 +57,7 @@ struct AppServerState {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CreateProjectArgs {
     name: String,
     #[serde(default)]
@@ -64,12 +65,14 @@ struct CreateProjectArgs {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UpdateSettingsArgs {
     settings: StudioSettings,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct ImportMediaFileArgs {
     path: String,
     #[serde(default)]
@@ -78,6 +81,7 @@ struct ImportMediaFileArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct ImportMediaBase64Args {
     filename: String,
     data_base64: String,
@@ -87,6 +91,7 @@ struct ImportMediaBase64Args {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct CreateDemoVideoArgs {
     #[serde(default)]
     project_id: Option<String>,
@@ -96,6 +101,7 @@ struct CreateDemoVideoArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct ListMediaAssetsArgs {
     #[serde(default)]
     project_id: Option<String>,
@@ -103,6 +109,7 @@ struct ListMediaAssetsArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct SetProviderSecretArgs {
     provider_id: String,
     api_key: String,
@@ -110,12 +117,14 @@ struct SetProviderSecretArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct ProviderIdArgs {
     provider_id: String,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct UpdateProviderConfigArgs {
     provider_id: String,
     base_url: String,
@@ -124,6 +133,7 @@ struct UpdateProviderConfigArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct UpdateModalityRouteArgs {
     modality: Modality,
     provider_id: String,
@@ -132,6 +142,7 @@ struct UpdateModalityRouteArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct TestProviderArgs {
     provider_id: String,
     #[serde(default)]
@@ -140,12 +151,14 @@ struct TestProviderArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct UpdateBudgetLimitArgs {
     limit_cents: u32,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct EstimateJobCostArgs {
     modality: Modality,
     #[serde(default = "default_item_count")]
@@ -166,6 +179,7 @@ fn default_duration_secs() -> f32 {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct ListJobsArgs {
     #[serde(default)]
     project_id: Option<String>,
@@ -179,6 +193,7 @@ fn default_jobs_limit() -> u32 {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct RetryJobArgs {
     job_id: String,
     #[serde(default)]
@@ -187,12 +202,14 @@ struct RetryJobArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct JobIdArgs {
     job_id: String,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct ListElementsArgs {
     #[serde(default)]
     project_id: Option<String>,
@@ -208,6 +225,7 @@ fn default_true() -> bool {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct GetElementArgs {
     element_id: String,
     #[serde(default)]
@@ -216,6 +234,7 @@ struct GetElementArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct SetElementLifecycleArgs {
     element_id: String,
     lifecycle: ElementLifecycle,
@@ -223,6 +242,7 @@ struct SetElementLifecycleArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct AddElementAssetArgs {
     element_id: String,
     asset_id: String,
@@ -234,6 +254,7 @@ struct AddElementAssetArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct SetElementCoverArgs {
     element_id: String,
     element_asset_id: String,
@@ -241,6 +262,7 @@ struct SetElementCoverArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct CreateCollectionArgs {
     #[serde(default)]
     project_id: Option<String>,
@@ -251,6 +273,7 @@ struct CreateCollectionArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct ListCollectionsArgs {
     #[serde(default)]
     project_id: Option<String>,
@@ -260,6 +283,7 @@ struct ListCollectionsArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct CollectionItemArgs {
     collection_id: String,
     item_type: String,
@@ -268,6 +292,7 @@ struct CollectionItemArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct ProjectAttachmentArgs {
     project_id: String,
     target_type: String,
@@ -276,12 +301,14 @@ struct ProjectAttachmentArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct ProjectIdOnlyArgs {
     project_id: String,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct GetCreativeDirectionArgs {
     project_id: String,
     scope_kind: DirectionScope,
@@ -290,6 +317,7 @@ struct GetCreativeDirectionArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct GetEffectiveDirectionArgs {
     project_id: String,
     #[serde(default)]
@@ -302,12 +330,14 @@ struct GetEffectiveDirectionArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct VideoIdOnlyArgs {
     video_id: String,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct UpdateVideoScriptArgs {
     video_id: String,
     #[serde(default)]
@@ -319,6 +349,7 @@ struct UpdateVideoScriptArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct AnalyzeVideoScriptArgs {
     video_id: String,
     #[serde(default = "default_true")]
@@ -327,6 +358,7 @@ struct AnalyzeVideoScriptArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct CreateShotArgs {
     scene_id: String,
     title: String,
@@ -342,6 +374,7 @@ fn default_shot_dur() -> u32 {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct SetShotStillArgs {
     shot_id: String,
     asset_id: String,
@@ -349,6 +382,7 @@ struct SetShotStillArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct GenerateShotStillArgs {
     shot_id: String,
     #[serde(default)]
@@ -357,18 +391,21 @@ struct GenerateShotStillArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct ShotIdOnlyArgs {
     shot_id: String,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct TakeIdOnlyArgs {
     take_id: String,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct CreateTakeArgs {
     shot_id: String,
     modality: String,
@@ -381,6 +418,7 @@ struct CreateTakeArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct UpdateTakeTrimArgs {
     take_id: String,
     trim_in_ms: u32,
@@ -392,6 +430,7 @@ struct UpdateTakeTrimArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct GenerateShotTakeArgs {
     shot_id: String,
     modality: String,
@@ -401,6 +440,7 @@ struct GenerateShotTakeArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct GenerateVideoAudioArgs {
     video_id: String,
     modality: String,
@@ -412,6 +452,7 @@ struct GenerateVideoAudioArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct ProposeDirectorArgs {
     project_id: String,
     #[serde(default)]
@@ -423,6 +464,7 @@ struct ProposeDirectorArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct ApplyDirectorArgs {
     project_id: String,
     changes: Vec<ProposedChange>,
@@ -430,12 +472,14 @@ struct ApplyDirectorArgs {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct ImportArchiveBase64Args {
     data_base64: String,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct ExportLibraryArgs {
     #[serde(default)]
     element_ids: Vec<String>,
@@ -1847,5 +1891,17 @@ mod tests {
             committed, generated,
             "frontend/src/api/types.ts is out of date; run REELMOGUL_UPDATE_BINDINGS=1 cargo test -p reelmogul-server typescript_api_types_are_up_to_date"
         );
+    }
+
+    #[test]
+    fn api_args_reject_unknown_fields() {
+        let ok = serde_json::json!({ "name": "Frontier Station" });
+        assert!(serde_json::from_value::<CreateProjectArgs>(ok).is_ok());
+
+        let extra = serde_json::json!({ "name": "Frontier Station", "isAdmin": true });
+        let err = serde_json::from_value::<CreateProjectArgs>(extra)
+            .err()
+            .expect("unknown field must be rejected");
+        assert!(err.to_string().contains("unknown field"));
     }
 }
