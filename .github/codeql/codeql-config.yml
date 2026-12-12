@@ -1,0 +1,11 @@
+name: ReelMogul CodeQL config
+
+query-filters:
+  # rust/unsafe-deserialization flags every `serde_json::from_value::<T>(args)`
+  # in the local API dispatcher (crates/reelmogul-server). Those calls
+  # deserialize a size-limited, token-authenticated request body into plain
+  # typed structs marked `#[serde(deny_unknown_fields)]`, with no polymorphic
+  # (typetag-style) deserialization, so the rule only produces false positives
+  # here and would fire again for every new API command.
+  - exclude:
+      id: rust/unsafe-deserialization
