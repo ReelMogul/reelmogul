@@ -126,6 +126,7 @@ pub struct ProductionGuide {
 /// Request payload for creating a new Video / Episode inside a Project.
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 pub struct CreateVideoRequest {
     pub project_id: String,
     pub title: String,
@@ -138,6 +139,7 @@ pub struct CreateVideoRequest {
 /// Request payload for updating a Shot's camera, timing, dialogue, or linked references.
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 pub struct UpdateShotRequest {
     pub shot_id: String,
     pub title: String,

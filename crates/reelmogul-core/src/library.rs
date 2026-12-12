@@ -196,6 +196,7 @@ pub struct ProjectAttachment {
 /// Request payload for creating a new typed Library element.
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 pub struct CreateElementRequest {
     #[serde(default)]
     pub project_id: Option<String>,
@@ -212,6 +213,7 @@ pub struct CreateElementRequest {
 /// Request payload for updating a Library element (auto-forks `v(N+1)` if locked).
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 pub struct UpdateElementRequest {
     pub element_id: String,
     pub name: String,

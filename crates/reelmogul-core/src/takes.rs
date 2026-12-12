@@ -62,6 +62,7 @@ pub struct AssemblyConfig {
 
 /// Request to update a Video's Screening Room assembly settings and audio mix.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, specta::Type)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateAssemblyRequest {
     pub video_id: String,
     pub transition_kind: String,
