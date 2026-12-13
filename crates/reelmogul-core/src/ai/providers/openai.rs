@@ -241,7 +241,8 @@ fn today_iso() -> String {
 /// `shutdown_date` may be an ISO date/datetime string or a unix timestamp.
 fn shutdown_date_of(entry: &Value) -> Option<String> {
     match entry.get("shutdown_date")? {
-        Value::String(s) if s.len() >= 10 => Some(s[..10].to_string()),
+        // Char-based: a byte slice would panic on untrusted multibyte input.
+        Value::String(s) if s.chars().count() >= 10 => Some(s.chars().take(10).collect()),
         Value::Number(n) => n.as_i64().map(iso_date_from_unix),
         _ => None,
     }
@@ -388,6 +389,8 @@ fn text_body(spec: &ModelSpec, req: &TextRequest) -> Value {
     let mut body = json!({
         "model": spec.model_id,
         "input": [{"role": "user", "content": content}],
+        // Do not retain prompts/outputs server-side; nothing reads them back.
+        "store": false,
     });
     if let Some(sys) = req.system.as_deref().filter(|s| !s.trim().is_empty()) {
         body["instructions"] = json!(sys);
@@ -543,7 +546,9 @@ fn image_prompt(req: &ImageRequest) -> String {
     }
     if !req.references.is_empty() {
         prompt.push('\n');
-        prompt.push_str(&reference_legend(&req.references, 1));
+        // Describe only the references actually sent (see `image_body`).
+        let sent = req.references.len().min(IMAGE_MAX_REFS as usize);
+        prompt.push_str(&reference_legend(&req.references[..sent], 1));
     }
     prompt
 }
@@ -831,6 +836,7 @@ mod tests {
         let b = r.json();
         assert_eq!(b["model"], "gpt-6.2-sol");
         assert_eq!(b["instructions"], "You are a script supervisor.");
+        assert_eq!(b["store"], false);
         assert_eq!(b["max_output_tokens"], 500);
         assert_eq!(b["input"][0]["role"], "user");
         let content = &b["input"][0]["content"];
@@ -1136,6 +1142,15 @@ mod tests {
             Some("2026-12-12")
         );
         assert_eq!(shutdown_date_of(&json!({"shutdown_date": null})), None);
+        // Multibyte input must not panic on a byte boundary.
+        assert_eq!(
+            shutdown_date_of(&json!({"shutdown_date": "2027-01-0\u{e9}T00"})).as_deref(),
+            Some("2027-01-0\u{e9}")
+        );
+        assert_eq!(
+            shutdown_date_of(&json!({"shutdown_date": "\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}"})),
+            None
+        );
         assert_eq!(
             lifecycle_for_shutdown("2026-12-11", "2026-12-12"),
             Lifecycle::Retired

@@ -48,26 +48,62 @@ impl RawResponse {
     }
 }
 
+/// Largest successful body accepted from a provider (inline base64 video can
+/// be large; anything bigger is refused rather than buffered).
+pub const MAX_BODY_BYTES: usize = 768 * 1024 * 1024;
+/// Largest error body read; the rest is discarded.
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
 /// Sends `req`, returning the body on 2xx and a classified failure otherwise.
-/// The provider error message is redacted with `ctx` before it is surfaced.
+/// Bodies are read incrementally with a hard cap so a hostile or broken
+/// upstream can't exhaust memory. The provider error message is redacted
+/// with `ctx` before it is surfaced.
 pub async fn send(
     ctx: &ProviderCtx,
     req: reqwest::RequestBuilder,
 ) -> Result<RawResponse, CoreError> {
-    let resp = req.send().await.map_err(|e| network_failure(ctx, &e))?;
+    let mut resp = req.send().await.map_err(|e| network_failure(ctx, &e))?;
     let status = resp.status().as_u16();
+    let ok = (200..300).contains(&status);
+    let limit = if ok {
+        MAX_BODY_BYTES
+    } else {
+        MAX_ERROR_BODY_BYTES
+    };
     let content_type = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| network_failure(ctx, &e))?
-        .to_vec();
-    if (200..300).contains(&status) {
+    if ok
+        && let Some(len) = resp.content_length()
+        && len > limit as u64
+    {
+        return Err(ProviderFailure::new(
+            ProviderFailureKind::Upstream,
+            format!("provider response too large ({len} bytes)"),
+        )
+        .into());
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| network_failure(ctx, &e))? {
+        if bytes.len() + chunk.len() > limit {
+            if !ok {
+                // Enough of an error body to explain it; ignore the rest.
+                let room = limit - bytes.len();
+                bytes.extend_from_slice(&chunk[..room]);
+                break;
+            }
+            return Err(ProviderFailure::new(
+                ProviderFailureKind::Upstream,
+                format!("provider response exceeded {limit} bytes"),
+            )
+            .into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if ok {
         return Ok(RawResponse {
             status,
             content_type,

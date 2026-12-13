@@ -163,8 +163,17 @@ fn is_cloud_model(name: &str) -> bool {
 }
 
 fn is_loopback(base_url: &str) -> bool {
-    let rest = base_url.split_once("://").map_or(base_url, |(_, r)| r);
-    rest.starts_with("127.") || rest.starts_with("localhost") || rest.starts_with("[::1]")
+    let Ok(url) = reqwest::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    if let Some(host) = url.domain() {
+        return host.eq_ignore_ascii_case("localhost");
+    }
+    // IP literal: parse the bracket-free form (`host_str` keeps IPv6 brackets).
+    url.host_str()
+        .map(|h| h.trim_start_matches('[').trim_end_matches(']'))
+        .and_then(|h| h.parse::<std::net::IpAddr>().ok())
+        .is_some_and(|ip| ip.is_loopback())
 }
 
 /// Validates an Ollama model tag before it is sent anywhere.
@@ -173,7 +182,8 @@ fn validate_model_name(name: &str) -> Result<(), CoreError> {
         && name.len() <= 128
         && name
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-'));
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-'))
+        && !name.split('/').any(|seg| seg == "." || seg == "..");
     if ok {
         Ok(())
     } else {
@@ -688,6 +698,33 @@ fn build_wav(fmt: &[u8], data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Bytes of silence for the pause between lines, from an untrusted `fmt`
+/// chunk. Only plain PCM with sane parameters is accepted, and the gap is
+/// capped at one second of audio, so a hostile header cannot force a huge
+/// allocation.
+fn gap_bytes(fmt: &[u8]) -> Result<usize, CoreError> {
+    let bad = || upstream("Ollama speech returned a WAV header with unsupported parameters");
+    if fmt.len() < 16 {
+        return Err(bad());
+    }
+    let u16_at = |i: usize| u16::from_le_bytes([fmt[i], fmt[i + 1]]);
+    let format = u16_at(0);
+    let channels = u16_at(2);
+    let rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
+    let bits = u16_at(14);
+    if format != 1
+        || !(1..=8).contains(&channels)
+        || !(8_000..=192_000).contains(&rate)
+        || !matches!(bits, 8 | 16 | 24 | 32)
+    {
+        return Err(bad());
+    }
+    let align = usize::from(channels) * usize::from(bits / 8);
+    let one_second = (rate as usize).checked_mul(align).ok_or_else(bad)?;
+    let frames = (f64::from(rate) * LINE_GAP_S) as usize;
+    Ok(frames.saturating_mul(align).min(one_second))
+}
+
 /// Joins WAV segments (same format) with a short pause between them.
 fn concat_wavs(segments: &[Vec<u8>]) -> Result<Vec<u8>, CoreError> {
     if segments.len() == 1 {
@@ -707,11 +744,9 @@ fn concat_wavs(segments: &[Vec<u8>]) -> Result<Vec<u8>, CoreError> {
             }
             Some(_) => {}
         }
-        if i > 0 && fmt.len() >= 14 {
-            let rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
-            let align = usize::from(u16::from_le_bytes([fmt[12], fmt[13]]).max(1));
-            let frames = (f64::from(rate) * LINE_GAP_S) as usize;
-            data.resize(data.len() + frames * align, 0);
+        if i > 0 {
+            let gap = gap_bytes(fmt)?;
+            data.resize(data.len().saturating_add(gap), 0);
         }
         data.extend_from_slice(pcm);
     }
@@ -878,6 +913,8 @@ pub async fn pull(
 
     let mut state = PullState::default();
     let mut buf: Vec<u8> = Vec::new();
+    /// Longest progress line accepted; protects against a stream without newlines.
+    const MAX_PENDING_LINE: usize = 1 << 20;
     let mut handle_line = |raw: &[u8], state: &mut PullState| -> Result<(), CoreError> {
         let text = String::from_utf8_lossy(raw);
         let text = text.trim();
@@ -905,6 +942,12 @@ pub async fn pull(
         while let Some(nl) = buf.iter().position(|b| *b == b'\n') {
             let line: Vec<u8> = buf.drain(..=nl).collect();
             handle_line(&line, &mut state)?;
+        }
+        if buf.len() > MAX_PENDING_LINE {
+            return Err(upstream(format!(
+                "Ollama sent a progress line longer than {} KiB while downloading {model}.",
+                MAX_PENDING_LINE / 1024
+            )));
         }
     }
     handle_line(&buf, &mut state)?;
@@ -978,6 +1021,20 @@ mod tests {
         assert!(validate_model_name("x; rm -rf /").is_err());
         assert!(validate_model_name("../../etc?x=1").is_err());
         assert!(validate_model_name(&"a".repeat(129)).is_err());
+        assert!(validate_model_name(".").is_err());
+        assert!(validate_model_name("..").is_err());
+        assert!(validate_model_name("org/../x").is_err());
+    }
+
+    #[test]
+    fn loopback_detection_parses_the_host() {
+        assert!(is_loopback("http://127.0.0.1:11434"));
+        assert!(is_loopback("http://localhost:11434/"));
+        assert!(is_loopback("http://[::1]:11434"));
+        assert!(!is_loopback("http://localhost.evil.com:11434"));
+        assert!(!is_loopback("http://127.0.0.1.nip.io"));
+        assert!(!is_loopback("http://10.0.0.5:11434"));
+        assert!(!is_loopback("not a url"));
     }
 
     #[test]
@@ -1026,6 +1083,34 @@ mod tests {
         assert_eq!(&data[..4], &[1, 0, 2, 0]);
         assert_eq!(&data[data.len() - 2..], &[3, 0]);
         assert!(concat_wavs(&[wav(&[1]), b"not a wav".to_vec()]).is_err());
+    }
+
+    #[test]
+    fn rejects_hostile_wav_headers_instead_of_allocating() {
+        let hostile = |format: u16, channels: u16, rate: u32, bits: u16| {
+            let mut fmt = Vec::new();
+            fmt.extend_from_slice(&format.to_le_bytes());
+            fmt.extend_from_slice(&channels.to_le_bytes());
+            fmt.extend_from_slice(&rate.to_le_bytes());
+            fmt.extend_from_slice(&u32::MAX.to_le_bytes());
+            fmt.extend_from_slice(&u16::MAX.to_le_bytes()); // block align
+            fmt.extend_from_slice(&bits.to_le_bytes());
+            build_wav(&fmt, &[0, 0])
+        };
+        for seg in [
+            hostile(1, 1, u32::MAX, 16),
+            hostile(1, u16::MAX, 24_000, 16),
+            hostile(1, 1, 24_000, 12),
+            hostile(3, 1, 24_000, 32),
+            hostile(1, 1, 100, 16),
+        ] {
+            assert!(concat_wavs(&[seg.clone(), seg]).is_err());
+        }
+        // Max sane parameters: gap stays bounded (0.3 s of 192 kHz 8ch 32-bit).
+        let big = hostile(1, 8, 192_000, 32);
+        let joined = concat_wavs(&[big.clone(), big]).unwrap();
+        let (_, data) = wav_parts(&joined).unwrap();
+        assert_eq!(data.len(), 4 + (192_000.0 * LINE_GAP_S) as usize * 32);
     }
 
     #[test]

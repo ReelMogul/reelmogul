@@ -354,7 +354,15 @@ impl ProviderFailure {
     /// Classifies an HTTP error status + provider message.
     pub fn from_http(status: u16, provider_message: &str) -> Self {
         let lower = provider_message.to_ascii_lowercase();
-        let kind = if lower.contains("verif") && lower.contains("organization") {
+        // Server-side and rate-limit statuses are classified by status alone:
+        // a 5xx saying "insufficient capacity" is an outage, not billing.
+        let kind = if matches!(status, 408 | 429 | 500..=599) {
+            if status == 429 {
+                ProviderFailureKind::RateLimit
+            } else {
+                ProviderFailureKind::Upstream
+            }
+        } else if lower.contains("verif") && lower.contains("organization") {
             ProviderFailureKind::Verification
         } else if lower.contains("billing")
             || lower.contains("quota")

@@ -292,7 +292,6 @@ pub fn catalog() -> Vec<ModelSpec> {
                 C::VideoImage,
                 C::VideoFirstLast,
                 C::VideoReference,
-                C::VideoExtend,
                 C::VideoNativeAudio,
                 C::VideoLipSync,
             ],
@@ -375,6 +374,7 @@ fn safe_id(id: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         && !id.contains("..")
+        && id != "."
 }
 
 /// Google answers a bad key with `400 INVALID_ARGUMENT "API key not valid"`,
@@ -468,8 +468,9 @@ fn interaction_failure(ctx: &ProviderCtx, resp: &Value) -> ProviderFailure {
         .collect();
     let probe = format!("{} {}", codes.join(" "), messages.join(" ")).to_ascii_lowercase();
     // Reuse the shared keyword rules (billing, safety, verification) first.
-    let keyword = ProviderFailure::from_http(500, &probe).kind;
-    let kind = if keyword != ProviderFailureKind::Upstream {
+    // A 4xx status is keyword-classified; `BadRequest` means nothing matched.
+    let keyword = ProviderFailure::from_http(400, &probe).kind;
+    let kind = if keyword != ProviderFailureKind::BadRequest {
         keyword
     } else if probe.contains("permission") || probe.contains("unauthenticated") {
         ProviderFailureKind::Auth
@@ -503,11 +504,18 @@ enum Progress {
     Failed(ProviderFailure),
 }
 
-fn progress_of(ctx: &ProviderCtx, resp: &Value) -> Progress {
+/// `kind` is the expected output item type ("text", "image", "video", …).
+fn progress_of(ctx: &ProviderCtx, resp: &Value, kind: &str) -> Progress {
     match status_of(resp) {
         "completed" => Progress::Completed,
         // No status (some sync responses) but output present: treat as done.
-        "" if resp.get("steps").is_some() => Progress::Completed,
+        // A background video job with steps but no video item yet is still
+        // running, not a completed job missing its output.
+        "" if resp.get("steps").is_some()
+            && (kind != "video" || last_output(resp, kind).is_some()) =>
+        {
+            Progress::Completed
+        }
         "in_progress" | "" => Progress::Running,
         "requires_action" | "requires_continuation" => Progress::Failed(ProviderFailure::new(
             ProviderFailureKind::BadRequest,
@@ -679,7 +687,7 @@ pub async fn text(
         });
     }
     let resp = create_interaction(ctx, &body).await?;
-    if let Progress::Failed(f) = progress_of(ctx, &resp) {
+    if let Progress::Failed(f) = progress_of(ctx, &resp, "text") {
         return Err(f.into());
     }
     let text = last_text(&resp).ok_or_else(|| upstream("Google response had no text output"))?;
@@ -758,7 +766,7 @@ pub async fn image(
         "store": false,
     });
     let resp = create_interaction(ctx, &body).await?;
-    if let Progress::Failed(f) = progress_of(ctx, &resp) {
+    if let Progress::Failed(f) = progress_of(ctx, &resp, "image") {
         return Err(f.into());
     }
     let item = last_output(&resp, "image")
@@ -892,13 +900,25 @@ async fn submission(
     resp: &Value,
 ) -> Result<Submission, CoreError> {
     let id = resp.get("id").and_then(Value::as_str).unwrap_or("");
-    match progress_of(ctx, resp) {
+    match progress_of(ctx, resp, kind) {
         Progress::Failed(f) => Err(f.into()),
-        Progress::Completed => match extract_media(ctx, resp, kind, model).await? {
-            Some(out) => Ok(Submission::Done(out)),
+        Progress::Completed => match extract_media(ctx, resp, kind, model).await {
+            Ok(Some(out)) => Ok(Submission::Done(out)),
             // Output is a file still processing: poll it later.
-            None if safe_id(id) => Ok(Submission::Pending(job(model, id, kind))),
-            None => Err(upstream("Google output is still processing but has no id")),
+            Ok(None) if safe_id(id) => Ok(Submission::Pending(job(model, id, kind))),
+            Ok(None) => Err(upstream("Google output is still processing but has no id")),
+            // The work is done and paid for; a transient download failure must
+            // not orphan it. Hand it to the poller, which re-reads and fetches.
+            // Only video interactions are stored (`store: true`) and so can be
+            // re-read; synchronous audio runs with `store: false`.
+            Err(e)
+                if kind == "video"
+                    && safe_id(id)
+                    && failure_kind_of(&e.to_string()).is_some_and(|k| k.retryable()) =>
+            {
+                Ok(Submission::Pending(job(model, id, kind)))
+            }
+            Err(e) => Err(e),
         },
         Progress::Running if safe_id(id) => Ok(Submission::Pending(job(model, id, kind))),
         Progress::Running => Err(upstream(
@@ -930,7 +950,7 @@ pub async fn poll(ctx: &ProviderCtx, job: &RemoteJob) -> Result<PollResult, Core
         AUDIO_RETRY
     };
     let resp = get_interaction(ctx, &job.remote_id).await?;
-    match progress_of(ctx, &resp) {
+    match progress_of(ctx, &resp, kind) {
         Progress::Running => Ok(PollResult::Pending {
             progress: None,
             retry_after,
@@ -1105,16 +1125,21 @@ async fn fetch_file(
     Ok(Some((bytes, mime)))
 }
 
-/// Redirect targets allowed for a keyless media download: https Google hosts.
+/// Redirect targets allowed for a keyless media download: https on port 443
+/// to Google's storage hosts only (`storage.googleapis.com`,
+/// `*.googleusercontent.com`), with no credentials in the URL.
 fn redirect_target(location: &str) -> Result<reqwest::Url, CoreError> {
     let url = reqwest::Url::parse(location.trim())
         .map_err(|_| upstream("Google download redirect had an invalid Location"))?;
-    let host = url.host_str().unwrap_or("").to_ascii_lowercase();
-    let google = host == "googleapis.com"
-        || host.ends_with(".googleapis.com")
-        || host == "googleusercontent.com"
-        || host.ends_with(".googleusercontent.com");
-    if url.scheme() != "https" || !google {
+    // `domain()` is `None` for IP literals.
+    let host = url.domain().unwrap_or("").to_ascii_lowercase();
+    let google = host == "storage.googleapis.com" || host.ends_with(".googleusercontent.com");
+    if url.scheme() != "https"
+        || url.port_or_known_default() != Some(443)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !google
+    {
         return Err(upstream(format!(
             "refusing Google download redirect to untrusted host: {host}"
         )));
@@ -1173,11 +1198,13 @@ async fn download(ctx: &ProviderCtx, key: &str, url: &str) -> Result<Vec<u8>, Co
 // ---------------------------------------------------------------------------
 
 /// Wraps raw 16-bit little-endian PCM in a WAV (RIFF) header.
+/// Untrusted `channels` / `sample_rate` are clamped to sane ranges.
 fn pcm_to_wav(pcm: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {
-    let channels = channels.max(1);
+    let channels = channels.clamp(1, 8);
+    let sample_rate = sample_rate.clamp(8_000, 192_000);
     let bits: u16 = 16;
-    let block_align = channels * bits / 8;
-    let byte_rate = sample_rate * u32::from(block_align);
+    let block_align = channels.saturating_mul(bits / 8);
+    let byte_rate = sample_rate.saturating_mul(u32::from(block_align));
     let data_len = u32::try_from(pcm.len()).unwrap_or(u32::MAX);
     let mut out = Vec::with_capacity(44 + pcm.len());
     out.extend_from_slice(b"RIFF");
@@ -1990,6 +2017,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn video_completed_but_transient_download_failure_stays_pending() {
+        let done = interaction(
+            "int_done",
+            "completed",
+            json!([{"type": "video", "mime_type": "video/mp4", "uri": "files/vid9"}]),
+        );
+        let mock = MockProvider::start(vec![
+            MockRoute::json("POST", "/v1beta/interactions", 200, done.clone()),
+            MockRoute::json("GET", "/v1beta/interactions/int_done", 200, done),
+            MockRoute::json(
+                "GET",
+                "/v1beta/files/vid9",
+                503,
+                json!({"error": {"message": "backend unavailable"}}),
+            )
+            .times(1),
+            MockRoute::json(
+                "GET",
+                "/v1beta/files/vid9",
+                200,
+                json!({"name": "files/vid9", "state": "ACTIVE", "mimeType": "video/mp4"}),
+            ),
+            MockRoute::bytes(
+                "GET",
+                "/v1beta/files/vid9:download",
+                "video/mp4",
+                b"late".to_vec(),
+            ),
+        ])
+        .await;
+        let c = ctx(&mock.base_url);
+        let spec = model("gemini-omni-1.2-flash");
+        let Submission::Pending(job) = video(&c, &spec, &i2v_request()).await.unwrap() else {
+            panic!("completed-but-undownloaded work must stay pending");
+        };
+        assert_eq!(job.remote_id, "int_done");
+        let PollResult::Done(out) = poll(&c, &job).await.unwrap() else {
+            panic!("poll should finish the download");
+        };
+        assert_eq!(out.bytes, b"late");
+    }
+
+    #[tokio::test]
+    async fn video_without_status_or_output_is_running() {
+        let mut resp = interaction(
+            "int_run",
+            "x",
+            json!([{"type": "text", "text": "thinking"}]),
+        );
+        resp.as_object_mut().unwrap().remove("status");
+        assert!(resp.get("steps").is_some());
+        let mock = MockProvider::start(vec![MockRoute::json(
+            "POST",
+            "/v1beta/interactions",
+            200,
+            resp,
+        )])
+        .await;
+        let c = ctx(&mock.base_url);
+        let sub = video(&c, &model("gemini-omni-1.2-flash"), &i2v_request())
+            .await
+            .unwrap();
+        assert!(matches!(sub, Submission::Pending(ref j) if j.remote_id == "int_run"));
+    }
+
+    #[tokio::test]
     async fn video_completed_inline_is_done_and_failed_poll_is_classified() {
         let mock = MockProvider::start(vec![
             MockRoute::json(
@@ -2084,6 +2177,13 @@ mod tests {
         assert!(redirect_target("http://storage.googleapis.com/b").is_err());
         assert!(redirect_target("https://googleapis.com.evil.net/b").is_err());
         assert!(redirect_target("https://evil.net/?h=googleapis.com").is_err());
+        assert!(redirect_target("https://storage.googleapis.com:8443/b").is_err());
+        assert!(redirect_target("https://metadata.googleapis.com/x").is_err());
+        assert!(redirect_target("https://169.254.169.254/x").is_err());
+        assert!(redirect_target("https://u:p@lh3.googleusercontent.com/x").is_err());
+        assert!(!safe_id("."));
+        assert!(!safe_id(".."));
+        assert!(safe_id("abc.1"));
     }
 
     fn line(speaker: &str, text: &str, voice: Option<&str>, style: &str) -> SpeechLine {
@@ -2267,5 +2367,17 @@ mod tests {
         assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()), 8);
         assert_eq!(mime_rate("audio/l16; rate=16000"), Some(16_000));
         assert_eq!(mime_rate("audio/wav"), None);
+
+        // Absurd header values are clamped instead of overflowing.
+        let wav = pcm_to_wav(&[0; 4], u32::MAX, u16::MAX);
+        assert_eq!(u16::from_le_bytes([wav[22], wav[23]]), 8);
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 192_000);
+        assert_eq!(
+            u32::from_le_bytes(wav[28..32].try_into().unwrap()),
+            192_000 * 16
+        );
+        let wav = pcm_to_wav(&[0; 4], 0, 0);
+        assert_eq!(u16::from_le_bytes([wav[22], wav[23]]), 1);
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 8_000);
     }
 }

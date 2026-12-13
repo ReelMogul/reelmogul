@@ -1071,7 +1071,7 @@ struct VideoPlan {
     body: Value,
 }
 
-fn plan_video(spec: &ModelSpec, req: &VideoRequest) -> VideoPlan {
+fn plan_video(spec: &ModelSpec, req: &VideoRequest) -> Result<VideoPlan, CoreError> {
     let shape = if req.start_frame.is_some() {
         if req.end_frame.is_some() && spec.has(Capability::VideoFirstLast) {
             Capability::VideoFirstLast
@@ -1083,6 +1083,15 @@ fn plan_video(spec: &ModelSpec, req: &VideoRequest) -> VideoPlan {
     } else {
         Capability::VideoText
     };
+    // The dispatcher already rejects an end frame on a family without
+    // `VideoFirstLast`; this also covers an end frame sent without a start
+    // frame, which no Venice input shape can carry. Never drop it silently.
+    if req.end_frame.is_some() && shape != Capability::VideoFirstLast {
+        return Err(CoreError::InvalidInput(format!(
+            "{} needs a start frame to use an end frame (first-and-last-frame video)",
+            spec.display_name
+        )));
+    }
     let model = spec.upstream_id_for(shape).to_string();
     let seconds = spec.fit_duration(req.duration_s).round().max(1.0) as u32;
     let mut body = json!({"model": model, "duration": format!("{seconds}s")});
@@ -1099,7 +1108,7 @@ fn plan_video(spec: &ModelSpec, req: &VideoRequest) -> VideoPlan {
     if spec.native_audio == NativeAudio::Optional {
         body["audio"] = json!(req.audio.wants_audio());
     }
-    VideoPlan { shape, model, body }
+    Ok(VideoPlan { shape, model, body })
 }
 
 pub async fn video(
@@ -1111,7 +1120,7 @@ pub async fn video(
         shape,
         model,
         mut body,
-    } = plan_video(spec, req);
+    } = plan_video(spec, req)?;
     let refs: &[ImageInput] = if shape == Capability::VideoReference {
         let max = spec.constraints.max_reference_images.max(1) as usize;
         &req.references[..req.references.len().min(max)]
@@ -1154,7 +1163,12 @@ pub async fn video(
         .filter(|q| !q.is_empty())
         .ok_or_else(|| upstream("Venice video queue response had no queue_id."))?;
     let mut state = json!({"kind": "video", "model": resp["model"].as_str().unwrap_or(&model)});
-    if let Some(url) = resp["download_url"].as_str() {
+    // Only a link on a trusted host is kept; anything else is ignored and the
+    // job completes through `video/retrieve`.
+    if let Some(url) = resp["download_url"]
+        .as_str()
+        .filter(|u| trusted_download_url(ctx, u))
+    {
         state["download_url"] = json!(url);
     }
     Ok(Submission::Pending(RemoteJob {
@@ -1170,7 +1184,7 @@ pub async fn quote(
     spec: &ModelSpec,
     req: &VideoRequest,
 ) -> Result<Option<f64>, CoreError> {
-    let plan = plan_video(spec, req);
+    let plan = plan_video(spec, req)?;
     let resp = send_json(
         ctx,
         authed(ctx, ctx.http.post(ctx.url("video/quote")).json(&plan.body))?,
@@ -1321,8 +1335,11 @@ pub async fn sfx(
 // Poll
 // ---------------------------------------------------------------------------
 
-/// Failures that end a job; others (auth, billing, rate limits, outages) are
-/// returned as errors so the poller can retry once they are fixed.
+/// Failures that definitely end a job, reported as [`PollResult::Failed`].
+/// Every other failure is returned as `Err` and the engine decides by kind:
+/// retryable kinds (rate limit, upstream, network) are polled again, while
+/// non-retryable ones such as auth or billing are treated as terminal by the
+/// engine (this adapter does not retry them itself).
 fn ends_job(kind: ProviderFailureKind) -> bool {
     matches!(
         kind,
@@ -1330,6 +1347,47 @@ fn ends_job(kind: ProviderFailureKind) -> bool {
             | ProviderFailureKind::BadRequest
             | ProviderFailureKind::ModelUnavailable
     )
+}
+
+/// Statuses (upper-cased) that mean "still working"; any other non-empty,
+/// non-`COMPLETED` status ends the job.
+const PENDING_STATUSES: [&str; 6] = [
+    "QUEUED",
+    "PROCESSING",
+    "PENDING",
+    "IN_PROGRESS",
+    "RUNNING",
+    "STARTING",
+];
+
+/// Venice's production download host suffix.
+const DOWNLOAD_DOMAIN: &str = "venice.ai";
+
+/// Whether a provider-supplied download link may be fetched (SSRF guard):
+/// `https` on port 443 to `venice.ai` or a subdomain, with no credentials, or
+/// the exact origin of `ctx.base_url` (which the user configured; tests point
+/// it at a local mock). IP literals and other hosts are refused.
+fn trusted_download_url(ctx: &ProviderCtx, raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    if let Ok(base) = reqwest::Url::parse(&ctx.base_url)
+        && base.host().is_some()
+        && url.origin() == base.origin()
+    {
+        return true;
+    }
+    // `domain()` is `None` for IP literals.
+    let Some(host) = url.domain() else {
+        return false; // IP literals (including loopback / metadata) refused
+    };
+    let host = host.to_ascii_lowercase();
+    url.scheme() == "https"
+        && url.port_or_known_default() == Some(443)
+        && (host == DOWNLOAD_DOMAIN || host.ends_with(&format!(".{DOWNLOAD_DOMAIN}")))
 }
 
 pub async fn poll(ctx: &ProviderCtx, job: &RemoteJob) -> Result<PollResult, CoreError> {
@@ -1383,14 +1441,20 @@ pub async fn poll(ctx: &ProviderCtx, job: &RemoteJob) -> Result<PollResult, Core
     let v = raw.json()?;
     let status = v["status"].as_str().unwrap_or("").to_ascii_uppercase();
     if status == "COMPLETED" {
-        let url = v["download_url"]
-            .as_str()
-            .or_else(|| job.state["download_url"].as_str());
+        // Links on untrusted hosts are ignored (SSRF guard), whether they come
+        // from this response or were stored at submit by an older build.
+        let url = [
+            v["download_url"].as_str(),
+            job.state["download_url"].as_str(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|u| trusted_download_url(ctx, u));
         let Some(url) = url else {
             return Ok(PollResult::Failed {
                 failure: ProviderFailure::new(
                     ProviderFailureKind::Upstream,
-                    "Venice reported the job complete but returned no media.",
+                    "Venice reported the job complete but returned no usable media link.",
                 ),
             });
         };
@@ -1398,13 +1462,27 @@ pub async fn poll(ctx: &ProviderCtx, job: &RemoteJob) -> Result<PollResult, Core
         let raw = send(ctx, ctx.http.get(url)).await?;
         return Ok(PollResult::Done(media_from(raw, &model, fallback_mime)));
     }
-    let error = v["error"]
-        .as_str()
-        .or_else(|| v.pointer("/error/message").and_then(Value::as_str));
-    if let Some(msg) = error.filter(|_| status != "PROCESSING" && status != "QUEUED") {
-        let mut failure = ProviderFailure::from_http(500, &ctx.redact(msg));
-        failure.message = ctx.redact(msg);
-        return Ok(PollResult::Failed { failure });
+    let error = ["/error", "/error/message", "/message", "/detail"]
+        .into_iter()
+        .filter_map(|p| v.pointer(p).and_then(Value::as_str))
+        .map(str::trim)
+        .find(|m| !m.is_empty());
+    let pending = status.is_empty() || PENDING_STATUSES.contains(&status.as_str());
+    if !pending || (status.is_empty() && error.is_some()) {
+        let msg = error.map_or_else(
+            || format!("Venice reported the job {status}."),
+            str::to_string,
+        );
+        // Borrow the keyword rules (safety, billing…) without a status-based
+        // kind; an unmatched message is a provider-side failure.
+        let msg = ctx.redact(&msg);
+        let kind = match ProviderFailure::from_http(400, &msg).kind {
+            ProviderFailureKind::BadRequest => ProviderFailureKind::Upstream,
+            k => k,
+        };
+        return Ok(PollResult::Failed {
+            failure: ProviderFailure::new(kind, msg),
+        });
     }
     let progress = match (
         v["execution_duration"].as_f64(),
@@ -2026,6 +2104,153 @@ mod tests {
             "{prompt}"
         );
         assert!(prompt.contains("Sound: none."), "{prompt}");
+    }
+
+    #[test]
+    fn download_links_only_reach_venice_or_the_configured_origin() {
+        let c = ctx("http://127.0.0.1:4321");
+        for ok in [
+            "https://venice.ai/dl/x.mp4",
+            "https://media.venice.ai/dl/x.mp4?sig=1",
+            "https://MEDIA.Venice.AI:443/x",
+            "http://127.0.0.1:4321/dl/x.mp4",
+        ] {
+            assert!(trusted_download_url(&c, ok), "{ok}");
+        }
+        for bad in [
+            "http://venice.ai/x",
+            "https://venice.ai:8443/x",
+            "https://venice.ai.evil.com/x",
+            "https://evilvenice.ai/x",
+            "https://user:pw@venice.ai/x",
+            "http://169.254.169.254/latest/meta-data/",
+            "https://169.254.169.254/x",
+            "http://localhost:4321/x",
+            "http://127.0.0.1:80/x",
+            "http://127.0.0.1:4322/x",
+            "https://[::1]/x",
+            "file:///etc/passwd",
+            "not a url",
+        ] {
+            assert!(!trusted_download_url(&c, bad), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn untrusted_download_links_are_ignored_at_submit_and_poll() {
+        let mock = MockProvider::start(vec![
+            MockRoute::json(
+                "POST",
+                "/api/v1/video/queue",
+                200,
+                json!({"queue_id": "q5", "download_url": "http://169.254.169.254/latest/meta-data/"}),
+            ),
+            MockRoute::json(
+                "POST",
+                "/api/v1/video/retrieve",
+                200,
+                json!({"status": "COMPLETED", "download_url": "http://127.0.0.1:1/steal"}),
+            ),
+        ])
+        .await;
+        let c = ctx(&mock.base_url);
+        let req = VideoRequest {
+            prompt: "Harbor at dawn.".into(),
+            ..VideoRequest::default()
+        };
+        let Submission::Pending(mut job) = video(&c, &spec("seedance-2-0"), &req).await.unwrap()
+        else {
+            panic!("expected a queued job");
+        };
+        assert!(job.state.get("download_url").is_none(), "{}", job.state);
+        // Even a link stored by an older build is re-checked at poll time.
+        job.state["download_url"] = json!("http://169.254.169.254/latest/meta-data/");
+        let PollResult::Failed { failure } = poll(&c, &job).await.unwrap() else {
+            panic!("an unusable link must not be fetched");
+        };
+        assert_eq!(failure.kind, ProviderFailureKind::Upstream);
+        assert_eq!(
+            mock.requests().len(),
+            2,
+            "no request beyond queue + retrieve"
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_statuses_without_error_fail_and_pending_ones_wait() {
+        let job = RemoteJob {
+            provider_id: "venice".into(),
+            model_id: "seedance-2-0".into(),
+            remote_id: "q7".into(),
+            state: json!({"kind": "video", "model": "seedance-2-0-text-to-video-basic"}),
+        };
+        let cases = [
+            (json!({"status": "FAILED"}), Some("FAILED")),
+            (json!({"status": "cancelled"}), Some("CANCELLED")),
+            (
+                json!({"status": "ERROR", "message": "GPU fell over"}),
+                Some("GPU fell over"),
+            ),
+            (
+                json!({"status": "FAILED", "detail": "content policy violation"}),
+                Some("content policy"),
+            ),
+            (json!({"status": "in_progress"}), None),
+            (json!({"status": "Starting"}), None),
+            (json!({"status": "QUEUED", "error": "transient"}), None),
+            (
+                json!({"error": "Rejected by content policy"}),
+                Some("content policy"),
+            ),
+            (json!({}), None),
+        ];
+        for (body, want) in cases {
+            let mock = MockProvider::start(vec![MockRoute::json(
+                "POST",
+                "/api/v1/video/retrieve",
+                200,
+                body.clone(),
+            )])
+            .await;
+            let got = poll(&ctx(&mock.base_url), &job).await.unwrap();
+            match (want, got) {
+                (Some(text), PollResult::Failed { failure }) => {
+                    assert!(
+                        failure.message.contains(text),
+                        "{body}: {}",
+                        failure.message
+                    );
+                    if text == "content policy" {
+                        assert_eq!(failure.kind, ProviderFailureKind::Safety, "{body}");
+                    }
+                }
+                (None, PollResult::Pending { .. }) => {}
+                (want, got) => panic!("{body}: wanted {want:?}, got {got:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn end_frame_without_a_usable_shape_is_rejected() {
+        let c = ctx("http://127.0.0.1:9");
+        let req = VideoRequest {
+            prompt: "x".into(),
+            end_frame: Some(img(RefRole::Style, "")),
+            ..VideoRequest::default()
+        };
+        // Flux 3 has first/last, but an end frame alone has no input shape.
+        let err = video(&c, &spec("flux-3"), &req).await.unwrap_err();
+        assert!(matches!(err, CoreError::InvalidInput(_)), "{err}");
+        // Seedance has no first/last variant at all.
+        let req = VideoRequest {
+            start_frame: Some(img(RefRole::Style, "")),
+            ..req
+        };
+        let err = video(&c, &spec("seedance-2-0"), &req).await.unwrap_err();
+        assert!(matches!(err, CoreError::InvalidInput(_)), "{err}");
+        // R2V is only claimed by families listing a reference-to-video id.
+        assert!(!spec("flux-3").has(Capability::VideoReference));
+        assert!(spec("seedance-2-0").has(Capability::VideoReference));
     }
 
     #[tokio::test]
