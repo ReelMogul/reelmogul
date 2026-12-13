@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import type { PingInfo, ProductionGuide, Project } from "../api/types";
 import { ROOM_SECTIONS, ROOMS, type RoomId } from "../lib/rooms";
+import { RenderingIndicator } from "./RenderingIndicator";
 
 interface SidebarProps {
   activeRoom: RoomId;
@@ -29,6 +30,9 @@ interface SidebarProps {
   onOpenConnect: () => void;
   ping: PingInfo | null;
   guide: ProductionGuide | null;
+  activeRenderCount: number;
+  activeRenderCostCents: number;
+  onOpenRenderQueue: () => void;
 }
 
 const ROOM_ICONS: Record<RoomId, typeof Home> = {
@@ -53,6 +57,9 @@ export function Sidebar({
   onOpenConnect,
   ping,
   guide,
+  activeRenderCount,
+  activeRenderCostCents,
+  onOpenRenderQueue,
 }: SidebarProps) {
   const roomStatusDot = (roomId: RoomId): "complete" | "current" | null => {
     if (!guide) return null;
@@ -119,6 +126,12 @@ export function Sidebar({
           {ping?.status ?? "connecting"}
         </span>
       </div>
+
+      <RenderingIndicator
+        count={activeRenderCount}
+        costCents={activeRenderCostCents}
+        onOpen={onOpenRenderQueue}
+      />
 
       {/* Active Project selector */}
       <div

@@ -19,6 +19,7 @@
   --rm-shadow: 0 18px 42px -18px rgba(0, 0, 0, 0.72);
   --rm-success: #4ade80;
   --rm-danger: #f87171;
+  --rm-tally: #e5484d;
   --rm-paper-shadow: 0 1px 0 rgba(255, 255, 255, 0.06), 0 28px 60px -24px rgba(0, 0, 0, 0.85);
   color-scheme: dark;
 }
@@ -41,6 +42,7 @@
   --rm-shadow: 0 14px 34px -18px rgba(0, 0, 0, 0.18);
   --rm-success: #15803d;
   --rm-danger: #b91c1c;
+  --rm-tally: #d1343a;
   --rm-paper-shadow: 0 1px 2px rgba(0, 0, 0, 0.08), 0 22px 48px -26px rgba(0, 0, 0, 0.35);
   color-scheme: light;
 }
@@ -118,8 +120,48 @@
   animation: rm-check-in 1.4s ease-out;
 }
 
+/* Tally light: the camera's red lamp, lit only while a render is rolling.
+   The tally red is reserved for this lamp. */
+.rm-tally {
+  display: inline-block;
+  flex-shrink: 0;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--rm-tally);
+  box-shadow: 0 0 6px 1px color-mix(in srgb, var(--rm-tally) 55%, transparent);
+  animation: rm-tally-breathe 2.4s ease-in-out infinite;
+}
+
+@keyframes rm-tally-breathe {
+  0%,
+  100% {
+    opacity: 1;
+    box-shadow: 0 0 6px 1px color-mix(in srgb, var(--rm-tally) 55%, transparent);
+  }
+  50% {
+    opacity: 0.6;
+    box-shadow: 0 0 2px 0 color-mix(in srgb, var(--rm-tally) 30%, transparent);
+  }
+}
+
+@keyframes rm-indeterminate {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(250%);
+  }
+}
+
+.rm-indeterminate {
+  animation: rm-indeterminate 1.6s ease-in-out infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .rm-check-in {
+  .rm-check-in,
+  .rm-tally,
+  .rm-indeterminate {
     animation: none;
   }
 }

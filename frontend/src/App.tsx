@@ -17,6 +17,7 @@ import { Sidebar } from "./components/Sidebar";
 import { ConnectDrawer } from "./components/setup/ConnectDrawer";
 import { SetupScreen } from "./components/setup/SetupScreen";
 import { setMediaBaseUrl } from "./lib/mediaUrl";
+import { useActiveRenders } from "./lib/useActiveRenders";
 import type { RoomId } from "./lib/rooms";
 import { CreativeDirectionRoom } from "./rooms/CreativeDirectionRoom";
 import { DirectorsRoom } from "./rooms/DirectorsRoom";
@@ -59,6 +60,7 @@ export default function App() {
     shotId: string | null;
   }>({ videoId: null, shotId: null });
   const [screeningRefreshNonce, setScreeningRefreshNonce] = useState(0);
+  const [renderQueueSignal, setRenderQueueSignal] = useState(0);
 
   const mountedRef = useRef(true);
   const requestIdRef = useRef(0);
@@ -70,6 +72,9 @@ export default function App() {
 
   // First-run setup is open exactly while the server says onboarding isn't done.
   const setupOpen = settingsLoaded && !settings.onboarding_completed;
+
+  // One live view of jobs, shared by the tally light and the render queue.
+  const renders = useActiveRenders(settingsLoaded);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -333,6 +338,12 @@ export default function App() {
           onOpenConnect={() => setConnectSignal((n) => n + 1)}
           ping={ping}
           guide={guide}
+          activeRenderCount={renders.active.length}
+          activeRenderCostCents={renders.activeCostCents}
+          onOpenRenderQueue={() => {
+            setActiveRoom("production-office");
+            setRenderQueueSignal((n) => n + 1);
+          }}
         />
 
         <main className="flex-1 overflow-y-auto px-8 py-7">
@@ -403,6 +414,9 @@ export default function App() {
                 key={servicesNonce}
                 activeProjectId={activeProjectId}
                 onMediaGenerated={refresh}
+                renders={renders}
+                renderQueueSignal={renderQueueSignal}
+                onRenderQueueShown={() => setRenderQueueSignal(0)}
               />
             )}
           </div>

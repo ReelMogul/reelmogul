@@ -86,6 +86,14 @@ export async function startMockProviders(framePngPath: string): Promise<MockProv
           error: { message: "Image generation requires billing to be enabled on this project." },
         });
       }
+      // Video renders stay in progress forever, so a test can watch and
+      // cancel paid work that is still running at the provider.
+      if (req.method === "POST" && path === "/v1beta/interactions" && body.includes('"type":"video"')) {
+        return send(200, { id: "int_video", status: "in_progress", object: "interaction" });
+      }
+      if (req.method === "GET" && path === "/v1beta/interactions/int_video") {
+        return send(200, { id: "int_video", status: "in_progress", object: "interaction" });
+      }
       if (req.method === "POST" && path === "/v1beta/interactions") {
         return send(200, {
           id: "int_frame",

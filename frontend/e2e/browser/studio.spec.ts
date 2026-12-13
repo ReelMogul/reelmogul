@@ -670,6 +670,81 @@ test("Setup gate pressure: no way into the studio without a proven logline and a
   }
 });
 
+test("Paid renders are always visible and cancellable from anywhere in the studio", async ({ page }) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "reelmogul-tier2-render-"));
+  const serverPort = await allocateFreePort();
+  const serverToken = crypto.randomBytes(32).toString("hex");
+  const serverUrl = `http://127.0.0.1:${serverPort}`;
+  const mock = await startMockProviders(SAMPLE_PNG);
+  const env = { REELMOGUL_ANTHROPIC_BASE_URL: mock.url, REELMOGUL_GOOGLE_BASE_URL: mock.url };
+  const server: ChildProcess | null = startServer(dataDir, serverPort, serverToken, env);
+  fs.mkdirSync(ARTIFACTS_DIR, { recursive: true });
+  try {
+    await waitForHealth(serverUrl, server);
+    await page.addInitScript(
+      (conn: { base_url: string; token: string; media_base_url: string }) => {
+        (window as unknown as { __REELMOGUL_SERVER__: typeof conn }).__REELMOGUL_SERVER__ = conn;
+      },
+      { base_url: serverUrl, token: serverToken, media_base_url: `${serverUrl}/m/${serverToken}` },
+    );
+    await page.goto("/");
+    // Real (mocked) services: Anthropic writes, Google paints and shoots.
+    for (const key of ["sk-ant-api03-good", "AIzaSyGoodMockKey1234"]) {
+      await page.getByTestId("paste-key-input").fill(key);
+      await page.getByTestId("paste-key-connect").click();
+      await expect(page.getByTestId("paste-key-result")).toContainText("connected");
+    }
+    await page.getByTestId("run-test-screenplay").click();
+    await expect(page.getByTestId("screen-test-logline")).toBeVisible();
+    await page.getByTestId("run-test-storyboard_still").click();
+    await expect(page.getByTestId("screen-test-frame")).toBeVisible();
+    await page.getByTestId("setup-open-studio").click();
+    await expect(page.getByTestId("setup-screen")).toHaveCount(0);
+
+    // Nothing rendering: no indicator.
+    await expect(page.getByTestId("rendering-indicator")).toHaveCount(0);
+
+    // Start a paid video render (never finishes at the mock provider)...
+    await page.getByTestId("nav-room-production-office").click();
+    await page.getByTestId("sandbox-modality-video").click();
+    await expect(page.getByTestId("sandbox-cost-estimate")).not.toContainText("$0.00");
+    await page.getByTestId("sandbox-generate-btn").click();
+
+    // ...then leave for another room: the studio still shows paid work rolling.
+    await page.getByTestId("nav-room-studio").click();
+    const indicator = page.getByTestId("rendering-indicator");
+    await expect(indicator).toBeVisible({ timeout: 10_000 });
+    await expect(indicator).toContainText("1");
+    await expect(indicator).toContainText("$");
+    await page.screenshot({ path: path.join(ARTIFACTS_DIR, "render-indicator.png"), fullPage: false });
+
+    // The indicator opens the render queue with the live job.
+    await indicator.click();
+    const queue = page.getByTestId("render-queue");
+    await expect(queue).toBeVisible();
+    const row = queue.getByTestId("render-row").first();
+    await expect(row).toContainText("Gemini Omni");
+    await expect(row).toContainText("$");
+    await page.screenshot({ path: path.join(ARTIFACTS_DIR, "render-queue.png"), fullPage: false });
+
+    // Cancel asks first and says what cancelling means for charges.
+    await row.getByRole("button", { name: /cancel/i }).click();
+    const confirm = page.getByTestId("cancel-render-confirm");
+    await expect(confirm).toBeVisible();
+    await expect(confirm).toContainText(/charge/i);
+    await confirm.getByRole("button", { name: /stop render/i }).click();
+
+    await expect(queue.getByTestId("render-row")).toHaveCount(0, { timeout: 10_000 });
+    await expect(page.getByTestId("rendering-indicator")).toHaveCount(0, { timeout: 10_000 });
+    // The cancelled job stays in history, marked as possibly charged.
+    await expect(page.getByTestId("job-row").first()).toContainText(/cancelled/i);
+  } finally {
+    await stopProcess(server);
+    await mock.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
 test("Phase 3 Tier 2: Day-0 Library upload/gen, Collections mosaic, multi-angle Lock + Smart Link Auto-Pin, Creative Direction & Bible", async ({
   page,
 }) => {

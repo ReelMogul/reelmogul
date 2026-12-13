@@ -91,7 +91,47 @@ function getConnection(): Promise<ServerConnection> {
   return cachedConnection;
 }
 
+/** Event fired when a call may have started, finished or stopped generation
+ *  jobs. Shared render state (the tally light, the render queue) refreshes. */
+export const JOBS_CHANGED_EVENT = "rm:jobs-changed";
+
+/** Commands that start, retry or stop generation jobs. */
+const JOB_COMMANDS = new Set([
+  "submit_generation_job",
+  "retry_job",
+  "cancel_job",
+  "generate_shot_still",
+  "generate_shot_take",
+  "generate_video_audio_track",
+  "draft_screenplay",
+  "propose_director_changes",
+  "run_onboarding_probe",
+]);
+
+/** `detail.phase` is "start" when a job call goes out and "end" when it settles. */
+export type JobsChangedPhase = "start" | "end";
+
+function announceJobsChanged(phase: JobsChangedPhase) {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent(JOBS_CHANGED_EVENT, { detail: { phase } }));
+}
+
 async function callApi<T>(
+  cmd: string,
+  args: Record<string, unknown> = {},
+): Promise<T> {
+  if (!JOB_COMMANDS.has(cmd)) return callApiRaw<T>(cmd, args);
+  // Long renders keep the request open; announce the start so listeners
+  // pick the new job up while it runs, and again when the call settles.
+  announceJobsChanged("start");
+  try {
+    return await callApiRaw<T>(cmd, args);
+  } finally {
+    announceJobsChanged("end");
+  }
+}
+
+async function callApiRaw<T>(
   cmd: string,
   args: Record<string, unknown> = {},
 ): Promise<T> {

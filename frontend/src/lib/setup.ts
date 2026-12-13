@@ -37,6 +37,19 @@ export const TASK_LABEL: Record<ProductionTask, string> = {
   sound: "Sound effects",
 };
 
+/** One unit of each task, for a single render or job. */
+export const TASK_ONE: Record<ProductionTask, string> = {
+  screenplay: "Screenplay",
+  director_notes: "Director notes",
+  continuity_review: "Continuity review",
+  design_reference: "Reference art",
+  storyboard_still: "Storyboard frame",
+  shot_take: "Shot take",
+  dialogue: "Dialogue line",
+  score: "Score",
+  sound: "Sound effects",
+};
+
 /** What to do about a provider failure, in the interface's voice. */
 export function failureDirection(kind: ProviderFailureKind | null | undefined): string | null {
   switch (kind) {

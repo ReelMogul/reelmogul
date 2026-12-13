@@ -25,30 +25,48 @@ import type {
   ProviderOverview,
 } from "../api/types";
 import { CallSheet } from "../components/setup/CallSheet";
-import { failureDirection, plainMessage } from "../lib/setup";
+import { TASK_ONE, failureDirection, plainMessage } from "../lib/setup";
+
+const STATUS_LABEL: Record<GenerationJob["status"], string> = {
+  queued: "Queued",
+  running: "Rendering",
+  completed: "Done",
+  failed: "Failed",
+  cancelled: "Cancelled",
+};
 import { CrewPanel } from "../components/setup/CrewPanel";
 import { blobMediaUrl } from "../lib/mediaUrl";
+import { RenderQueue } from "../components/RenderQueue";
+import { formatUsd, type ActiveRenders } from "../lib/useActiveRenders";
 
 interface ProductionOfficeRoomProps {
   activeProjectId: string | null;
   onMediaGenerated: () => Promise<void>;
+  /** Shared live job state (also drives the sidebar tally light). */
+  renders: ActiveRenders;
+  /** Non-zero when the render queue was asked for (e.g. from the tally light). */
+  renderQueueSignal: number;
+  onRenderQueueShown: () => void;
 }
 
 type OfficeTab = "providers" | "jobs" | "budget";
 
 
-function formatUsd(cents: number): string {
-  return `$${(cents / 100).toFixed(2)}`;
-}
-
 export function ProductionOfficeRoom({
   activeProjectId,
   onMediaGenerated,
+  renders,
+  renderQueueSignal,
+  onRenderQueueShown,
 }: ProductionOfficeRoomProps) {
-  const [tab, setTab] = useState<OfficeTab>("providers");
+  const [tab, setTab] = useState<OfficeTab>(
+    renderQueueSignal > 0 ? "jobs" : "providers",
+  );
+  const jobs = renders.jobs;
+  const refreshJobs = renders.refresh;
+  const queueHeadingRef = useRef<HTMLHeadingElement>(null);
   const [overview, setOverview] = useState<ProviderOverview | null>(null);
   const [budget, setBudget] = useState<BudgetSummary | null>(null);
-  const [jobs, setJobs] = useState<GenerationJob[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -87,15 +105,14 @@ export function ProductionOfficeRoom({
   const loadAll = useCallback(async () => {
     const seq = ++loadSeqRef.current;
     try {
-      const [ov, bud, jobList] = await Promise.all([
+      const [ov, bud] = await Promise.all([
         api.getProviderOverview(),
         api.getBudgetSummary(),
-        api.listJobs(null, 50),
+        refreshJobs(),
       ]);
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
       setOverview(ov);
       setBudget(bud);
-      setJobs(jobList);
       if (!budgetDirtyRef.current) {
         setBudgetDollars((bud.limit_cents / 100).toFixed(2));
       }
@@ -104,11 +121,35 @@ export function ProductionOfficeRoom({
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
     }
-  }, []);
+  }, [refreshJobs]);
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  // Asked to show the render queue: open Jobs and put focus on it.
+  useEffect(() => {
+    if (renderQueueSignal <= 0) return;
+    setTab("jobs");
+    onRenderQueueShown();
+    window.requestAnimationFrame(() => {
+      const el = queueHeadingRef.current;
+      if (!el) return;
+      el.focus({ preventScroll: true });
+      el.scrollIntoView({ block: "start", behavior: "smooth" });
+    });
+  }, [renderQueueSignal, onRenderQueueShown]);
+
+  // Keep spend figures current as renders start and finish.
+  const activeCount = renders.active.length;
+  useEffect(() => {
+    void api
+      .getBudgetSummary()
+      .then((bud) => {
+        if (mountedRef.current) setBudget(bud);
+      })
+      .catch(() => {});
+  }, [activeCount]);
 
   const sandboxDurationSecs = sandboxModality === "video" ? 4.0 : 1.5;
 
@@ -270,6 +311,10 @@ export function ProductionOfficeRoom({
       if (mountedRef.current) setSavingBudget(false);
     }
   };
+
+  // Active renders live in the queue above (with a confirmed cancel); the
+  // history lists only work that has finished one way or another.
+  const historyJobs = jobs.filter((j) => j.status !== "queued" && j.status !== "running");
 
   const effectiveSpent = budget
     ? budget.total_spent_cents + budget.pending_estimated_cents
@@ -526,7 +571,7 @@ export function ProductionOfficeRoom({
                     <div className="mb-2 flex items-center justify-between text-[11px]">
                       <span className="font-mono">{lastResult.job.model_id}</span>
                       <span
-                        className="font-medium uppercase"
+                        className="font-medium"
                         style={{
                           color:
                             lastResult.job.status === "completed"
@@ -581,16 +626,25 @@ export function ProductionOfficeRoom({
 
       {/* TAB 2: DURABLE JOBS QUEUE */}
       {tab === "jobs" && (
+        <RenderQueue
+          ref={queueHeadingRef}
+          active={renders.active}
+          overview={overview}
+          onChanged={refreshJobs}
+        />
+      )}
+
+      {tab === "jobs" && (
         <section className="rm-card rounded-2xl p-5">
           <div className="mb-4 flex items-center justify-between">
             <div>
-              <h2 className="text-sm font-semibold">Durable Job History</h2>
+              <h2 className="text-sm font-semibold">History</h2>
               <p
                 className="text-xs"
                 style={{ color: "var(--rm-text-secondary)" }}
               >
-                Persisted in SQLite — interrupted runs automatically reconcile
-                on restart so you can retry cleanly.
+                Every finished generation, the model that made it and what it
+                cost. Failed or cancelled runs can be retried.
               </p>
             </div>
             <button
@@ -608,7 +662,7 @@ export function ProductionOfficeRoom({
             </button>
           </div>
 
-          {jobs.length === 0 ? (
+          {historyJobs.length === 0 ? (
             <div
               className="rounded-xl p-8 text-center text-sm"
               style={{
@@ -616,12 +670,12 @@ export function ProductionOfficeRoom({
                 color: "var(--rm-text-muted)",
               }}
             >
-              No generation jobs yet. Run a quick test in Providers &amp;
-              Routing or generate an asset in the Library.
+              Nothing has finished yet. Run a quick test in Crew &amp;
+              Services or generate an asset in the Library.
             </div>
           ) : (
             <div className="space-y-2.5" data-testid="jobs-list">
-              {jobs.map((job) => (
+              {historyJobs.map((job) => (
                 <div
                   key={job.id}
                   data-testid="job-row"
@@ -634,7 +688,7 @@ export function ProductionOfficeRoom({
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <span
-                        className="rounded-md px-2 py-0.5 text-[10px] font-semibold uppercase"
+                        className="rounded-md px-2 py-0.5 text-[11px] font-semibold"
                         style={{
                           background:
                             job.status === "completed"
@@ -650,12 +704,10 @@ export function ProductionOfficeRoom({
                                 : "var(--rm-accent)",
                         }}
                       >
-                        {job.status === "running" && job.is_remote
-                          ? `rendering at provider${job.progress !== null ? ` ${Math.round(job.progress * 100)}%` : ""}`
-                          : job.status}
+                        {STATUS_LABEL[job.status]}
                       </span>
-                      <span className="text-xs font-semibold uppercase">
-                        {job.modality}
+                      <span className="text-xs font-semibold">
+                        {job.task ? TASK_ONE[job.task] : job.modality}
                       </span>
                       <span
                         className="font-mono text-[11px]"
