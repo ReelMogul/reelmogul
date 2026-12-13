@@ -87,6 +87,18 @@ impl ProductionTask {
         }
     }
 
+    /// Whether this task's output defines the film's look or sound, so
+    /// switching provider part-way through would break continuity (stills,
+    /// takes, reference designs, cast voices). Other tasks are
+    /// interchangeable: any qualifying model gives an equivalent result, so
+    /// the engine may fall back to another connected service on its own.
+    pub const fn look_defining(self) -> bool {
+        matches!(
+            self,
+            Self::DesignReference | Self::StoryboardStill | Self::ShotTake | Self::Dialogue
+        )
+    }
+
     /// Capabilities a model must have: every group must be satisfied by at
     /// least one capability in it (all-of any-of).
     pub fn required(self) -> &'static [&'static [Capability]] {

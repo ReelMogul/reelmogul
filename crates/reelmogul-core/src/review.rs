@@ -1435,16 +1435,21 @@ fn path_str(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
-fn pick_transcriber(models: &[ModelSpec]) -> Option<ModelSpec> {
-    let usable: Vec<&ModelSpec> = models
+/// Transcription models in preference order (Whisper first). Providers with
+/// an open account alert go last: transcription is interchangeable, so a
+/// provider that's out of credits shouldn't block the review.
+fn rank_transcribers(models: &[ModelSpec], alerted: &[String]) -> Vec<ModelSpec> {
+    let mut usable: Vec<&ModelSpec> = models
         .iter()
         .filter(|m| m.has(Capability::Transcribe) && m.lifecycle.is_callable())
         .collect();
-    usable
-        .iter()
-        .find(|m| m.provider_id == "openai" && m.model_id == "whisper-1")
-        .or_else(|| usable.first())
-        .map(|m| (*m).clone())
+    usable.sort_by_key(|m| {
+        (
+            alerted.contains(&m.provider_id),
+            !(m.provider_id == "openai" && m.model_id == "whisper-1"),
+        )
+    });
+    usable.into_iter().cloned().collect()
 }
 
 fn usd_cents(usd: f64) -> u32 {
@@ -2482,8 +2487,49 @@ impl StudioStore {
         confirm_paid: bool,
     ) -> Result<(TranscriptInfo, Vec<TranscriptWord>, u32, bool), CoreError> {
         let models = self.connected_models(secrets)?;
-        let spec = pick_transcriber(&models)
-            .ok_or_else(|| CoreError::NotFound("no connected model offers transcription".into()))?;
+        let ranked = rank_transcribers(&models, &self.alerted_providers()?);
+        if ranked.is_empty() {
+            return Err(CoreError::NotFound(
+                "no connected model offers transcription".into(),
+            ));
+        }
+        let mut last_err = None;
+        let mut tried: Vec<String> = Vec::new();
+        for spec in ranked {
+            if tried.contains(&spec.provider_id) {
+                continue;
+            }
+            match self
+                .transcribe_with(secrets, &spec, wav, duration_s, confirm_paid)
+                .await
+            {
+                Ok(done) => return Ok(done),
+                Err(err) => {
+                    let msg = err.to_string();
+                    match ai::failure_kind_of(&msg)
+                        .filter(|k| crate::generation::is_account_failure(*k))
+                    {
+                        Some(kind) => {
+                            self.record_provider_alert(&spec.provider_id, kind, &msg)?;
+                            tried.push(spec.provider_id.clone());
+                            last_err = Some(err);
+                        }
+                        None => return Err(err),
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| CoreError::NotFound("no transcription model left".into())))
+    }
+
+    async fn transcribe_with(
+        &self,
+        secrets: &SecretStore,
+        spec: &ModelSpec,
+        wav: &[u8],
+        duration_s: f64,
+        confirm_paid: bool,
+    ) -> Result<(TranscriptInfo, Vec<TranscriptWord>, u32, bool), CoreError> {
         if wav.len() > MAX_TRANSCRIBE_BYTES {
             return Err(CoreError::InvalidInput(format!(
                 "film audio is {} MB, over the transcription upload limit",
@@ -2491,7 +2537,7 @@ impl StudioStore {
             )));
         }
         let est = ai::estimate_cents(
-            &spec,
+            spec,
             EstimateUnits {
                 seconds: duration_s as f32,
                 ..EstimateUnits::default()
@@ -2512,7 +2558,7 @@ impl StudioStore {
         let ctx = self.provider_ctx(&spec.provider_id, secrets)?;
         let out = ai::transcribe(
             &ctx,
-            &spec,
+            spec,
             &TranscribeRequest {
                 audio: wav.to_vec(),
                 mime_type: "audio/wav".into(),

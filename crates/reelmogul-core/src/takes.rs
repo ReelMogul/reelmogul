@@ -550,6 +550,20 @@ impl StudioStore {
         modality: &str,
         confirm_paid: bool,
     ) -> Result<GeneratedTakeResult, CoreError> {
+        self.generate_shot_take_on(secrets, shot_id, modality, confirm_paid, None)
+            .await
+    }
+
+    /// [`Self::generate_shot_take`] on a pinned `(provider, model)` (render
+    /// batches keep one model for the whole batch).
+    pub async fn generate_shot_take_on(
+        &self,
+        secrets: &SecretStore,
+        shot_id: &str,
+        modality: &str,
+        confirm_paid: bool,
+        pinned: Option<(&str, &str)>,
+    ) -> Result<GeneratedTakeResult, CoreError> {
         let gen_modality = match modality {
             "video" => Modality::Video,
             "speech" => Modality::Speech,
@@ -568,7 +582,7 @@ impl StudioStore {
 
         let (task, prompt, duration_secs, target_kind) = match gen_modality {
             Modality::Video => {
-                let spec = self.route_for(secrets, ProductionTask::ShotTake)?;
+                let spec = self.route_pinned(secrets, ProductionTask::ShotTake, pinned)?;
                 let plan = plan_shot_sync(shot, &spec)?;
                 let voice = if plan.joint {
                     self.cast_voice_for(&ctx.project_id, &shot.dialogue_speaker, None)?
@@ -610,7 +624,7 @@ impl StudioStore {
                 } else {
                     shot.dialogue_line.trim().to_string()
                 };
-                let spec = self.route_for(secrets, ProductionTask::Dialogue)?;
+                let spec = self.route_pinned(secrets, ProductionTask::Dialogue, pinned)?;
                 let voice = self.cast_voice_for(
                     &ctx.project_id,
                     &shot.dialogue_speaker,
@@ -645,8 +659,8 @@ impl StudioStore {
                     prompt,
                     negative_prompt: ctx.negative_prompt.clone(),
                     reference_asset_ids: Vec::new(),
-                    provider_override: None,
-                    model_override: None,
+                    provider_override: pinned.map(|(p, _)| p.to_string()),
+                    model_override: pinned.map(|(_, m)| m.to_string()),
                     duration_secs,
                     color_hex: None,
                     confirm_paid,
@@ -763,6 +777,18 @@ impl StudioStore {
         shot_id: &str,
         confirm_paid: bool,
     ) -> Result<GenerationJobResult, CoreError> {
+        self.generate_shot_still_on(secrets, shot_id, confirm_paid, None)
+            .await
+    }
+
+    /// [`Self::generate_shot_still`] on a pinned `(provider, model)`.
+    pub async fn generate_shot_still_on(
+        &self,
+        secrets: &SecretStore,
+        shot_id: &str,
+        confirm_paid: bool,
+        pinned: Option<(&str, &str)>,
+    ) -> Result<GenerationJobResult, CoreError> {
         let ctx = self.shot_generation_context(shot_id)?;
         let result = self
             .run_job_with(
@@ -776,8 +802,8 @@ impl StudioStore {
                     prompt: ctx.prompt.clone(),
                     negative_prompt: ctx.negative_prompt.clone(),
                     reference_asset_ids: Vec::new(),
-                    provider_override: None,
-                    model_override: None,
+                    provider_override: pinned.map(|(p, _)| p.to_string()),
+                    model_override: pinned.map(|(_, m)| m.to_string()),
                     duration_secs: None,
                     color_hex: None,
                     confirm_paid,

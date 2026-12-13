@@ -9,6 +9,7 @@
 
 pub mod ai;
 pub mod assembly;
+pub mod batches;
 pub mod cas;
 pub mod direction;
 pub mod director;
@@ -29,6 +30,7 @@ pub use assembly::{
     AnimaticShotInput, MasterAssemblyPlan, MasterShotInput, compile_animatic_mp4,
     compile_master_mp4, validate_animatic_plan,
 };
+pub use batches::{BatchAction, BatchFallback, BatchHold, BatchStatus, RenderBatch};
 pub use cas::{
     BlobSlice, CasStore, ParsedRange, StoredBlob, parse_byte_range, parse_byte_range_rfc9110,
     read_blob_range, validate_sha256,
@@ -47,9 +49,9 @@ pub use export::{
 pub use generation::{
     BudgetSummary, CONFIRM_PAID_THRESHOLD_CENTS, ConnectKeyResult, ConnectionCheck, CostEstimate,
     DEFAULT_BUDGET_LIMIT_CENTS, DEMO_PROVIDERS_ENV, GateItem, GenerationJob, GenerationJobResult,
-    JobExtras, JobStatus, LabeledRef, Modality, OnboardingStatus, ProviderConfig, ProviderOverview,
-    ProviderStatus, RouteOption, SubmitJobRequest, TaskRoute, demo_providers_enabled,
-    evaluate_batch_budget, is_loopback_url, sanitize_base_url,
+    JobExtras, JobStatus, LabeledRef, Modality, OnboardingStatus, ProviderAlert, ProviderConfig,
+    ProviderOverview, ProviderStatus, RouteOption, SubmitJobRequest, TaskRoute,
+    demo_providers_enabled, evaluate_batch_budget, is_loopback_url, sanitize_base_url,
 };
 pub use library::{
     CastVoice, Collection, CollectionItem, CreateElementRequest, ElementAsset, ElementKind,

@@ -47,6 +47,18 @@ pub struct ProviderInfo {
     pub setup_steps: Vec<String>,
     /// Caveat worth knowing before connecting (billing, verification…).
     pub caveat: String,
+    /// Where the user adds credit or fixes billing (empty = not billed).
+    pub billing_url: String,
+}
+
+fn billing_url_for(id: &str) -> &'static str {
+    match id {
+        "google" => "https://console.cloud.google.com/billing",
+        "venice" => "https://venice.ai/settings/api",
+        "anthropic" => "https://console.anthropic.com/settings/billing",
+        "openai" => "https://platform.openai.com/settings/organization/billing/overview",
+        _ => "",
+    }
 }
 
 #[allow(clippy::too_many_arguments)] // flat table rows read best positionally
@@ -73,6 +85,7 @@ fn info(
         setup_url: url.to_string(),
         setup_steps: steps.iter().map(|s| s.to_string()).collect(),
         caveat: caveat.to_string(),
+        billing_url: billing_url_for(id).to_string(),
     }
 }
 

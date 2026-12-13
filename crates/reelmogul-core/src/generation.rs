@@ -175,6 +175,29 @@ pub struct ProviderStatus {
     pub offers: Vec<StudioNeed>,
     /// Models usable now (discovered, or catalog until first verified).
     pub models: Vec<ModelSpec>,
+    /// Set when real work failed because the account can't be used (out of
+    /// credits, key revoked); cleared by the next paid success.
+    pub alert: Option<ProviderAlert>,
+}
+
+/// A provider account problem found by real work, not by a connection test
+/// (e.g. OpenAI's key lists models fine but has no credits left).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct ProviderAlert {
+    pub kind: ProviderFailureKind,
+    pub message: String,
+    pub at_ms: String,
+}
+
+/// Failure kinds that mean the account itself can't be used until the user
+/// fixes it, as opposed to one request failing.
+pub const fn is_account_failure(kind: ProviderFailureKind) -> bool {
+    matches!(
+        kind,
+        ProviderFailureKind::Billing
+            | ProviderFailureKind::Auth
+            | ProviderFailureKind::Verification
+    )
 }
 
 /// Active route for a production task, with how well it fits.
@@ -309,6 +332,9 @@ pub struct GenerationJob {
     pub error_message: Option<String>,
     /// Parsed from `error_message` for UI directions.
     pub failure_kind: Option<ProviderFailureKind>,
+    /// Why the engine routed this job where it did, when that differs from
+    /// the user's route (e.g. a fallback after a provider ran out of credits).
+    pub note: Option<String>,
     pub created_at_ms: String,
     pub started_at_ms: Option<String>,
     pub completed_at_ms: Option<String>,
@@ -548,6 +574,31 @@ fn kind_of(provider_id: &str) -> ProviderKind {
     crate::ai::providers::provider_info(provider_id).map_or(ProviderKind::ApiKey, |i| i.kind)
 }
 
+fn provider_name(provider_id: &str) -> String {
+    crate::ai::providers::provider_info(provider_id)
+        .map_or_else(|| provider_id.to_string(), |i| i.display_name)
+}
+
+/// Plain words for why an account can't be used ("is out of credits").
+pub fn account_problem_words(kind: ProviderFailureKind) -> &'static str {
+    match kind {
+        ProviderFailureKind::Billing => "is out of credits",
+        ProviderFailureKind::Auth => "rejected its key",
+        ProviderFailureKind::Verification => "needs organization verification",
+        _ => "can't be used right now",
+    }
+}
+
+fn fallback_note(from: &str, kind: ProviderFailureKind, to: &ModelSpec) -> String {
+    format!(
+        "Ran on {} ({}) because {} {}.",
+        provider_name(&to.provider_id),
+        to.display_name,
+        provider_name(from),
+        account_problem_words(kind)
+    )
+}
+
 fn failure_msg(kind: ProviderFailureKind, msg: impl Into<String>) -> CoreError {
     ProviderFailure::new(kind, msg).into()
 }
@@ -761,6 +812,71 @@ impl StudioStore {
         })
     }
 
+    /// The open account alert for a provider, if any.
+    pub fn provider_alert(&self, provider_id: &str) -> Result<Option<ProviderAlert>, CoreError> {
+        let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let row: Option<(String, String, String)> = conn
+            .query_row(
+                "SELECT kind, message, at_ms FROM provider_alerts WHERE provider_id = ?1",
+                params![provider_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        Ok(row.and_then(|(kind, message, at_ms)| {
+            ai::failure_kind_of(&format!("[{kind}]")).map(|kind| ProviderAlert {
+                kind,
+                message,
+                at_ms,
+            })
+        }))
+    }
+
+    /// Providers with an open account alert.
+    pub(crate) fn alerted_providers(&self) -> Result<Vec<String>, CoreError> {
+        let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let mut stmt = conn.prepare("SELECT provider_id FROM provider_alerts")?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
+    pub(crate) fn record_provider_alert(
+        &self,
+        provider_id: &str,
+        kind: ProviderFailureKind,
+        message: &str,
+    ) -> Result<(), CoreError> {
+        let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        conn.execute(
+            "INSERT INTO provider_alerts (provider_id, kind, message, at_ms) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(provider_id) DO UPDATE SET kind = excluded.kind,
+                 message = excluded.message, at_ms = excluded.at_ms",
+            params![provider_id, kind.as_str(), message, unix_millis().to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Clears a provider's alert (all kinds, or only `kind`).
+    pub(crate) fn clear_provider_alert(
+        &self,
+        provider_id: &str,
+        kind: Option<ProviderFailureKind>,
+    ) -> Result<(), CoreError> {
+        let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        match kind {
+            Some(k) => conn.execute(
+                "DELETE FROM provider_alerts WHERE provider_id = ?1 AND kind = ?2",
+                params![provider_id, k.as_str()],
+            )?,
+            None => conn.execute(
+                "DELETE FROM provider_alerts WHERE provider_id = ?1",
+                params![provider_id],
+            )?,
+        };
+        Ok(())
+    }
+
     fn get_check(&self, provider_id: &str) -> Result<Option<ConnectionCheck>, CoreError> {
         let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
         let row: Option<(i64, String, Option<String>, String)> = conn
@@ -930,6 +1046,11 @@ impl StudioStore {
             }
             tx.commit()?;
         }
+        if result.ok {
+            // A working key settles a revoked-key alert; credits can't be
+            // seen from a connection test, so a billing alert stays.
+            self.clear_provider_alert(provider_id, Some(ProviderFailureKind::Auth))?;
+        }
         self.fill_routes(secrets)?;
         self.provider_status(provider_id, secrets)
     }
@@ -1039,6 +1160,7 @@ impl StudioStore {
             } else {
                 Vec::new()
             },
+            alert: self.provider_alert(provider_id)?,
             info,
         })
     }
@@ -1236,18 +1358,44 @@ impl StudioStore {
         secrets: &SecretStore,
         task: ProductionTask,
     ) -> Result<ModelSpec, CoreError> {
-        self.resolve_job_route(secrets, task, None, None)
+        self.resolve_job_route(secrets, task, None, None, &[])
     }
 
-    /// Resolves the provider + model spec for a job.
+    /// The route for `task`, or exactly `pinned` `(provider, model)`.
+    pub fn route_pinned(
+        &self,
+        secrets: &SecretStore,
+        task: ProductionTask,
+        pinned: Option<(&str, &str)>,
+    ) -> Result<ModelSpec, CoreError> {
+        match pinned {
+            Some((p, m)) => self.resolve_job_route(secrets, task, Some(p), Some(m), &[]),
+            None => self.route_for(secrets, task),
+        }
+    }
+
+    /// The best connected model for `task` from any provider not in
+    /// `exclude` (fallback offers when a provider can't be used).
+    pub fn route_excluding(
+        &self,
+        secrets: &SecretStore,
+        task: ProductionTask,
+        exclude: &[String],
+    ) -> Result<ModelSpec, CoreError> {
+        self.resolve_job_route(secrets, task, None, None, exclude)
+    }
+
+    /// Resolves the provider + model spec for a job. `exclude` drops
+    /// providers from automatic routing (explicit overrides ignore it).
     fn resolve_job_route(
         &self,
         secrets: &SecretStore,
         task: ProductionTask,
         provider_override: Option<&str>,
         model_override: Option<&str>,
+        exclude: &[String],
     ) -> Result<ModelSpec, CoreError> {
-        let connected = self.connected_models(secrets)?;
+        let mut connected = self.connected_models(secrets)?;
         let wanted_provider = match provider_override.map(str::trim).filter(|s| !s.is_empty()) {
             Some(p) => Some(ai::canonical_provider_id(p)?.to_string()),
             None => None,
@@ -1290,6 +1438,7 @@ impl StudioStore {
                 });
         }
 
+        connected.retain(|s| !exclude.contains(&s.provider_id));
         if let Some((p, m, _)) = self.stored_route(task)?
             && let Some(spec) = connected
                 .iter()
@@ -1376,7 +1525,7 @@ impl StudioStore {
         provider_override: Option<&str>,
     ) -> Result<CostEstimate, CoreError> {
         let task = task.unwrap_or_else(|| modality.default_task(""));
-        let spec = self.resolve_job_route(secrets, task, provider_override, None)?;
+        let spec = self.resolve_job_route(secrets, task, provider_override, None, &[])?;
         let per_item =
             ai::estimate_cents(&spec, units_for(&spec, modality, "", duration_secs, 1200));
         let budget = self.get_budget_summary()?;
@@ -1476,11 +1625,80 @@ impl StudioStore {
     }
 
     /// [`Self::run_generation_job`] with engine-internal extras.
+    ///
+    /// Interchangeable work (writing, review, score, sound) falls back to the
+    /// next connected service when a provider's account can't be used (out
+    /// of credits, key revoked), and notes it on the job. Look-defining work
+    /// (stills, takes, designs, voices) never switches here: a render batch
+    /// holds and asks instead (see `batches.rs`).
     pub async fn run_job_with(
         &self,
         secrets: &SecretStore,
         req: SubmitJobRequest,
         extras: JobExtras,
+    ) -> Result<GenerationJobResult, CoreError> {
+        let task = req.resolved_task();
+        let pinned = req
+            .provider_override
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty());
+        if task.look_defining() || pinned || req.target_kind == "onboarding_probe" {
+            return self.run_job_once(secrets, req, extras, &[], None).await;
+        }
+        // Skip providers already known to be unusable, when another can do it.
+        let mut exclude = self.alerted_providers()?;
+        let mut fell_back: Option<(String, ProviderFailureKind)> = None;
+        if !exclude.is_empty() {
+            let usual = self.resolve_job_route(secrets, task, None, None, &[]).ok();
+            if self
+                .resolve_job_route(secrets, task, None, None, &exclude)
+                .is_err()
+            {
+                exclude.clear();
+            } else if let Some(u) = usual
+                && exclude.contains(&u.provider_id)
+            {
+                let kind = self
+                    .provider_alert(&u.provider_id)?
+                    .map_or(ProviderFailureKind::Billing, |a| a.kind);
+                fell_back = Some((u.provider_id, kind));
+            }
+        }
+        loop {
+            let result = self
+                .run_job_once(
+                    secrets,
+                    req.clone(),
+                    extras.clone(),
+                    &exclude,
+                    fell_back.as_ref(),
+                )
+                .await?;
+            let account_failure = (result.job.status == JobStatus::Failed)
+                .then_some(result.job.failure_kind)
+                .flatten()
+                .filter(|k| is_account_failure(*k));
+            let Some(kind) = account_failure else {
+                return Ok(result);
+            };
+            exclude.push(result.job.provider_id.clone());
+            if self
+                .resolve_job_route(secrets, task, None, None, &exclude)
+                .is_err()
+            {
+                return Ok(result);
+            }
+            fell_back = Some((result.job.provider_id.clone(), kind));
+        }
+    }
+
+    async fn run_job_once(
+        &self,
+        secrets: &SecretStore,
+        req: SubmitJobRequest,
+        extras: JobExtras,
+        exclude: &[String],
+        fell_back: Option<&(String, ProviderFailureKind)>,
     ) -> Result<GenerationJobResult, CoreError> {
         let prompt = req.prompt.trim().to_string();
         let has_lines = extras
@@ -1506,7 +1724,9 @@ impl StudioStore {
             task,
             req.provider_override.as_deref(),
             req.model_override.as_deref(),
+            exclude,
         )?;
+        let note = fell_back.map(|(from, kind)| fallback_note(from, *kind, &spec));
         let ctx = self.provider_ctx(&spec.provider_id, secrets)?;
         let op = self.build_operation(&req, &extras, &prompt, &spec)?;
 
@@ -1572,6 +1792,13 @@ impl StudioStore {
         };
         let job_id =
             self.insert_running_job(&req, task, &spec, &prompt, &stored_params, per_item_cents)?;
+        if let Some(note) = &note {
+            let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+            conn.execute(
+                "UPDATE generation_jobs SET note = ?2 WHERE id = ?1",
+                params![job_id, note],
+            )?;
+        }
 
         let exec = match cached {
             Some(hit) => Ok(hit),
@@ -2168,6 +2395,12 @@ impl StudioStore {
             )?
         };
         let job = self.get_job(job_id)?;
+        if updated > 0
+            && let Some(kind) = job.failure_kind
+            && is_account_failure(kind)
+        {
+            self.record_provider_alert(&job.provider_id, kind, &safe)?;
+        }
         // Only the poller that actually failed the job records the probe, so a
         // late loser of a race can't overwrite a successful screen test.
         if updated > 0 && job.target_kind == "onboarding_probe" {
@@ -2187,6 +2420,11 @@ impl StudioStore {
         job: &GenerationJob,
         asset: Option<&MediaAsset>,
     ) -> Result<(), CoreError> {
+        // Real paid work succeeded, so the account works again. Free replays
+        // (cache hits) prove nothing about the account.
+        if job.actual_cost_cents.is_some_and(|c| c > 0) {
+            self.clear_provider_alert(&job.provider_id, None)?;
+        }
         if let Err(err) = self.finalize_job(job, asset) {
             let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
             conn.execute(
@@ -2738,7 +2976,7 @@ fn usd_to_cents(usd: f64) -> u32 {
 }
 
 /// Estimate units for a job of `modality`.
-fn units_for(
+pub(crate) fn units_for(
     spec: &ModelSpec,
     modality: Modality,
     prompt: &str,
@@ -2881,7 +3119,7 @@ fn sanitize_error_message(msg: &str, secret: Option<&str>) -> String {
 const JOB_COLUMNS: &str = "id, project_id, target_kind, target_id, modality, provider_id, model_id,
     prompt, status, estimated_cost_cents, actual_cost_cents, output_asset_id,
     output_text, error_message, created_at_ms, started_at_ms, completed_at_ms,
-    task, remote_json IS NOT NULL, progress, cost_unknown";
+    task, remote_json IS NOT NULL, progress, cost_unknown, note";
 
 fn map_job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<GenerationJob, CoreError>> {
     let modality_str: String = row.get(4)?;
@@ -2915,13 +3153,14 @@ fn map_job_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<GenerationJob
             is_remote: row.get::<_, i64>(18)? != 0,
             progress: progress.map(|p| p as f32),
             cost_unknown: row.get::<_, i64>(20)? != 0,
+            note: row.get(21)?,
         })
     };
     Ok(build())
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::Path;
 
     use serde_json::{Value, json};
@@ -2933,7 +3172,7 @@ mod tests {
     use crate::library::ElementKind;
     use crate::production::CreateVideoRequest;
 
-    fn media_bytes(
+    pub(crate) fn media_bytes(
         dir: &Path,
         name: &str,
         make: impl FnOnce(&Path) -> Result<(), CoreError>,
@@ -2945,17 +3184,17 @@ mod tests {
         bytes
     }
 
-    fn b64(bytes: &[u8]) -> String {
+    pub(crate) fn b64(bytes: &[u8]) -> String {
         use base64::Engine as _;
         base64::engine::general_purpose::STANDARD.encode(bytes)
     }
 
-    fn interaction(id: &str, status: &str, content: Value) -> Value {
+    pub(crate) fn interaction(id: &str, status: &str, content: Value) -> Value {
         json!({"id": id, "status": status, "object": "interaction",
                "steps": [{"type": "model_output", "content": content}]})
     }
 
-    async fn anthropic_mock(logline: &str) -> MockProvider {
+    pub(crate) async fn anthropic_mock(logline: &str) -> MockProvider {
         MockProvider::start(vec![
             MockRoute::json(
                 "GET",
@@ -2978,7 +3217,7 @@ mod tests {
         .await
     }
 
-    fn google_listing() -> MockRoute {
+    pub(crate) fn google_listing() -> MockRoute {
         MockRoute::json(
             "GET",
             "/v1beta/models",
@@ -2989,7 +3228,7 @@ mod tests {
         )
     }
 
-    fn open_store(dir: &Path) -> StudioStore {
+    pub(crate) fn open_store(dir: &Path) -> StudioStore {
         let store = StudioStore::open_in_dir(dir).expect("open store");
         store.set_demo_providers(false);
         store
