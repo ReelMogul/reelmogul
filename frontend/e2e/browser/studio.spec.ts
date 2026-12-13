@@ -461,8 +461,13 @@ test("First-run setup: real services by capability, gated on a proven screen tes
   };
   let server: ChildProcess | null = startServer(dataDir, serverPort, serverToken, env);
   const consoleErrors: string[] = [];
+  // The test stops the server on purpose; requests made while it is down
+  // fail with connection errors that say nothing about the app.
+  let serverDown = false;
   page.on("console", (msg) => {
-    if (msg.type() === "error") consoleErrors.push(msg.text());
+    if (msg.type() !== "error") return;
+    if (serverDown && msg.text().includes("ERR_CONNECTION_REFUSED")) return;
+    consoleErrors.push(msg.text());
   });
 
   try {
@@ -530,10 +535,13 @@ test("First-run setup: real services by capability, gated on a proven screen tes
     await expect(page.getByTestId("setup-screen")).toHaveCount(0);
 
     // Restart: setup stays finished; keys live outside the database.
+    serverDown = true;
     await stopProcess(server);
     server = startServer(dataDir, serverPort, serverToken, env);
     await waitForHealth(serverUrl, server);
     await page.reload();
+    await expect(page.getByTestId("studio-shell")).toBeVisible();
+    serverDown = false;
     await expect(page.getByTestId("studio-shell")).toBeVisible();
     await expect(page.getByTestId("setup-screen")).toHaveCount(0);
     const key = Buffer.from("AIzaSyGoodMockKey1234");
