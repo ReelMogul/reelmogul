@@ -376,6 +376,62 @@ pub fn generate_demo_video(
     Ok(())
 }
 
+/// Parses `"16:9"` into a width/height ratio.
+pub fn parse_aspect(aspect: &str) -> Option<f64> {
+    let (w, h) = aspect.trim().split_once(':')?;
+    let (w, h) = (w.trim().parse::<f64>().ok()?, h.trim().parse::<f64>().ok()?);
+    (w > 0.0 && h > 0.0).then_some(w / h)
+}
+
+static CROP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Center-crops an image to `aspect` (e.g. `"16:9"`) when it is more than 2%
+/// off, returning PNG bytes; `None` when it already fits or can't be read.
+/// Used to give image-to-video models an opening frame of the shot's shape,
+/// since they follow the frame's aspect.
+pub fn crop_image_to_aspect(bytes: &[u8], aspect: &str) -> Result<Option<Vec<u8>>, CoreError> {
+    let Some(target) = parse_aspect(aspect) else {
+        return Ok(None);
+    };
+    let seq = CROP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir();
+    let src = dir.join(format!("reelmogul-crop-{}-{seq}.img", std::process::id()));
+    let dst = dir.join(format!("reelmogul-crop-{}-{seq}.png", std::process::id()));
+    std::fs::write(&src, bytes)?;
+    let result = (|| -> Result<Option<Vec<u8>>, CoreError> {
+        let probe = probe_media(&src, "frame.png")?;
+        let (Some(w), Some(h)) = (probe.width, probe.height) else {
+            return Ok(None);
+        };
+        let current = f64::from(w) / f64::from(h);
+        if (current / target - 1.0).abs() <= 0.02 {
+            return Ok(None);
+        }
+        let (cw, ch) = if current > target {
+            (((f64::from(h) * target) as u32) & !1, h & !1)
+        } else {
+            (w & !1, ((f64::from(w) / target) as u32) & !1)
+        };
+        let output = Command::new(resolve_ffmpeg())
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&src)
+            .args(["-vf", &format!("crop={cw}:{ch}"), "-frames:v", "1"])
+            .arg(&dst)
+            .output()
+            .map_err(|e| CoreError::MediaTool(format!("failed to run ffmpeg: {e}")))?;
+        if !output.status.success() {
+            return Err(CoreError::MediaTool(format!(
+                "ffmpeg crop failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(Some(std::fs::read(&dst)?))
+    })();
+    let _ = std::fs::remove_file(&src);
+    let _ = std::fs::remove_file(&dst);
+    result
+}
+
 /// Generates a deterministic cinema still PNG via FFmpeg.
 pub fn generate_demo_image(
     dst: &Path,
@@ -442,6 +498,36 @@ fn sanitize_hex_color(input: &str) -> String {
         stripped.to_ascii_lowercase()
     } else {
         "1f2937".to_string()
+    }
+}
+
+#[cfg(test)]
+mod crop_tests {
+    use super::*;
+
+    #[test]
+    fn crops_opening_frames_to_the_shot_aspect() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let p = dir.path().join("still.png");
+        generate_demo_image(&p, "#0ea5e9", 1536, 1024).unwrap();
+        let bytes = std::fs::read(&p).unwrap();
+        let cropped = crop_image_to_aspect(&bytes, "16:9")
+            .unwrap()
+            .expect("3:2 gets cropped");
+        let out = dir.path().join("out.png");
+        std::fs::write(&out, &cropped).unwrap();
+        let probe = probe_media(&out, "out.png").unwrap();
+        let (w, h) = (probe.width.unwrap(), probe.height.unwrap());
+        assert!(
+            (f64::from(w) / f64::from(h) - 16.0 / 9.0).abs() < 0.01,
+            "{w}x{h}"
+        );
+        assert_eq!(h, 864);
+
+        generate_demo_image(&p, "#0ea5e9", 1280, 720).unwrap();
+        let fits = std::fs::read(&p).unwrap();
+        assert!(crop_image_to_aspect(&fits, "16:9").unwrap().is_none());
+        assert!(crop_image_to_aspect(&fits, "").unwrap().is_none());
     }
 }
 

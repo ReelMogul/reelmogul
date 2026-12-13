@@ -62,7 +62,13 @@ fn image_spec(id: &str, name: &str, usd: f64, lifecycle: Lifecycle, note: &str) 
         capabilities: vec![Capability::ImageGenerate, Capability::ImageReference],
         constraints: ModelConstraints {
             aspect_ratios: vec!["16:9".into(), "9:16".into(), "1:1".into()],
-            resolutions: vec!["1536x1024".into(), "1024x1536".into(), "1024x1024".into()],
+            resolutions: vec![
+                "1536x864".into(),
+                "864x1536".into(),
+                "1536x1024".into(),
+                "1024x1536".into(),
+                "1024x1024".into(),
+            ],
             max_reference_images: IMAGE_MAX_REFS,
             ..ModelConstraints::default()
         },
@@ -502,8 +508,16 @@ pub async fn text(
 // Images (GPT Image)
 // ---------------------------------------------------------------------------
 
-/// Maps an aspect ratio to the nearest standard GPT Image size.
+/// Maps an aspect ratio to a GPT Image size. Film frames get exact custom
+/// sizes (multiples of 16 within the documented pixel range) so stills match
+/// the 16:9 / 9:16 picture instead of the nearest 3:2 preset, which made
+/// image-to-video takes come back 4:3 and pillarboxed (seen live, 2026-12).
 fn image_size(aspect_ratio: &str) -> &'static str {
+    match aspect_ratio.trim() {
+        "16:9" => return "1536x864",
+        "9:16" => return "864x1536",
+        _ => {}
+    }
     let parsed = aspect_ratio
         .split_once(':')
         .and_then(|(w, h)| Some((w.trim().parse::<f64>().ok()?, h.trim().parse::<f64>().ok()?)));
@@ -930,7 +944,7 @@ mod tests {
             b["prompt"],
             "Harbor at night, rain.\nAvoid: text, watermarks"
         );
-        assert_eq!(b["size"], "1024x1536");
+        assert_eq!(b["size"], "864x1536");
         assert_eq!(b["quality"], "high");
         assert_eq!(b["output_format"], "png");
         assert_eq!(b["n"], 1);
@@ -978,7 +992,7 @@ mod tests {
             json!([{"image_url": "data:image/png;base64,AQI="},
                    {"image_url": "data:image/png;base64,AQI="}])
         );
-        assert_eq!(b["size"], "1536x1024");
+        assert_eq!(b["size"], "1536x864");
         assert!(b.get("input_fidelity").is_none());
     }
 
@@ -1015,8 +1029,10 @@ mod tests {
 
     #[test]
     fn maps_aspect_ratios_to_sizes() {
-        assert_eq!(image_size("16:9"), "1536x1024");
-        assert_eq!(image_size("9:16"), "1024x1536");
+        assert_eq!(image_size("16:9"), "1536x864");
+        assert_eq!(image_size("9:16"), "864x1536");
+        assert_eq!(image_size("3:2"), "1536x1024");
+        assert_eq!(image_size("2:3"), "1024x1536");
         assert_eq!(image_size("1:1"), "1024x1024");
         assert_eq!(image_size("2.39:1"), "1536x1024");
         assert_eq!(image_size("4:5"), "1024x1536");

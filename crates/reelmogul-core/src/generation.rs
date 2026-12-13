@@ -1644,6 +1644,17 @@ impl StudioStore {
                 let start_frame = match &extras.start_frame_asset_id {
                     Some(id) if spec.has(Capability::VideoImage) => {
                         self.load_image(id, RefRole::Object, "opening frame")?
+                            .map(|mut img| {
+                                // Image-to-video models follow the opening
+                                // frame's shape; give them the shot's.
+                                if let Ok(Some(png)) =
+                                    media::crop_image_to_aspect(&img.bytes, &aspect)
+                                {
+                                    img.bytes = Arc::new(png);
+                                    img.mime_type = "image/png".to_string();
+                                }
+                                img
+                            })
                     }
                     _ => None,
                 };

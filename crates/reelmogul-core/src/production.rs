@@ -765,7 +765,7 @@ impl StudioStore {
             "INSERT INTO videos (
                 id, project_id, title, episode_number, synopsis, script_text,
                 fps_num, fps_den, width, height, created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 24, 1, 640, 360, ?7, ?7)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 24, 1, 1280, 720, ?7, ?7)",
             params![
                 id,
                 req.project_id,

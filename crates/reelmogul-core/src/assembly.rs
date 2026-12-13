@@ -154,7 +154,7 @@ pub fn compile_animatic_mp4(
     let mut concat_inputs = String::new();
     for i in 0..shots.len() {
         filter_parts.push(format!(
-            "[{i}:v]scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={fps},format=yuv420p[v{i}]"
+            "[{i}:v]scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},setsar=1,fps={fps},format=yuv420p[v{i}]"
         ));
         concat_inputs.push_str(&format!("[v{i}]"));
     }
@@ -381,11 +381,11 @@ pub fn compile_master_mp4(plan: &MasterAssemblyPlan, dst: &Path) -> Result<(), C
         if sh.is_video {
             // Reset PTS to 0 BEFORE fps/tpad/trim and normalize timebase so mixed video+still xfade never mismatches!
             filter_parts.push(format!(
-                "[{in_idx}:v]setpts=PTS-STARTPTS,scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={fps},settb=1/{fps},format=yuv420p,tpad=stop_mode=clone:stop_duration={dur_s},trim=duration={dur_s},setpts=PTS-STARTPTS[v{i}]"
+                "[{in_idx}:v]setpts=PTS-STARTPTS,scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1,fps={fps},settb=1/{fps},format=yuv420p,tpad=stop_mode=clone:stop_duration={dur_s},trim=duration={dur_s},setpts=PTS-STARTPTS[v{i}]"
             ));
         } else {
             filter_parts.push(format!(
-                "[{in_idx}:v]setpts=PTS-STARTPTS,scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={fps},settb=1/{fps},format=yuv420p[v{i}]"
+                "[{in_idx}:v]setpts=PTS-STARTPTS,scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1,fps={fps},settb=1/{fps},format=yuv420p[v{i}]"
             ));
         }
     }
@@ -842,8 +842,8 @@ mod tests {
             .render_video_animatic(&video.id)
             .expect("render animatic");
         assert_eq!(animatic.mime_type, "video/mp4");
-        assert_eq!(animatic.width, Some(640));
-        assert_eq!(animatic.height, Some(360));
+        assert_eq!(animatic.width, Some(1280));
+        assert_eq!(animatic.height, Some(720));
         let dur_ms = animatic.duration_ms.expect("animatic duration");
         assert!(dur_ms >= 5_000, "expected >= 5s animatic, got {dur_ms}ms");
 
@@ -915,8 +915,8 @@ mod tests {
             .assemble_video_master(&video.id)
             .expect("assemble master");
         assert_eq!(master.mime_type, "video/mp4");
-        assert_eq!(master.width, Some(640));
-        assert_eq!(master.height, Some(360));
+        assert_eq!(master.width, Some(1280));
+        assert_eq!(master.height, Some(720));
         assert!(master.duration_ms.unwrap_or(0) >= 4_000);
         assert_eq!(asm.master_asset_id.as_deref(), Some(master.id.as_str()));
         assert!(!asm.is_stale);

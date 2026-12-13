@@ -959,7 +959,7 @@ test("Phase 4 Tier 2: Script-First SLOPCANNON Guided Flow, Writer's Room breakdo
             (el) =>
               el instanceof HTMLVideoElement &&
               el.readyState >= 1 &&
-              el.videoWidth === 640 &&
+              el.videoWidth === 1280 &&
               el.duration >= 8.0 &&
               !el.error,
           ),
@@ -1140,7 +1140,7 @@ test("Phase 5 Tier 2: Director's Room takes & selective staleness, Screening Roo
             (el) =>
               el instanceof HTMLVideoElement &&
               el.readyState >= 1 &&
-              el.videoWidth === 640 &&
+              el.videoWidth === 1280 &&
               el.duration >= 7.0 &&
               !el.error,
           ),
@@ -1329,7 +1329,7 @@ test("Phase 6 Acceptance: Two-Episode Micro-Drama end-to-end (cast reuse, select
             (el) =>
               el instanceof HTMLVideoElement &&
               el.readyState >= 1 &&
-              el.videoWidth === 640 &&
+              el.videoWidth === 1280 &&
               !el.error,
           ),
         { timeout: 15_000 },
@@ -1516,7 +1516,7 @@ Copy that, Mara. Telemetry looks steady.`;
             (el) =>
               el instanceof HTMLVideoElement &&
               el.readyState >= 1 &&
-              el.videoWidth === 640 &&
+              el.videoWidth === 1280 &&
               !el.error,
           ),
         { timeout: 15_000 },
