@@ -114,6 +114,91 @@ pub struct DialogueLine {
     pub delivery: String,
 }
 
+impl AudioIntent {
+    /// Whether the generation should carry any sound.
+    pub fn wants_audio(&self) -> bool {
+        !matches!(self, Self::Silent)
+    }
+
+    /// Prompt text expressing the intent, shared by every adapter so all video
+    /// models are directed the same way. Empty-free: always says something,
+    /// because models with always-on audio otherwise invent dialogue.
+    pub fn prompt_clause(&self) -> String {
+        match self {
+            Self::Silent => "Sound: none. No dialogue, no speech, no music.".to_string(),
+            Self::Ambient { description } => {
+                let amb = description.trim();
+                if amb.is_empty() {
+                    "Sound: natural ambience and effects only. No dialogue, no speech, no music."
+                        .to_string()
+                } else {
+                    format!(
+                        "Sound: {amb}. Ambience and effects only. No dialogue, no speech, no music."
+                    )
+                }
+            }
+            Self::Dialogue { lines, ambience } => {
+                let mut out = String::from("Dialogue, spoken on screen with accurate lip sync:");
+                for l in lines {
+                    let mut voice = Vec::new();
+                    if !l.voice_description.trim().is_empty() {
+                        voice.push(l.voice_description.trim());
+                    }
+                    if !l.delivery.trim().is_empty() {
+                        voice.push(l.delivery.trim());
+                    }
+                    let speaker = l.speaker.trim().to_uppercase();
+                    if voice.is_empty() {
+                        out.push_str(&format!("\n{speaker}: \"{}\"", l.text.trim()));
+                    } else {
+                        out.push_str(&format!(
+                            "\n{speaker} ({}): \"{}\"",
+                            voice.join("; "),
+                            l.text.trim()
+                        ));
+                    }
+                }
+                let amb = ambience.trim();
+                out.push_str(if amb.is_empty() {
+                    "\nSound: natural ambience under the dialogue. No music."
+                } else {
+                    "\nSound: "
+                });
+                if !amb.is_empty() {
+                    out.push_str(amb);
+                    out.push_str(" under the dialogue. No music.");
+                }
+                out
+            }
+        }
+    }
+}
+
+/// Describes labeled reference images for models without per-image role
+/// fields: "Image 2 is the character Mara. Image 3 is the location Harbor."
+/// `first_index` is the 1-based position of the first reference among all
+/// images sent (e.g. 2 when a start frame is image 1).
+pub fn reference_legend(refs: &[ImageInput], first_index: usize) -> String {
+    refs.iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let what = match r.role {
+                RefRole::Character => "the character",
+                RefRole::Location => "the location",
+                RefRole::Style => "the visual style reference",
+                RefRole::Object => "the object",
+            };
+            let label = r.label.trim();
+            if label.is_empty() {
+                format!("Image {} is {what}.", first_index + i)
+            } else {
+                format!("Image {} is {what} {label}.", first_index + i)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Video generation.
 #[derive(Debug, Clone, Default)]
 pub struct VideoRequest {
@@ -442,6 +527,57 @@ mod tests {
         let msg = err.to_string();
         assert_eq!(failure_kind_of(&msg), Some(ProviderFailureKind::Billing));
         assert_eq!(failure_kind_of("provider error: plain"), None);
+    }
+
+    #[test]
+    fn audio_intent_prompt_clauses_direct_sound_explicitly() {
+        assert!(AudioIntent::Silent.prompt_clause().contains("No dialogue"));
+        assert!(!AudioIntent::Silent.wants_audio());
+        let amb = AudioIntent::Ambient {
+            description: "rain on tin roofs".into(),
+        };
+        assert!(amb.wants_audio());
+        assert!(amb.prompt_clause().starts_with("Sound: rain on tin roofs."));
+        let dlg = AudioIntent::Dialogue {
+            lines: vec![DialogueLine {
+                speaker: "Mara".into(),
+                text: "We're late.".into(),
+                voice_description: "low, warm".into(),
+                delivery: "whispered".into(),
+            }],
+            ambience: "harbor wind".into(),
+        };
+        let c = dlg.prompt_clause();
+        assert!(
+            c.contains("MARA (low, warm; whispered): \"We're late.\""),
+            "{c}"
+        );
+        assert!(
+            c.ends_with("harbor wind under the dialogue. No music."),
+            "{c}"
+        );
+    }
+
+    #[test]
+    fn reference_legend_numbers_and_labels_images() {
+        let img = |role, label: &str| ImageInput {
+            mime_type: "image/png".into(),
+            bytes: Arc::new(vec![1, 2]),
+            role,
+            label: label.into(),
+        };
+        let legend = reference_legend(
+            &[img(RefRole::Character, "Mara"), img(RefRole::Location, "")],
+            2,
+        );
+        assert_eq!(
+            legend,
+            "Image 2 is the character Mara. Image 3 is the location."
+        );
+        assert_eq!(
+            img(RefRole::Style, "").data_url(),
+            "data:image/png;base64,AQI="
+        );
     }
 
     #[test]

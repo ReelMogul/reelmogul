@@ -20,7 +20,7 @@ pub use request::{
     AudioIntent, DialogueLine, ImageInput, ImageRequest, MediaOutput, MusicRequest, PollResult,
     ProviderCtx, ProviderFailure, ProviderFailureKind, RefRole, RemoteJob, SfxRequest, SpeechLine,
     SpeechRequest, Submission, TextOutput, TextRequest, Usage, VerifyResult, VideoRequest,
-    failure_kind_of,
+    failure_kind_of, reference_legend,
 };
 pub use routing::{
     ConnectSuggestion, NeedCoverage, ProductionTask, StudioNeed, TaskFit, best_model_for, coverage,
