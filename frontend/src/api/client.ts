@@ -42,6 +42,7 @@ import type {
   ProviderOverview,
   ProviderStatus,
   PullState,
+  ScreenplayDraft,
   ScriptBreakdownResult,
   ServerConnection,
   Shot,
@@ -197,6 +198,20 @@ export const api = {
   getOllamaStatus: () => callApi<OllamaStatus>("get_ollama_status"),
   pullOllamaModel: (model: string) =>
     callApi<PullState>("pull_ollama_model", { model }),
+  draftScreenplay: (
+    projectId: string,
+    videoId: string | null,
+    brief: string,
+    targetMinutes: number,
+    confirmPaid: boolean,
+  ) =>
+    callApi<ScreenplayDraft>("draft_screenplay", {
+      projectId,
+      ...(videoId ? { videoId } : {}),
+      brief,
+      targetMinutes,
+      confirmPaid,
+    }),
   setTakeUseAudio: (takeId: string, useAudio: boolean) =>
     callApi<Take>("set_take_use_audio", { takeId, useAudio }),
   castCharacterVoice: (

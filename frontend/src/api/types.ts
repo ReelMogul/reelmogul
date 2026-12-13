@@ -756,6 +756,13 @@ export type Scene = {
 	updated_at_ms: string,
 };
 
+/**  A drafted screenplay ready to paste into the Writer's Room. */
+export type ScreenplayDraft = {
+	text: string,
+	scene_count: number,
+	job: GenerationJobResult,
+};
+
 /**  Summary returned after parsing & extracting a script into scenes, shots, and cast/locations. */
 export type ScriptBreakdownResult = {
 	detail: VideoDetail,

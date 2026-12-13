@@ -22,6 +22,7 @@ pub mod project;
 pub mod secrets;
 pub mod storage;
 pub mod takes;
+pub mod writing;
 
 pub use assembly::{
     AnimaticShotInput, MasterAssemblyPlan, MasterShotInput, compile_animatic_mp4,
@@ -67,6 +68,7 @@ pub use takes::{
     AssemblyConfig, GeneratedTakeResult, SyncPlan, Take, UpdateAssemblyRequest, clean_speaker,
     is_off_screen_speaker, plan_shot_sync,
 };
+pub use writing::{ScreenplayDraft, clean_screenplay_output};
 
 /// Returns the crate version string.
 pub const fn version() -> &'static str {

@@ -131,6 +131,8 @@ pub async fn text(
     let snippet = req.prompt.trim();
     let text = if let Some(schema) = &req.json_schema {
         demo_json_for_schema(schema).to_string()
+    } else if req.system.as_deref().is_some_and(|s| s.contains("Fountain")) {
+        demo_screenplay(snippet)
     } else {
         format!(
             "STUDIO SYNTHESIS ({})\n\nDirectorial Beat:\n{snippet}\n\nVisual Notes:\n- Framing: 35mm anamorphic medium-wide, subtle atmospheric haze\n- Lighting: Warm amber practicals against deep indigo shadow fill\n- Continuity: Preserve locked cast wardrobe and location geometry",
@@ -143,6 +145,21 @@ pub async fn text(
         usage: Usage::default(),
         cost_usd: Some(0.0),
     })
+}
+
+/// Placeholder two-scene screenplay in the Fountain subset the parser reads,
+/// using the first named character from the brief when there is one.
+fn demo_screenplay(brief: &str) -> String {
+    let speaker = brief
+        .lines()
+        .find_map(|l| l.strip_prefix("Characters: "))
+        .and_then(|c| c.split([';', '(']).next())
+        .map(|n| n.trim().to_uppercase())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "MARA".to_string());
+    format!(
+        "INT. STUDIO SOUNDSTAGE - NIGHT\n\nA single work light hums over an empty set.\n\n{speaker}\nPlaces, everyone.\n\nEXT. BACKLOT - DAWN\n\nFog lifts off the painted city.\n\n{speaker}\nAnd that's a wrap."
+    )
 }
 
 /// Minimal valid instance of a JSON schema (objects, arrays, strings, numbers,
@@ -266,6 +283,14 @@ pub async fn sfx(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn demo_screenplay_parses_into_scenes() {
+        let s = demo_screenplay("Project: X\nCharacters: JUNO (pilot); MARA");
+        let parsed = crate::production::parse_screenplay(&s);
+        assert_eq!(parsed.scenes.len(), 2);
+        assert!(s.contains("JUNO\nPlaces"));
+    }
 
     #[test]
     fn demo_json_satisfies_schema_shape() {

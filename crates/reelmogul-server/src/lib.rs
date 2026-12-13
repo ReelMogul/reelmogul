@@ -165,6 +165,25 @@ struct OllamaModelArgs {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
+struct DraftScreenplayArgs {
+    project_id: String,
+    #[serde(default)]
+    video_id: Option<String>,
+    #[serde(default)]
+    brief: String,
+    #[serde(default = "default_target_minutes")]
+    target_minutes: f32,
+    #[serde(default)]
+    confirm_paid: bool,
+}
+
+fn default_target_minutes() -> f32 {
+    2.0
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct TakeUseAudioArgs {
     take_id: String,
     use_audio: bool,
@@ -978,6 +997,21 @@ async fn dispatch_api(
         "get_ollama_status" => api_result(ollama_status(&state).await),
         "pull_ollama_model" => match serde_json::from_value::<OllamaModelArgs>(args) {
             Ok(parsed) => api_result(start_ollama_pull(&state, parsed.model)),
+            Err(err) => bad_args(err),
+        },
+        "draft_screenplay" => match serde_json::from_value::<DraftScreenplayArgs>(args) {
+            Ok(parsed) => api_result(
+                store
+                    .draft_screenplay(
+                        &state.secrets,
+                        &parsed.project_id,
+                        parsed.video_id.as_deref(),
+                        &parsed.brief,
+                        parsed.target_minutes,
+                        parsed.confirm_paid,
+                    )
+                    .await,
+            ),
             Err(err) => bad_args(err),
         },
         "set_take_use_audio" => match serde_json::from_value::<TakeUseAudioArgs>(args) {
@@ -1809,8 +1843,8 @@ mod tests {
         GenerationJobResult, GuideStep, ImportLibraryResult, ImportProjectResult, JobStatus,
         LibraryElement, MediaAsset, MediaKind, OnboardingStatus, PingInfo, ProductionGuide,
         Project, ProjectAttachment, ProjectBible, ProviderConfig, ProviderOverview, ProviderStatus,
-        ProviderVoice, RouteOption, Scene, ScriptBreakdownResult, SecretStatus, Shot,
-        StudioSettings, StylePreset, Take, TaskRoute, Video, VideoDetail, VoiceCasting,
+        ProviderVoice, RouteOption, Scene, ScreenplayDraft, ScriptBreakdownResult, SecretStatus,
+        Shot, StudioSettings, StylePreset, Take, TaskRoute, Video, VideoDetail, VoiceCasting,
     };
     use specta::Types;
     use specta_typescript::Typescript;
@@ -1992,6 +2026,7 @@ mod tests {
             .register::<PullState>()
             .register::<PullProgress>()
             .register::<RecommendedModel>()
+            .register::<ScreenplayDraft>()
             .register::<VoiceCasting>()
             .register::<ProviderVoice>()
             .register::<BudgetSummary>()
