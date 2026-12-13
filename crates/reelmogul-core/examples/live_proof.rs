@@ -585,7 +585,9 @@ async fn film(
         .analyze_and_populate_video(&video.id, true)
         .map_err(e)?
         .detail;
-    const MAX_SHOTS: usize = 8;
+    // Shoot every shot (bounded for budget safety); unshot shots would fall
+    // back to placeholder slates in the cut.
+    const MAX_SHOTS: usize = 16;
     println!(
         "{} shots parsed; shooting the first {}",
         detail.shots.len(),
@@ -642,15 +644,22 @@ async fn film(
                 role == "dialogue"
             }
             Err(x) => {
-                report.record(
-                    "-",
-                    &format!("{label} take"),
-                    "-",
-                    "FAILED",
-                    0,
-                    t.elapsed().as_secs_f32(),
-                    &x.to_string(),
-                );
+                let msg = x.to_string();
+                // No connected video service is a coverage gap (the cut falls
+                // back to the still), not a failure, as for score and sound.
+                if ai::failure_kind_of(&msg) == Some(ai::ProviderFailureKind::NotConnected) {
+                    println!("{label} take: no connected video service; using the still");
+                } else {
+                    report.record(
+                        "-",
+                        &format!("{label} take"),
+                        "-",
+                        "FAILED",
+                        0,
+                        t.elapsed().as_secs_f32(),
+                        &msg,
+                    );
+                }
                 false
             }
         };
