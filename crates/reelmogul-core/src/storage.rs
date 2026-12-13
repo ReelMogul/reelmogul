@@ -36,6 +36,9 @@ pub struct StudioStore {
     pub(crate) foreground_wait_ms: std::sync::atomic::AtomicU64,
     /// Remote jobs currently being polled by this process.
     pub(crate) active_polls: Mutex<std::collections::HashSet<String>>,
+    /// Opt-in replay cache for identical generation requests (film test
+    /// loop only; never enabled by the app).
+    pub(crate) generation_cache: Mutex<Option<PathBuf>>,
 }
 
 /// Maximum decoded size accepted by base64 media upload (48 MiB).
@@ -114,6 +117,7 @@ impl StudioStore {
                 crate::generation::DEFAULT_FOREGROUND_WAIT_MS,
             ),
             active_polls: Mutex::new(std::collections::HashSet::new()),
+            generation_cache: Mutex::new(None),
         })
     }
 

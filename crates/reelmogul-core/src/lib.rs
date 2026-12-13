@@ -19,6 +19,7 @@ pub mod library;
 pub mod media;
 pub mod production;
 pub mod project;
+pub mod review;
 pub mod secrets;
 pub mod storage;
 pub mod takes;
@@ -62,6 +63,11 @@ pub use production::{
     UpdateShotRequest, Video, VideoDetail, evaluate_production_guide, parse_screenplay,
 };
 pub use project::{MediaAsset, PingInfo, Project, StudioSettings};
+pub use review::{
+    DialogueCheck, DialogueVerdict, FilmMetrics, FilmReview, FilmScores, IssueCategory,
+    IssueSource, ReviewCost, ReviewIssue, ReviewOptions, Segment, Severity, ShotReview, ShotSource,
+    TranscriptInfo, VisionCritique, VisionScores,
+};
 pub use secrets::{SECRETS_FILE_ENV, SecretStatus, SecretStore};
 pub use storage::{DATA_DIR_ENV, StudioStore};
 pub use takes::{

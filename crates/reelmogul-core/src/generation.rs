@@ -489,6 +489,9 @@ struct StoredJobParams {
     json_schema: Option<serde_json::Value>,
     #[serde(default)]
     labeled_refs: Vec<StoredRef>,
+    /// Replay-cache key when the generation cache is enabled.
+    #[serde(default)]
+    cache_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -586,6 +589,95 @@ impl StudioStore {
             self.foreground_wait_ms
                 .load(std::sync::atomic::Ordering::Relaxed),
         )
+    }
+
+    /// Enables the replay cache for identical generation requests in `dir`
+    /// (the film test loop). Never enabled by the app: a normal "shoot
+    /// again" must always make a new take.
+    pub fn set_generation_cache(&self, dir: Option<&std::path::Path>) -> Result<(), CoreError> {
+        if let Some(d) = dir {
+            fs::create_dir_all(d)?;
+        }
+        *self
+            .generation_cache
+            .lock()
+            .map_err(|_| CoreError::LockPoisoned)? = dir.map(std::path::Path::to_path_buf);
+        Ok(())
+    }
+
+    fn generation_cache_dir(&self) -> Result<Option<std::path::PathBuf>, CoreError> {
+        Ok(self
+            .generation_cache
+            .lock()
+            .map_err(|_| CoreError::LockPoisoned)?
+            .clone())
+    }
+
+    fn cache_load(&self, key: &str) -> Result<Option<Executed>, CoreError> {
+        let Some(dir) = self.generation_cache_dir()? else {
+            return Ok(None);
+        };
+        let Ok(meta) = fs::read_to_string(dir.join(format!("{key}.json"))) else {
+            return Ok(None);
+        };
+        let Ok(entry) = serde_json::from_str::<CachedOutput>(&meta) else {
+            return Ok(None);
+        };
+        Ok(match entry {
+            CachedOutput::Text { text, model } => Some(Executed::Text(ai::TextOutput {
+                text,
+                model,
+                usage: ai::Usage::default(),
+                cost_usd: Some(0.0),
+            })),
+            CachedOutput::Media {
+                mime_type,
+                ext,
+                model,
+            } => match fs::read(dir.join(format!("{key}.bin"))) {
+                Ok(bytes) => Some(Executed::Media(MediaOutput {
+                    bytes,
+                    mime_type,
+                    ext,
+                    model,
+                    cost_usd: Some(0.0),
+                })),
+                Err(_) => None,
+            },
+        })
+    }
+
+    fn cache_store_for_job(
+        &self,
+        job_id: &str,
+        entry: &CachedOutput,
+        bytes: Option<&[u8]>,
+    ) -> Result<(), CoreError> {
+        let Some(dir) = self.generation_cache_dir()? else {
+            return Ok(());
+        };
+        let params_json: String = {
+            let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+            conn.query_row(
+                "SELECT params_json FROM generation_jobs WHERE id = ?1",
+                params![job_id],
+                |r| r.get(0),
+            )?
+        };
+        let Some(key) = serde_json::from_str::<StoredJobParams>(&params_json)
+            .ok()
+            .and_then(|p| p.cache_key)
+        else {
+            return Ok(());
+        };
+        if let Some(b) = bytes {
+            fs::write(dir.join(format!("{key}.bin")), b)?;
+        }
+        fs::write(
+            dir.join(format!("{key}.json")),
+            serde_json::to_string(entry)?,
+        )?;
+        Ok(())
     }
 
     fn demo_enabled(&self) -> bool {
@@ -1418,8 +1510,19 @@ impl StudioStore {
         let ctx = self.provider_ctx(&spec.provider_id, secrets)?;
         let op = self.build_operation(&req, &extras, &prompt, &spec)?;
 
+        // Film-loop replay cache: an identical request replays its stored
+        // result for free instead of calling (and paying) the provider.
+        let cache_key = self
+            .generation_cache_dir()?
+            .map(|_| operation_cache_key(&spec, &op));
+        let cached = match &cache_key {
+            Some(k) => self.cache_load(k)?,
+            None => None,
+        };
+
         // Price: exact quote when offered, else catalog estimate.
         let quoted_cents = match (&spec.pricing, &op) {
+            _ if cached.is_some() => Some(0),
             (Pricing::Quote, Operation::Video(v)) => ai::quote(&ctx, &spec, v)
                 .await
                 .ok()
@@ -1465,11 +1568,15 @@ impl StudioStore {
                     label: r.label.clone(),
                 })
                 .collect(),
+            cache_key: cache_key.clone(),
         };
         let job_id =
             self.insert_running_job(&req, task, &spec, &prompt, &stored_params, per_item_cents)?;
 
-        let exec = self.execute_operation(&ctx, &spec, &op).await;
+        let exec = match cached {
+            Some(hit) => Ok(hit),
+            None => self.execute_operation(&ctx, &spec, &op).await,
+        };
         match exec {
             Ok(Executed::Text(out)) => self.complete_text_job(&job_id, &spec, out, per_item_cents),
             Ok(Executed::Media(out)) => self.complete_media_job(&job_id, out, per_item_cents),
@@ -1870,6 +1977,14 @@ impl StudioStore {
         out: ai::TextOutput,
         estimated_cents: u32,
     ) -> Result<GenerationJobResult, CoreError> {
+        self.cache_store_for_job(
+            job_id,
+            &CachedOutput::Text {
+                text: out.text.clone(),
+                model: out.model.clone(),
+            },
+            None,
+        )?;
         let cents = match out.cost_usd {
             Some(usd) => usd_to_cents(usd),
             None if out.usage.input_tokens + out.usage.output_tokens > 0 => ai::estimate_cents(
@@ -1921,6 +2036,15 @@ impl StudioStore {
                 output_asset: None,
             });
         }
+        self.cache_store_for_job(
+            job_id,
+            &CachedOutput::Media {
+                mime_type: out.mime_type.clone(),
+                ext: out.ext.clone(),
+                model: out.model.clone(),
+            },
+            Some(&out.bytes),
+        )?;
         let staging = next_staging_path(&self.data_dir, "genout", &out.ext);
         if let Some(parent) = staging.parent() {
             fs::create_dir_all(parent)?;
@@ -2516,6 +2640,88 @@ impl Operation {
             _ => 0,
         }
     }
+}
+
+/// What the replay cache stores per request (media bytes live beside it).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum CachedOutput {
+    Text {
+        text: String,
+        model: String,
+    },
+    Media {
+        mime_type: String,
+        ext: String,
+        model: String,
+    },
+}
+
+/// Stable hash of everything that determines a generation's output: the
+/// model and the full typed request, including reference image bytes.
+fn operation_cache_key(spec: &ModelSpec, op: &Operation) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    let mut put = |s: &str| {
+        h.update((s.len() as u64).to_le_bytes());
+        h.update(s.as_bytes());
+    };
+    put("v1");
+    put(&spec.provider_id);
+    put(&spec.model_id);
+    let images = |imgs: &[ImageInput]| -> String {
+        imgs.iter()
+            .map(|i| {
+                let d = Sha256::digest(i.bytes.as_slice());
+                format!(
+                    "{}:{:?}:{}:{}",
+                    hex::encode(d),
+                    i.role,
+                    i.label,
+                    i.mime_type
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("|")
+    };
+    let text = match op {
+        Operation::Text(r) => format!(
+            "text|{:?}|{}|{}|{:?}|{}",
+            r.system,
+            r.prompt,
+            images(&r.images),
+            r.json_schema.as_ref().map(|v| v.to_string()),
+            r.max_output_tokens
+        ),
+        Operation::Image(r) => format!(
+            "image|{}|{:?}|{}|{}|{}",
+            r.prompt,
+            r.negative_prompt,
+            images(&r.references),
+            r.aspect_ratio,
+            r.long_edge_px
+        ),
+        Operation::Video(r) => format!(
+            "video|{}|{:?}|{}|{}|{}|{}|{}|{}|{:?}",
+            r.prompt,
+            r.negative_prompt,
+            images(r.start_frame.as_slice()),
+            images(r.end_frame.as_slice()),
+            images(&r.references),
+            r.duration_s,
+            r.aspect_ratio,
+            r.resolution,
+            r.audio
+        ),
+        Operation::Speech(r) => format!("speech|{:?}", r.lines),
+        Operation::Music(r) => format!(
+            "music|{}|{}|{}|{:?}",
+            r.prompt, r.duration_s, r.instrumental, r.lyrics
+        ),
+        Operation::Sfx(r) => format!("sfx|{}|{}", r.prompt, r.duration_s),
+    };
+    put(&text);
+    hex::encode(h.finalize())
 }
 
 enum Executed {
@@ -3629,6 +3835,56 @@ mod tests {
         assert!(saved.onboarding_completed);
         assert!(store.get_settings().unwrap().onboarding_completed);
         assert_eq!(store.get_settings().unwrap().theme, "light");
+    }
+
+    #[tokio::test]
+    async fn generation_cache_replays_identical_requests_for_free() {
+        let dir = TempDir::new().expect("tmp");
+        let store = open_store(dir.path());
+        let secrets = SecretStore::isolated_file(dir.path().join("secrets.env"));
+        let anthropic = anthropic_mock("A keeper hears the sea answer.").await;
+        store
+            .set_base_url_override("anthropic", &anthropic.base_url)
+            .unwrap();
+        store
+            .connect_key(&secrets, "sk-ant-api03-test-key", None)
+            .await
+            .unwrap();
+
+        // Off by default: every run calls the provider.
+        let req = || SubmitJobRequest::new(ProductionTask::Screenplay, "Write a logline.");
+        store.run_generation_job(&secrets, req()).await.unwrap();
+        store.run_generation_job(&secrets, req()).await.unwrap();
+        assert_eq!(anthropic.requests_to("/v1/messages").len(), 2);
+
+        store
+            .set_generation_cache(Some(&dir.path().join("cache")))
+            .unwrap();
+        let first = store.run_generation_job(&secrets, req()).await.unwrap();
+        assert_eq!(
+            anthropic.requests_to("/v1/messages").len(),
+            3,
+            "miss calls the provider"
+        );
+        let replay = store.run_generation_job(&secrets, req()).await.unwrap();
+        assert_eq!(
+            anthropic.requests_to("/v1/messages").len(),
+            3,
+            "hit must not call it"
+        );
+        assert_eq!(replay.job.output_text, first.job.output_text);
+        assert_eq!(replay.job.actual_cost_cents, Some(0));
+        assert_eq!(replay.job.status, JobStatus::Completed);
+
+        // Any change to the request is a miss.
+        store
+            .run_generation_job(
+                &secrets,
+                SubmitJobRequest::new(ProductionTask::Screenplay, "Write a different logline."),
+            )
+            .await
+            .unwrap();
+        assert_eq!(anthropic.requests_to("/v1/messages").len(), 4);
     }
 
     #[test]
