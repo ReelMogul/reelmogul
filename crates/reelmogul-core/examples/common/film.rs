@@ -122,11 +122,14 @@ pub async fn run(
     (res, t.elapsed().as_secs_f32())
 }
 
+/// Makes the test film. With `fixed_script`, the screenplay is used as given
+/// instead of drafted, so loop iterations compare the same story.
 pub async fn film(
     store: &StudioStore,
     secrets: &SecretStore,
     outputs: &Path,
     report: &mut Report,
+    fixed_script: Option<&str>,
 ) -> Result<(PathBuf, String), String> {
     let e = |x: reelmogul_core::CoreError| x.to_string();
     let proj = store
@@ -245,29 +248,35 @@ pub async fn film(
         }
     }
 
-    // Screenplay drafted around the locked cast.
-    let t = Instant::now();
-    let draft = store
-        .draft_screenplay(
-            secrets,
-            &proj.id,
-            None,
-            "Exactly two short scenes in the HARBOR OFFICE at night. MARA notices the beam answering a ghost signal; JONAS recognizes the ship's call sign. At most three action paragraphs and three dialogue lines per scene.",
-            0.75,
-            true,
-        )
-        .await
-        .map_err(e)?;
-    report.record(
-        &draft.job.job.provider_id,
-        "screenplay",
-        &draft.job.job.model_id,
-        "ok",
-        draft.job.job.actual_cost_cents.unwrap_or(0),
-        t.elapsed().as_secs_f32(),
-        &format!("{} scenes", draft.scene_count),
-    );
-    std::fs::write(outputs.join("film-screenplay.fountain"), &draft.text)
+    // Screenplay: fixed (loop iterations) or drafted around the locked cast.
+    let script_text = match fixed_script {
+        Some(text) => text.to_string(),
+        None => {
+            let t = Instant::now();
+            let draft = store
+                .draft_screenplay(
+                    secrets,
+                    &proj.id,
+                    None,
+                    "Exactly two short scenes in the HARBOR OFFICE at night. MARA notices the beam answering a ghost signal; JONAS recognizes the ship's call sign. At most three action paragraphs and three dialogue lines per scene.",
+                    0.75,
+                    true,
+                )
+                .await
+                .map_err(e)?;
+            report.record(
+                &draft.job.job.provider_id,
+                "screenplay",
+                &draft.job.job.model_id,
+                "ok",
+                draft.job.job.actual_cost_cents.unwrap_or(0),
+                t.elapsed().as_secs_f32(),
+                &format!("{} scenes", draft.scene_count),
+            );
+            draft.text
+        }
+    };
+    std::fs::write(outputs.join("film-screenplay.fountain"), &script_text)
         .map_err(|x| x.to_string())?;
 
     let video = store
@@ -275,7 +284,7 @@ pub async fn film(
             project_id: proj.id.clone(),
             title: "Harbor Light".into(),
             synopsis: String::new(),
-            script_text: draft.text.clone(),
+            script_text: script_text.clone(),
         })
         .map_err(e)?;
     let detail = store

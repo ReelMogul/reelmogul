@@ -36,6 +36,8 @@ struct Args {
     providers: Vec<String>,
     no_vision: bool,
     no_transcribe: bool,
+    /// Fixed screenplay so iterations compare the same story.
+    script: Option<PathBuf>,
 }
 
 fn parse_args() -> Args {
@@ -48,6 +50,7 @@ fn parse_args() -> Args {
         providers: vec!["openai".into(), "venice".into()],
         no_vision: false,
         no_transcribe: false,
+        script: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -62,6 +65,7 @@ fn parse_args() -> Args {
                     .map(|v| v.split(',').map(|s| s.trim().to_string()).collect())
                     .unwrap_or(a.providers)
             }
+            "--script" => a.script = it.next().map(PathBuf::from),
             "--no-vision" => a.no_vision = true,
             "--no-transcribe" => a.no_transcribe = true,
             other => eprintln!("ignoring unknown argument {other}"),
@@ -244,7 +248,11 @@ async fn main() {
             let outputs = iter_dir.join("outputs");
             std::fs::create_dir_all(&outputs).expect("outputs");
             let mut report = Report::default();
-            let (path, video_id) = film(&store, &secrets, &outputs, &mut report)
+            let script = args
+                .script
+                .as_ref()
+                .map(|p| std::fs::read_to_string(p).expect("read --script"));
+            let (path, video_id) = film(&store, &secrets, &outputs, &mut report, script.as_deref())
                 .await
                 .unwrap_or_else(|e| panic!("film failed: {e}"));
             println!(

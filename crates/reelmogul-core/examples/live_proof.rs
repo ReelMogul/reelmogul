@@ -152,7 +152,7 @@ async fn main() {
     let mut film_note = String::new();
     if args.film {
         println!("\n== Film: a short made end to end with the routed crew ==");
-        film_note = match film(&store, &secrets, &outputs, &mut report).await {
+        film_note = match film(&store, &secrets, &outputs, &mut report, None).await {
             Ok((path, _video_id)) => format!("Film: {}", path.display()),
             Err(e) => format!("Film failed: {e}"),
         };
