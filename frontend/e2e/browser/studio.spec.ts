@@ -200,7 +200,8 @@ test("Phase 1 Tier 2: Welcome Sheet, Apple shell, theme, CAS media upload + Rang
     await page.getByTestId("generate-demo-clip-btn").click();
     const video = page.getByTestId("theater-video");
     await expect(video).toBeVisible();
-    // The setup screen test's frame is the first asset.
+    // Baseline: setup's screen test creates 1 asset (its frame) and 2 jobs,
+    // so the demo clip is the second asset.
     await expect(page.getByTestId("asset-count")).toHaveText("2");
 
     const seekResult = await page.evaluate(async () => {
@@ -251,6 +252,7 @@ test("Phase 1 Tier 2: Welcome Sheet, Apple shell, theme, CAS media upload + Rang
 
     // Upload a real PNG image via file input -> verify it displays in MediaTheater
     await page.getByTestId("media-upload-input").setInputFiles(SAMPLE_PNG);
+    // Setup frame + demo clip + this upload.
     await expect(page.getByTestId("asset-count")).toHaveText("3");
     await expect(page.getByTestId("theater-image")).toBeVisible();
 
@@ -284,6 +286,7 @@ test("Phase 1 Tier 2: Welcome Sheet, Apple shell, theme, CAS media upload + Rang
       "light",
     );
     await expect(page.getByTestId("project-count")).toHaveText("1");
+    // Setup frame + demo clip + upload survive the restart.
     await expect(page.getByTestId("asset-count")).toHaveText("3");
     await expect(page.getByTestId("project-name")).toHaveText(
       "Frontier Station",
@@ -356,7 +359,7 @@ test("Phase 2 Tier 2: Production Office providers, masked secrets, routing, dura
     await expect(page.getByTestId("paste-key-result")).toContainText("Google");
     await expect(page.getByTestId("paste-key-result")).toContainText("couldn't be reached");
     await expect(page.getByTestId("provider-state-google")).toHaveText("Needs attention");
-    await page.getByTestId("provider-row-google").getByRole("button").first().click();
+    await page.getByTestId("provider-toggle-google").click();
     await expect(page.getByTestId("provider-detail-google")).toContainText("AIza••••9876");
     await expect(page.getByTestId("crew-panel")).not.toContainText("FakeSecretTestKey");
 
@@ -409,7 +412,7 @@ test("Phase 2 Tier 2: Production Office providers, masked secrets, routing, dura
 
     // Remove the stored Google key cleanly
     await page.getByTestId("office-tab-providers").click();
-    await page.getByTestId("provider-row-google").getByRole("button").first().click();
+    await page.getByTestId("provider-toggle-google").click();
     await page.getByTestId("disconnect-google").click();
     await expect(page.getByTestId("provider-state-google")).toHaveText("Add a key");
 
@@ -533,10 +536,28 @@ test("First-run setup: real services by capability, gated on a proven screen tes
     await page.reload();
     await expect(page.getByTestId("studio-shell")).toBeVisible();
     await expect(page.getByTestId("setup-screen")).toHaveCount(0);
-    const dbBytes = fs.readFileSync(path.join(dataDir, "studio.sqlite"));
-    expect(dbBytes.includes(Buffer.from("AIzaSyGoodMockKey1234"))).toBe(false);
+    const key = Buffer.from("AIzaSyGoodMockKey1234");
+    // The database (and its WAL/shared-memory sidecars, if any) never hold the key...
+    for (const name of ["studio.sqlite", "studio.sqlite-wal", "studio.sqlite-shm"]) {
+      const file = path.join(dataDir, name);
+      if (!fs.existsSync(file)) continue;
+      expect(fs.readFileSync(file).includes(key), `${name} must not contain the key`).toBe(false);
+    }
+    // ...the isolated secrets file does.
+    expect(fs.readFileSync(path.join(dataDir, "secrets.env")).includes(key)).toBe(true);
 
-    // Inline setup: asking for sound effects opens the drawer in place.
+    // Inline setup: asking for sound effects (nobody connected covers them)
+    // fails with [not_connected] and opens the drawer in place.
+    await page.getByTestId("nav-room-production-office").click();
+    await expect(page.getByTestId("production-office-room")).toBeVisible();
+    await page.getByTestId("sandbox-modality-sfx").click();
+    await expect(page.getByTestId("connect-drawer")).toBeVisible();
+    await expect(page.getByTestId("connect-drawer-reason")).toContainText("Sound");
+    await expect(page.getByTestId("connect-drawer-close")).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("connect-drawer")).toHaveCount(0);
+
+    // The sidebar opens it explicitly too.
     await page.getByTestId("open-connect-btn").click();
     await expect(page.getByTestId("connect-drawer")).toBeVisible();
     await page.keyboard.press("Escape");

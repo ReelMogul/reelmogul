@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./api/client";
 import type {
   MediaAsset,
+  OnboardingStatus,
   PingInfo,
   ProductionGuide,
   Project,
@@ -37,10 +38,10 @@ export default function App() {
   const [settings, setSettings] = useState<StudioSettings>({
     theme: "dark",
     ai_mode: "keys",
-    onboarding_completed: true,
+    // Unknown until the server says otherwise; the studio isn't shown before then.
+    onboarding_completed: false,
   });
   const [settingsLoaded, setSettingsLoaded] = useState(false);
-  const [welcomeOpen, setWelcomeOpen] = useState(false);
   const [connectSignal, setConnectSignal] = useState(0);
   const [servicesNonce, setServicesNonce] = useState(0);
 
@@ -67,6 +68,9 @@ export default function App() {
   const settingsRef = useRef<StudioSettings>(settings);
   settingsRef.current = settings;
 
+  // First-run setup is open exactly while the server says onboarding isn't done.
+  const setupOpen = settingsLoaded && !settings.onboarding_completed;
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -80,7 +84,7 @@ export default function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (welcomeOpen) return;
+      if (setupOpen) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setDirectorBarOpen((prev) => !prev);
@@ -88,7 +92,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [welcomeOpen]);
+  }, [setupOpen]);
 
   useEffect(() => {
     setDirectorBarContext({ videoId: null, shotId: null });
@@ -109,10 +113,9 @@ export default function App() {
       setMediaBaseUrl(pingInfo.media_base_url);
       setPing(pingInfo);
       setProjects(projectList);
+      settingsRef.current = loadedSettings;
       setSettings(loadedSettings);
       setSettingsLoaded(true);
-      // First-run setup stays up until the server confirms it is finished.
-      setWelcomeOpen(!loadedSettings.onboarding_completed);
       setActiveProjectId((prev) => {
         if (prev && projectList.some((p) => p.id === prev)) return prev;
         return projectList[0]?.id ?? null;
@@ -143,7 +146,6 @@ export default function App() {
       if (!mountedRef.current || reqId !== requestIdRef.current) return;
       settingsRef.current = saved;
       setSettings(saved);
-      setWelcomeOpen(false);
     } catch (err) {
       if (!mountedRef.current || reqId !== requestIdRef.current) return;
       setError(formatError(err));
@@ -264,125 +266,170 @@ export default function App() {
   const activeProject =
     projects.find((p) => p.id === activeProjectId) ?? null;
 
+  const handleSetupDone = async (status: OnboardingStatus) => {
+    if (status.complete) {
+      // Record completion locally so a later settings save (e.g. a theme
+      // toggle racing the refresh) can't write `false` back.
+      const next = { ...settingsRef.current, onboarding_completed: true };
+      settingsRef.current = next;
+      setSettings(next);
+    }
+    await refresh();
+  };
+
+  if (!settingsLoaded) {
+    return (
+      <div
+        data-testid="studio-loading"
+        className="flex h-screen w-screen items-center justify-center"
+        style={{ background: "var(--rm-canvas)", color: "var(--rm-text)" }}
+      >
+        {error ? (
+          <div role="alert" className="max-w-md space-y-3 text-center">
+            <p className="text-sm font-semibold">The studio couldn't load.</p>
+            <p data-testid="studio-load-error" className="text-sm" style={{ color: "var(--rm-danger)" }}>
+              {error}
+            </p>
+            <button
+              type="button"
+              data-testid="studio-load-retry"
+              onClick={() => {
+                setError(null);
+                void refresh();
+              }}
+              className="rm-focus rounded-lg px-4 py-2 text-sm font-semibold"
+              style={{ background: "var(--rm-accent)", color: "var(--rm-accent-ink)" }}
+            >
+              Retry
+            </button>
+          </div>
+        ) : (
+          <p className="text-sm" style={{ color: "var(--rm-text-muted)" }}>
+            Opening the studio…
+          </p>
+        )}
+      </div>
+    );
+  }
+
   return (
-    <div
-      data-testid="studio-shell"
-      data-theme={settings.theme}
-      className="flex h-screen w-screen overflow-hidden"
-      style={{ background: "var(--rm-canvas)", color: "var(--rm-text)" }}
-    >
-      <Sidebar
-        activeRoom={activeRoom}
-        onSelectRoom={setActiveRoom}
-        projects={projects}
-        activeProjectId={activeProjectId}
-        onSelectProject={setActiveProjectId}
-        theme={settings.theme === "light" ? "light" : "dark"}
-        onToggleTheme={handleToggleTheme}
-        onOpenConnect={() => setConnectSignal((n) => n + 1)}
-        ping={ping}
-        guide={guide}
-      />
+    <>
+      <div
+        data-testid="studio-shell"
+        data-theme={settings.theme}
+        className="flex h-screen w-screen overflow-hidden"
+        style={{ background: "var(--rm-canvas)", color: "var(--rm-text)" }}
+        inert={setupOpen}
+        aria-hidden={setupOpen || undefined}
+      >
+        <Sidebar
+          activeRoom={activeRoom}
+          onSelectRoom={setActiveRoom}
+          projects={projects}
+          activeProjectId={activeProjectId}
+          onSelectProject={setActiveProjectId}
+          theme={settings.theme === "light" ? "light" : "dark"}
+          onToggleTheme={handleToggleTheme}
+          onOpenConnect={() => setConnectSignal((n) => n + 1)}
+          ping={ping}
+          guide={guide}
+        />
 
-      <main className="flex-1 overflow-y-auto px-8 py-7">
-        <div className="mx-auto max-w-6xl">
-          {guide &&
-            activeProject &&
-            guide.project_id === activeProject.id &&
-            activeRoom !== "production-office" && (
-            <ProductionGuideBanner
-              guide={guide}
-              activeRoom={activeRoom}
-              onNavigate={setActiveRoom}
-            />
-          )}
-          {activeRoom === "studio" ? (
-            <StudioRoom
-              ping={ping}
-              projects={projects}
-              activeProjectId={activeProjectId}
-              onSelectProject={setActiveProjectId}
-              onCreateProject={handleCreateProject}
-              assets={assets}
-              selectedAsset={selectedAsset}
-              onSelectAsset={setSelectedAsset}
-              onGenerateDemoClip={handleGenerateDemoClip}
-              onUploadMediaFile={handleUploadMediaFile}
-              onReportError={setError}
-              error={error}
-            />
-          ) : activeRoom === "library" ? (
-            <LibraryRoom
-              activeProject={activeProject}
-              onAssetsChanged={handleProjectMutated}
-            />
-          ) : activeRoom === "creative-direction" ? (
-            <CreativeDirectionRoom
-              activeProject={activeProject}
-              onMediaGenerated={handleProjectMutated}
-            />
-          ) : activeRoom === "writers-room" ? (
-            <WritersRoom
-              activeProject={activeProject}
-              onNavigate={setActiveRoom}
-              onProjectMutated={handleProjectMutated}
-            />
-          ) : activeRoom === "storyboard" ? (
-            <StoryboardRoom
-              activeProject={activeProject}
-              onProjectMutated={handleProjectMutated}
-            />
-          ) : activeRoom === "directors-room" ? (
-            <DirectorsRoom
-              activeProject={activeProject}
-              onNavigate={setActiveRoom}
-              onProjectMutated={handleProjectMutated}
-              refreshNonce={screeningRefreshNonce}
-            />
-          ) : activeRoom === "screening-room" ? (
-            <ScreeningRoom
-              activeProject={activeProject}
-              onOpenDirectorBar={handleOpenDirectorBar}
-              onProjectMutated={handleProjectMutated}
-              onProjectImported={handleProjectImported}
-              refreshNonce={screeningRefreshNonce}
-            />
-          ) : (
-            <ProductionOfficeRoom
-              key={servicesNonce}
-              activeProjectId={activeProjectId}
-              onMediaGenerated={refresh}
-            />
-          )}
-        </div>
-      </main>
+        <main className="flex-1 overflow-y-auto px-8 py-7">
+          <div className="mx-auto max-w-6xl">
+            {guide &&
+              activeProject &&
+              guide.project_id === activeProject.id &&
+              activeRoom !== "production-office" && (
+              <ProductionGuideBanner
+                guide={guide}
+                activeRoom={activeRoom}
+                onNavigate={setActiveRoom}
+              />
+            )}
+            {activeRoom === "studio" ? (
+              <StudioRoom
+                ping={ping}
+                projects={projects}
+                activeProjectId={activeProjectId}
+                onSelectProject={setActiveProjectId}
+                onCreateProject={handleCreateProject}
+                assets={assets}
+                selectedAsset={selectedAsset}
+                onSelectAsset={setSelectedAsset}
+                onGenerateDemoClip={handleGenerateDemoClip}
+                onUploadMediaFile={handleUploadMediaFile}
+                onReportError={setError}
+                error={error}
+              />
+            ) : activeRoom === "library" ? (
+              <LibraryRoom
+                activeProject={activeProject}
+                onAssetsChanged={handleProjectMutated}
+              />
+            ) : activeRoom === "creative-direction" ? (
+              <CreativeDirectionRoom
+                activeProject={activeProject}
+                onMediaGenerated={handleProjectMutated}
+              />
+            ) : activeRoom === "writers-room" ? (
+              <WritersRoom
+                activeProject={activeProject}
+                onNavigate={setActiveRoom}
+                onProjectMutated={handleProjectMutated}
+              />
+            ) : activeRoom === "storyboard" ? (
+              <StoryboardRoom
+                activeProject={activeProject}
+                onProjectMutated={handleProjectMutated}
+              />
+            ) : activeRoom === "directors-room" ? (
+              <DirectorsRoom
+                activeProject={activeProject}
+                onNavigate={setActiveRoom}
+                onProjectMutated={handleProjectMutated}
+                refreshNonce={screeningRefreshNonce}
+              />
+            ) : activeRoom === "screening-room" ? (
+              <ScreeningRoom
+                activeProject={activeProject}
+                onOpenDirectorBar={handleOpenDirectorBar}
+                onProjectMutated={handleProjectMutated}
+                onProjectImported={handleProjectImported}
+                refreshNonce={screeningRefreshNonce}
+              />
+            ) : (
+              <ProductionOfficeRoom
+                key={servicesNonce}
+                activeProjectId={activeProjectId}
+                onMediaGenerated={refresh}
+              />
+            )}
+          </div>
+        </main>
 
-      <DirectorBarModal
-        open={directorBarOpen}
-        activeProject={activeProject}
-        videoId={directorBarContext.videoId}
-        selectedShotId={directorBarContext.shotId}
-        onClose={() => setDirectorBarOpen(false)}
-        onApplied={async () => {
-          setScreeningRefreshNonce((n) => n + 1);
-          await handleProjectMutated();
-        }}
-      />
-
-      <ConnectDrawer
-        openSignal={connectSignal}
-        onChanged={() => setServicesNonce((n) => n + 1)}
-      />
-
-      {settingsLoaded && welcomeOpen && ping && (
-        <SetupScreen
-          dataDir={ping.data_dir}
-          onDone={async () => {
-            setWelcomeOpen(false);
-            await refresh();
+        <DirectorBarModal
+          open={directorBarOpen}
+          activeProject={activeProject}
+          videoId={directorBarContext.videoId}
+          selectedShotId={directorBarContext.shotId}
+          onClose={() => setDirectorBarOpen(false)}
+          onApplied={async () => {
+            setScreeningRefreshNonce((n) => n + 1);
+            await handleProjectMutated();
           }}
         />
+
+        <ConnectDrawer
+          openSignal={connectSignal}
+          suppressed={setupOpen}
+          onChanged={() => setServicesNonce((n) => n + 1)}
+        />
+      </div>
+
+      {setupOpen && (
+        <SetupScreen dataDir={ping?.data_dir ?? ""} onDone={handleSetupDone} />
       )}
-    </div>
+    </>
   );
 }

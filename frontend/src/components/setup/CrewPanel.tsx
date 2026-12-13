@@ -44,6 +44,9 @@ export function CrewPanel({ overview, onChanged, focusNeed, hideDemo = true }: C
   const mounted = useRef(true);
   const wasPullingRef = useRef(false);
   const [pollNonce, setPollNonce] = useState(0);
+  // Callers pass inline closures; keep the latest without re-arming the poll.
+  const onChangedRef = useRef(onChanged);
+  onChangedRef.current = onChanged;
 
   useEffect(() => {
     mounted.current = true;
@@ -61,12 +64,13 @@ export function CrewPanel({ overview, onChanged, focusNeed, hideDemo = true }: C
         const st = await api.getOllamaStatus();
         if (stopped) return;
         const pulling = st.pulls.some((p) => !p.done);
-        if (wasPullingRef.current && !pulling) void onChanged();
+        if (wasPullingRef.current && !pulling) void onChangedRef.current();
         wasPullingRef.current = pulling;
         setOllama(st);
         if (pulling) timer = setTimeout(tick, 1000);
       } catch {
-        /* runtime status is best-effort */
+        /* runtime status is best-effort; keep watching a download in flight */
+        if (!stopped && wasPullingRef.current) timer = setTimeout(tick, 2000);
       }
     };
     void tick();
@@ -75,11 +79,24 @@ export function CrewPanel({ overview, onChanged, focusNeed, hideDemo = true }: C
       if (timer) clearTimeout(timer);
     };
     // Re-arm when the overview changes or a download starts.
-  }, [overview, onChanged, pollNonce]);
+  }, [overview, pollNonce]);
 
   const providers = overview.providers.filter(
     (p) => !(hideDemo && p.info.kind === "builtin") && p.info.kind !== "managed",
   );
+  // Asked to cover a need: open the first service that offers it.
+  useEffect(() => {
+    if (!focusNeed) return;
+    const first = overview.providers.find(
+      (p) =>
+        !(hideDemo && p.info.kind === "builtin") &&
+        p.info.kind !== "managed" &&
+        p.offers.includes(focusNeed),
+    );
+    if (first) setOpen(first.info.provider_id);
+    // Only when the need changes, not on every overview reload.
+  }, [focusNeed]);
+
   const ordered = focusNeed
     ? [...providers].sort(
         (a, b) => Number(b.offers.includes(focusNeed)) - Number(a.offers.includes(focusNeed)),
@@ -110,15 +127,20 @@ export function CrewPanel({ overview, onChanged, focusNeed, hideDemo = true }: C
               ? `${name} connected. Now covering ${joinNeeds(res.newly_covered)}.`
               : `${name} connected.`,
         });
-        setKeyDraft("");
-        setPickProvider(null);
       }
+      // The key now lives in the secret store; don't keep it in memory.
+      setKeyDraft("");
+      setPickProvider(null);
       await onChanged(res.newly_covered);
     } catch (err) {
       if (!mounted.current) return;
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes("isn't recognized")) {
+        // Keep the draft only while the user picks which service it's for.
         setPickProvider((p) => p ?? "");
+      } else {
+        setKeyDraft("");
+        setPickProvider(null);
       }
       setResult({ ok: false, text: plainMessage(msg) });
     } finally {
@@ -285,6 +307,10 @@ function ProviderRow({
   const id = p.info.provider_id;
   const [busy, setBusy] = useState(false);
   const [urlDraft, setUrlDraft] = useState(p.config.base_url);
+  const urlEditedRef = useRef(false);
+  useEffect(() => {
+    if (!urlEditedRef.current) setUrlDraft(p.config.base_url);
+  }, [p.config.base_url]);
   const [message, setMessage] = useState<string | null>(null);
   const state = stateLine(p, ollama);
   const offers = p.offers.length > 0 ? p.offers.map((n) => NEED_LABEL[n]).join(", ") : "";
@@ -313,6 +339,7 @@ function ProviderRow({
         type="button"
         onClick={onToggle}
         aria-expanded={open}
+        data-testid={`provider-toggle-${id}`}
         className="rm-focus flex w-full items-start gap-2 text-left"
       >
         {open ? (
@@ -380,7 +407,10 @@ function ProviderRow({
               <input
                 type="url"
                 value={urlDraft}
-                onChange={(e) => setUrlDraft(e.target.value)}
+                onChange={(e) => {
+                  urlEditedRef.current = true;
+                  setUrlDraft(e.target.value);
+                }}
                 data-testid={`baseurl-input-${id}`}
                 aria-label={`${p.info.display_name} address`}
                 className="rm-focus min-w-0 flex-1 rounded-md px-2 py-1.5 font-mono text-[11px] outline-none"
@@ -397,6 +427,8 @@ function ProviderRow({
                 onClick={() =>
                   void run(async () => {
                     await api.updateProviderConfig(id, urlDraft, true);
+                    // Saved: follow the server's value from here on.
+                    urlEditedRef.current = false;
                     await api.verifyProvider(id);
                   })
                 }

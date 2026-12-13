@@ -423,7 +423,7 @@ export function ProductionOfficeRoom({
                 </div>
 
                 <div className="flex flex-wrap gap-1.5">
-                  {(["image", "text", "video", "speech"] as const).map((m) => (
+                  {(["image", "text", "video", "speech", "sfx"] as const).map((m) => (
                     <button
                       key={m}
                       type="button"

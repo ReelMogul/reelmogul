@@ -1,7 +1,7 @@
 // Copyright 2026 Bloq Inc.
 // SPDX-License-Identifier: GPL-3.0-only
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
 import type { LibraryElement, ProviderOverview, VoiceCasting } from "../api/types";
 
@@ -23,16 +23,34 @@ export function VoiceCastingPanel({ element, elements }: VoiceCastingPanelProps)
   const [castings, setCastings] = useState<Record<string, VoiceCasting>>({});
   const [overview, setOverview] = useState<ProviderOverview | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const loadSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const load = useCallback(async () => {
+    // Only the latest load (for the current element) may write state.
+    const seq = ++loadSeqRef.current;
+    const current = () => mountedRef.current && seq === loadSeqRef.current;
     try {
       const entries = await Promise.all(
         voices.map(async (v) => [v.id, await api.getVoiceCasting(v.id)] as const),
       );
+      if (!current()) return;
       setCastings(Object.fromEntries(entries));
-      if (element.kind === "voice") setOverview(await api.getProviderOverview());
+      if (element.kind === "voice") {
+        const ov = await api.getProviderOverview();
+        if (!current()) return;
+        setOverview(ov);
+      }
       setError(null);
     } catch (err) {
+      if (!current()) return;
       setError(err instanceof Error ? err.message : String(err));
     }
   }, [element.id, element.kind, voiceKey]);
@@ -54,12 +72,31 @@ export function VoiceCastingPanel({ element, elements }: VoiceCastingPanelProps)
             data-testid="cast-voice-select"
             value={current}
             onChange={async (e) => {
+              const voiceId = e.target.value || null;
+              // Show the pick at once: a character is cast with at most one voice.
+              setCastings((prev) =>
+                Object.fromEntries(
+                  Object.entries(prev).map(([id, c]) => {
+                    const others = c.character_element_ids.filter((x) => x !== element.id);
+                    return [
+                      id,
+                      {
+                        ...c,
+                        character_element_ids: id === voiceId ? [...others, element.id] : others,
+                      },
+                    ];
+                  }),
+                ),
+              );
+              let failure: string | null = null;
               try {
-                await api.castCharacterVoice(element.id, e.target.value || null);
-                await load();
+                await api.castCharacterVoice(element.id, voiceId);
               } catch (err) {
-                setError(err instanceof Error ? err.message : String(err));
+                failure = err instanceof Error ? err.message : String(err);
               }
+              // Reconcile with the server either way (reverts a failed pick).
+              await load();
+              if (failure && mountedRef.current) setError(failure);
             }}
             className="rm-focus rounded-md px-2 py-1 text-xs"
             style={{

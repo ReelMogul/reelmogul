@@ -12,6 +12,7 @@ import type {
   ProviderOverview,
   StudioNeed,
 } from "../../api/types";
+import { useFocusTrap } from "../../lib/focusTrap";
 import { blobMediaUrl } from "../../lib/mediaUrl";
 import { failureDirection, failureKindOf, plainMessage, providerName } from "../../lib/setup";
 import { CallSheet } from "./CallSheet";
@@ -19,7 +20,8 @@ import { CrewPanel } from "./CrewPanel";
 
 interface SetupScreenProps {
   dataDir: string;
-  onDone: () => Promise<void> | void;
+  /** Called with the server's status once onboarding is recorded complete. */
+  onDone: (status: OnboardingStatus) => Promise<void> | void;
 }
 
 /**
@@ -38,6 +40,15 @@ export function SetupScreen({ dataDir, onDone }: SetupScreenProps) {
   const [finishing, setFinishing] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const mounted = useRef(true);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const titleRef = useRef<HTMLHeadingElement>(null);
+  const crewRef = useRef<HTMLElement>(null);
+  useFocusTrap(dialogRef, true, titleRef);
+
+  const askConnect = useCallback((need: StudioNeed) => {
+    setFocusNeed(need);
+    crewRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }, []);
 
   useEffect(() => {
     mounted.current = true;
@@ -110,8 +121,8 @@ export function SetupScreen({ dataDir, onDone }: SetupScreenProps) {
   const finish = async () => {
     setFinishing(true);
     try {
-      await api.completeOnboarding();
-      await onDone();
+      const status = await api.completeOnboarding();
+      await onDone(status);
     } catch (err) {
       if (mounted.current) setLoadError(plainMessage(err instanceof Error ? err.message : String(err)));
     } finally {
@@ -133,6 +144,8 @@ export function SetupScreen({ dataDir, onDone }: SetupScreenProps) {
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-labelledby="setup-title"
@@ -146,7 +159,12 @@ export function SetupScreen({ dataDir, onDone }: SetupScreenProps) {
             <p className="text-sm" style={{ color: "var(--rm-text-muted)" }}>
               ReelMogul Studio
             </p>
-            <h1 id="setup-title" className="mt-1 text-3xl font-semibold tracking-tight">
+            <h1
+              ref={titleRef}
+              id="setup-title"
+              tabIndex={-1}
+              className="mt-1 text-3xl font-semibold tracking-tight outline-none"
+            >
               Staff your studio
             </h1>
             <p className="mt-2 text-[15px] leading-relaxed" style={{ color: "var(--rm-text-secondary)" }}>
@@ -177,7 +195,7 @@ export function SetupScreen({ dataDir, onDone }: SetupScreenProps) {
                 mode="setup"
                 onboarding={onboarding}
                 freshNeeds={fresh}
-                onAskConnect={setFocusNeed}
+                onAskConnect={askConnect}
               />
 
               <section aria-labelledby="screen-test" className="rm-sheet rounded-[3px] py-6 pl-12 pr-7">
@@ -218,7 +236,7 @@ export function SetupScreen({ dataDir, onDone }: SetupScreenProps) {
               </section>
             </div>
 
-            <aside>
+            <aside ref={crewRef} className="scroll-mt-6">
               <h2 className="mb-1 text-lg font-semibold tracking-tight">Hire crew</h2>
               <p className="mb-5 text-sm" style={{ color: "var(--rm-text-secondary)" }}>
                 Claude, ChatGPT and Gemini subscriptions don't include API access. Each
@@ -328,10 +346,15 @@ function ProbeFrame({ assetId }: { assetId: string }) {
   const [sha, setSha] = useState<string | null>(null);
   useEffect(() => {
     let active = true;
-    void api.listMediaAssets(null).then((assets) => {
-      const a = assets.find((x) => x.id === assetId);
-      if (active && a) setSha(a.blob_sha256);
-    });
+    void api
+      .listMediaAssets(null)
+      .then((assets) => {
+        const a = assets.find((x) => x.id === assetId);
+        if (active && a) setSha(a.blob_sha256);
+      })
+      .catch(() => {
+        /* the frame preview is best-effort; the test result stands */
+      });
     return () => {
       active = false;
     };

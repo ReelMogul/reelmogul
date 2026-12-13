@@ -200,8 +200,13 @@ function TaskLine({
             const [p, m] = e.target.value.split("::");
             if (p && m) onChange?.(route.task, p, m);
           }}
-          className="rm-focus w-full min-w-0 rounded-[2px] border bg-transparent px-1.5 py-0.5 font-bold"
-          style={{ borderColor: "var(--rm-paper-rule)", fontFamily: "inherit", color: "var(--rm-ink)" }}
+          className="rm-focus w-full min-w-0 rounded-[2px] border px-1.5 py-0.5 font-bold"
+          style={{
+            borderColor: "var(--rm-paper-rule)",
+            fontFamily: "inherit",
+            background: "var(--rm-paper)",
+            color: "var(--rm-ink)",
+          }}
         >
           {route.alternatives.map((a) => (
             <option key={`${a.provider_id}::${a.model_id}`} value={`${a.provider_id}::${a.model_id}`}>

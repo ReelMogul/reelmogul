@@ -65,6 +65,14 @@
   box-shadow: var(--rm-paper-shadow);
   font-family: var(--rm-script);
   position: relative;
+  /* Paper is always light: native controls (select popups) must match. */
+  color-scheme: light;
+}
+
+.rm-sheet select,
+.rm-sheet option {
+  background-color: var(--rm-paper);
+  color: var(--rm-ink);
 }
 
 /* Two brass brads in the left margin, as on a bound script. */
