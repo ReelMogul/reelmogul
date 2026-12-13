@@ -734,8 +734,8 @@ impl StudioStore {
                         dialogue_speaker, dialogue_line, framing, camera_movement,
                         lens_mm, lighting_note, duration_ms, still_asset_id,
                         linked_element_ids_json, linked_collection_ids_json,
-                        is_stale, stale_reason, created_at_ms, updated_at_ms
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?19)",
+                        is_stale, stale_reason, created_at_ms, updated_at_ms, sync_strategy
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?19, ?20)",
                     params![
                         new_shid,
                         new_scid,
@@ -756,6 +756,10 @@ impl StudioStore {
                         i64::from(sh.is_stale),
                         sh.stale_reason,
                         sh.updated_at_ms,
+                        match sh.sync_strategy.as_str() {
+                            s @ ("joint" | "split") => s,
+                            _ => "auto",
+                        },
                     ],
                 )?;
                 shot_map.insert(sh.id.clone(), (new_shid, new_vid.clone()));
@@ -789,8 +793,8 @@ impl StudioStore {
                     "INSERT INTO takes (
                         id, shot_id, video_id, modality, take_number, asset_id, job_id,
                         is_selected, is_stale, stale_reason, duration_ms, trim_in_ms,
-                        trim_out_ms, notes, created_at_ms
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                        trim_out_ms, notes, created_at_ms, has_audio, audio_role, use_take_audio
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
                     params![
                         new_tid,
                         new_shid,
@@ -806,6 +810,12 @@ impl StudioStore {
                         safe_out.map(i64::from),
                         t.notes,
                         t.created_at_ms,
+                        i64::from(t.has_audio),
+                        match t.audio_role.as_str() {
+                            r @ ("ambient" | "dialogue") => r,
+                            _ => "none",
+                        },
+                        i64::from(t.use_take_audio),
                     ],
                 )?;
                 imported_takes += 1;
@@ -1574,6 +1584,7 @@ mod tests {
     async fn rmproject_and_rmlibrary_round_trip_offline_and_reject_tampered_zips() {
         let src_dir = TempDir::new().expect("src dir");
         let src_store = StudioStore::open_in_dir(src_dir.path()).expect("src store");
+        src_store.set_demo_providers(true);
         let secrets = SecretStore::isolated_file(src_dir.path().join("secrets.env"));
 
         let proj = src_store
@@ -1658,6 +1669,7 @@ mod tests {
         // Import into a completely separate fresh StudioStore!
         let dst_dir = TempDir::new().expect("dst dir");
         let dst_store = StudioStore::open_in_dir(dst_dir.path()).expect("dst store");
+        dst_store.set_demo_providers(true);
 
         let imported = dst_store
             .import_rmproject(&proj_zip)

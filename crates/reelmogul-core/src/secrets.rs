@@ -11,7 +11,8 @@
 //!    Manager, Linux Secret Service).
 //! 3. Mode `0600` local fallback file (`~/.config/reelmogul/secrets.env`),
 //!    matching user-managed key files on headless Linux/BSD.
-//! 4. Process environment variables (`GEMINI_API_KEY`, `OPENAI_API_KEY`).
+//! 4. Process environment variables (`GEMINI_API_KEY`, `OPENAI_API_KEY`,
+//!    `ANTHROPIC_API_KEY`, `VENICE_API_KEY`, `OLLAMA_API_KEY`).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -47,10 +48,17 @@ pub struct SecretStatus {
 }
 
 /// Maps a provider ID to its canonical `secrets.env` / environment variable name.
+///
+/// The keychain account name is this variable name too, so `google` keeps the
+/// historical `GEMINI_API_KEY` entry and saved keys survive the id rename.
 pub fn provider_env_var(provider_id: &str) -> Result<&'static str, CoreError> {
     match provider_id {
-        "gemini" => Ok("GEMINI_API_KEY"),
-        "openai_compat" => Ok("OPENAI_API_KEY"),
+        "google" | "gemini" => Ok("GEMINI_API_KEY"),
+        "openai" => Ok("OPENAI_API_KEY"),
+        "anthropic" => Ok("ANTHROPIC_API_KEY"),
+        "venice" => Ok("VENICE_API_KEY"),
+        "ollama" => Ok("OLLAMA_API_KEY"),
+        "openai_compat" => Ok("LOCAL_OPENAI_COMPAT_API_KEY"),
         other => Err(CoreError::InvalidInput(format!(
             "provider '{other}' does not accept API keys"
         ))),

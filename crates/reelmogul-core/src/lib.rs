@@ -19,7 +19,6 @@ pub mod library;
 pub mod media;
 pub mod production;
 pub mod project;
-pub mod providers;
 pub mod secrets;
 pub mod storage;
 pub mod takes;
@@ -44,30 +43,30 @@ pub use export::{
     MAX_ARCHIVE_UNCOMPRESSED_BYTES,
 };
 pub use generation::{
-    BudgetSummary, CONFIRM_PAID_THRESHOLD_CENTS, CostEstimate, DEFAULT_BUDGET_LIMIT_CENTS,
-    GenerationJob, GenerationJobResult, JobStatus, ModalityRoute, ProviderConfig, ProviderOverview,
-    ProviderStatus, SubmitJobRequest, evaluate_batch_budget,
+    BudgetSummary, CONFIRM_PAID_THRESHOLD_CENTS, ConnectKeyResult, ConnectionCheck, CostEstimate,
+    DEFAULT_BUDGET_LIMIT_CENTS, DEMO_PROVIDERS_ENV, GateItem, GenerationJob, GenerationJobResult,
+    JobExtras, JobStatus, LabeledRef, Modality, OnboardingStatus, ProviderConfig, ProviderOverview,
+    ProviderStatus, RouteOption, SubmitJobRequest, TaskRoute, demo_providers_enabled,
+    evaluate_batch_budget, is_loopback_url, sanitize_base_url,
 };
 pub use library::{
-    Collection, CollectionItem, CreateElementRequest, ElementAsset, ElementKind, ElementLifecycle,
-    ElementRevision, LibraryElement, ProjectAttachment, UpdateElementRequest,
+    CastVoice, Collection, CollectionItem, CreateElementRequest, ElementAsset, ElementKind,
+    ElementLifecycle, ElementRevision, LibraryElement, ProjectAttachment, ProviderVoice,
+    UpdateElementRequest, VoiceCasting,
 };
 pub use media::{MediaKind, MediaProbe};
 pub use production::{
     CreateVideoRequest, GuideStep, ParsedScene, ParsedScreenplay, ParsedShot, ProductionGuide,
-    ProjectReadinessSnapshot, Scene, ScriptBreakdownResult, Shot, UpdateShotRequest, Video,
-    VideoDetail, evaluate_production_guide, parse_screenplay,
+    ProjectReadinessSnapshot, Scene, ScriptBreakdownResult, Shot, ShotGenContext,
+    UpdateShotRequest, Video, VideoDetail, evaluate_production_guide, parse_screenplay,
 };
 pub use project::{MediaAsset, PingInfo, Project, StudioSettings};
-pub use providers::{
-    GeneratedOutput, GenerationRequest, Modality, ProviderCapabilities, ProviderModelInfo,
-    ProviderTestResult, ReferenceImageInput, default_model_for, estimate_generation_cost_cents,
-    execute_generation, provider_catalog, test_provider_connection, validate_provider_id,
-    wrap_pcm_s16le_to_wav,
-};
 pub use secrets::{SECRETS_FILE_ENV, SecretStatus, SecretStore};
 pub use storage::{DATA_DIR_ENV, StudioStore};
-pub use takes::{AssemblyConfig, GeneratedTakeResult, Take, UpdateAssemblyRequest};
+pub use takes::{
+    AssemblyConfig, GeneratedTakeResult, SyncPlan, Take, UpdateAssemblyRequest, clean_speaker,
+    is_off_screen_speaker, plan_shot_sync,
+};
 
 /// Returns the crate version string.
 pub const fn version() -> &'static str {

@@ -18,13 +18,14 @@ use axum::middleware::{self, Next};
 use axum::routing::{get, post};
 use axum::{Json, response::IntoResponse};
 use base64::Engine as _;
+use reelmogul_core::ai::ProductionTask;
+use reelmogul_core::ai::providers::ollama::{self, PullProgress, RecommendedModel};
 use reelmogul_core::{
     AssemblyConfig, BlobSlice, CoreError, CreateElementRequest, CreateVideoRequest, DirectionScope,
     ElementKind, ElementLifecycle, GenerationJobResult, MediaAsset, Modality, ParsedRange,
     ProposedChange, SecretStore, StudioSettings, StudioStore, SubmitJobRequest,
     UpdateAssemblyRequest, UpdateElementRequest, UpdateShotRequest, UpsertCreativeDirectionRequest,
     UpsertProjectBibleRequest, parse_byte_range_rfc9110, read_blob_range, style_presets,
-    test_provider_connection,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -51,6 +52,10 @@ pub struct ServerConnection {
 struct AppServerState {
     store: Arc<StudioStore>,
     secrets: Arc<SecretStore>,
+    /// Ollama model downloads in progress (model name -> latest progress).
+    pulls: Arc<std::sync::Mutex<std::collections::BTreeMap<String, PullState>>>,
+    /// Remote jobs from a previous run are resumed once, on the first request.
+    resume_once: Arc<std::sync::Once>,
     token: String,
     media_base_url: String,
     allowed_hosts: Arc<Vec<String>>,
@@ -110,9 +115,10 @@ struct ListMediaAssetsArgs {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
-struct SetProviderSecretArgs {
-    provider_id: String,
+struct ConnectKeyArgs {
     api_key: String,
+    #[serde(default)]
+    provider_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -134,8 +140,8 @@ struct UpdateProviderConfigArgs {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
-struct UpdateModalityRouteArgs {
-    modality: Modality,
+struct UpdateTaskRouteArgs {
+    task: ProductionTask,
     provider_id: String,
     model_id: String,
 }
@@ -143,10 +149,69 @@ struct UpdateModalityRouteArgs {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
-struct TestProviderArgs {
-    provider_id: String,
+struct OnboardingProbeArgs {
+    task: ProductionTask,
     #[serde(default)]
-    base_url: Option<String>,
+    confirm_paid: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+struct OllamaModelArgs {
+    model: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+struct TakeUseAudioArgs {
+    take_id: String,
+    use_audio: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+struct CastCharacterVoiceArgs {
+    character_element_id: String,
+    #[serde(default)]
+    voice_element_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+struct SetVoiceCastingArgs {
+    voice_element_id: String,
+    provider_id: String,
+    voice_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+struct VoiceElementArgs {
+    voice_element_id: String,
+}
+
+/// Local Ollama runtime status for onboarding.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+pub struct OllamaStatus {
+    /// Server version when running.
+    pub version: Option<String>,
+    pub recommended: Vec<RecommendedModel>,
+    /// Downloads started from this app (model -> state).
+    pub pulls: Vec<PullState>,
+}
+
+/// One Ollama model download.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+pub struct PullState {
+    pub model: String,
+    pub progress: PullProgress,
+    pub done: bool,
+    pub error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -161,6 +226,8 @@ struct UpdateBudgetLimitArgs {
 #[serde(deny_unknown_fields)]
 struct EstimateJobCostArgs {
     modality: Modality,
+    #[serde(default)]
+    task: Option<ProductionTask>,
     #[serde(default = "default_item_count")]
     item_count: u32,
     #[serde(default = "default_duration_secs")]
@@ -751,6 +818,10 @@ async fn dispatch_api(
     Json(args): Json<Value>,
 ) -> impl IntoResponse {
     let store = Arc::clone(&state.store);
+    let resume_state = state.clone();
+    state
+        .resume_once
+        .call_once(move || resume_remote_jobs(&resume_state));
     match cmd.as_str() {
         "ping" => {
             let media_base_url = state.media_base_url.clone();
@@ -831,17 +902,30 @@ async fn dispatch_api(
             let secrets = Arc::clone(&state.secrets);
             run_blocking(move || store.get_provider_overview(&secrets)).await
         }
-        "set_provider_secret" => match serde_json::from_value::<SetProviderSecretArgs>(args) {
-            Ok(parsed) => {
-                let secrets = Arc::clone(&state.secrets);
-                run_blocking(move || secrets.set_secret(&parsed.provider_id, &parsed.api_key)).await
-            }
+        "connect_provider_key" => match serde_json::from_value::<ConnectKeyArgs>(args) {
+            Ok(parsed) => api_result(
+                store
+                    .connect_key(
+                        &state.secrets,
+                        &parsed.api_key,
+                        parsed.provider_id.as_deref(),
+                    )
+                    .await,
+            ),
             Err(err) => bad_args(err),
         },
-        "delete_provider_secret" => match serde_json::from_value::<ProviderIdArgs>(args) {
+        "verify_provider" => match serde_json::from_value::<ProviderIdArgs>(args) {
+            Ok(parsed) => api_result(
+                store
+                    .verify_provider(&parsed.provider_id, &state.secrets)
+                    .await,
+            ),
+            Err(err) => bad_args(err),
+        },
+        "disconnect_provider" => match serde_json::from_value::<ProviderIdArgs>(args) {
             Ok(parsed) => {
                 let secrets = Arc::clone(&state.secrets);
-                run_blocking(move || secrets.delete_secret(&parsed.provider_id)).await
+                run_blocking(move || store.disconnect_provider(&parsed.provider_id, &secrets)).await
             }
             Err(err) => bad_args(err),
         },
@@ -860,11 +944,13 @@ async fn dispatch_api(
                 Err(err) => bad_args(err),
             }
         }
-        "update_modality_route" => match serde_json::from_value::<UpdateModalityRouteArgs>(args) {
+        "update_task_route" => match serde_json::from_value::<UpdateTaskRouteArgs>(args) {
             Ok(parsed) => {
+                let secrets = Arc::clone(&state.secrets);
                 run_blocking(move || {
-                    store.update_modality_route(
-                        parsed.modality,
+                    store.update_task_route(
+                        &secrets,
+                        parsed.task,
                         &parsed.provider_id,
                         &parsed.model_id,
                     )
@@ -873,53 +959,62 @@ async fn dispatch_api(
             }
             Err(err) => bad_args(err),
         },
-        "apply_provider_preset_routes" => match serde_json::from_value::<ProviderIdArgs>(args) {
+        "get_onboarding_status" => {
+            let secrets = Arc::clone(&state.secrets);
+            run_blocking(move || store.onboarding_status(&secrets)).await
+        }
+        "run_onboarding_probe" => match serde_json::from_value::<OnboardingProbeArgs>(args) {
+            Ok(parsed) => api_result(
+                store
+                    .run_onboarding_probe(&state.secrets, parsed.task, parsed.confirm_paid)
+                    .await,
+            ),
+            Err(err) => bad_args(err),
+        },
+        "complete_onboarding" => {
+            let secrets = Arc::clone(&state.secrets);
+            run_blocking(move || store.complete_onboarding(&secrets)).await
+        }
+        "get_ollama_status" => api_result(ollama_status(&state).await),
+        "pull_ollama_model" => match serde_json::from_value::<OllamaModelArgs>(args) {
+            Ok(parsed) => api_result(start_ollama_pull(&state, parsed.model)),
+            Err(err) => bad_args(err),
+        },
+        "set_take_use_audio" => match serde_json::from_value::<TakeUseAudioArgs>(args) {
             Ok(parsed) => {
-                run_blocking(move || store.apply_provider_preset_routes(&parsed.provider_id)).await
+                run_blocking(move || store.set_take_use_audio(&parsed.take_id, parsed.use_audio))
+                    .await
             }
             Err(err) => bad_args(err),
         },
-        "test_provider_connection" => match serde_json::from_value::<TestProviderArgs>(args) {
+        "cast_character_voice" => match serde_json::from_value::<CastCharacterVoiceArgs>(args) {
             Ok(parsed) => {
-                let store_lookup = Arc::clone(&store);
-                let secrets_lookup = Arc::clone(&state.secrets);
-                let pid = parsed.provider_id.clone();
-                let override_url = parsed.base_url.clone();
-                let prep = tokio::task::spawn_blocking(move || {
-                    let saved_cfg = store_lookup.get_provider_config(&pid)?;
-                    let effective_url = override_url
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(&saved_cfg.base_url)
-                        .to_string();
-                    let allow_key = pid == "gemini"
-                        || effective_url == saved_cfg.base_url
-                        || effective_url.starts_with("https://");
-                    let api_key = if pid == "demo" || !allow_key {
-                        None
-                    } else {
-                        secrets_lookup.get_secret(&pid)?
-                    };
-                    Ok::<_, CoreError>((effective_url, api_key))
+                run_blocking(move || {
+                    store.cast_character_voice(
+                        &parsed.character_element_id,
+                        parsed.voice_element_id.as_deref(),
+                    )
                 })
-                .await;
-
-                match prep {
-                    Ok(Ok((base_url, api_key))) => api_result(
-                        test_provider_connection(
-                            &parsed.provider_id,
-                            &base_url,
-                            api_key.as_deref(),
-                        )
-                        .await,
-                    ),
-                    Ok(Err(err)) => api_result::<(), _>(Err(err)),
-                    Err(err) => (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({ "err": format!("task join error: {err}") })),
-                    ),
-                }
+                .await
+            }
+            Err(err) => bad_args(err),
+        },
+        "set_voice_casting" => match serde_json::from_value::<SetVoiceCastingArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || {
+                    store.set_voice_casting(
+                        &parsed.voice_element_id,
+                        &parsed.provider_id,
+                        &parsed.voice_id,
+                    )
+                })
+                .await
+            }
+            Err(err) => bad_args(err),
+        },
+        "get_voice_casting" => match serde_json::from_value::<VoiceElementArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || store.get_voice_casting(&parsed.voice_element_id)).await
             }
             Err(err) => bad_args(err),
         },
@@ -930,9 +1025,12 @@ async fn dispatch_api(
         },
         "estimate_job_cost" => match serde_json::from_value::<EstimateJobCostArgs>(args) {
             Ok(parsed) => {
+                let secrets = Arc::clone(&state.secrets);
                 run_blocking(move || {
                     store.estimate_job_cost(
+                        &secrets,
                         parsed.modality,
+                        parsed.task,
                         parsed.item_count,
                         parsed.duration_secs,
                         parsed.provider_override.as_deref(),
@@ -1216,57 +1314,15 @@ async fn dispatch_api(
         },
         "generate_shot_still" => match serde_json::from_value::<GenerateShotStillArgs>(args) {
             Ok(parsed) => {
-                let store_ctx = Arc::clone(&store);
-                let shot_id = parsed.shot_id.clone();
-                let ctx_res = tokio::task::spawn_blocking(move || {
-                    store_ctx.build_shot_generation_context(&shot_id)
-                })
-                .await;
-                match ctx_res {
-                    Ok(Ok((project_id, prompt, negative_prompt, reference_asset_ids))) => {
-                        let job_res = store
-                            .run_generation_job(
-                                &state.secrets,
-                                SubmitJobRequest {
-                                    project_id: Some(project_id),
-                                    target_kind: "storyboard_still".to_string(),
-                                    target_id: Some(parsed.shot_id.clone()),
-                                    modality: Modality::Image,
-                                    prompt,
-                                    negative_prompt,
-                                    reference_asset_ids,
-                                    provider_override: None,
-                                    model_override: None,
-                                    duration_secs: None,
-                                    color_hex: None,
-                                    confirm_paid: parsed.confirm_paid,
-                                },
-                            )
-                            .await;
-                        match job_res {
-                            Ok(res) => {
-                                if let Some(asset) = res.output_asset {
-                                    let shot_id2 = parsed.shot_id.clone();
-                                    let asset_id = asset.id.clone();
-                                    run_blocking(move || store.set_shot_still(&shot_id2, &asset_id))
-                                        .await
-                                } else {
-                                    api_result::<(), _>(Err(CoreError::Provider(
-                                        res.job.error_message.unwrap_or_else(|| {
-                                            "storyboard still generation did not produce an image"
-                                                .to_string()
-                                        }),
-                                    )))
-                                }
-                            }
-                            Err(err) => api_result::<(), _>(Err(err)),
-                        }
+                let res = store
+                    .generate_shot_still(&state.secrets, &parsed.shot_id, parsed.confirm_paid)
+                    .await;
+                match res {
+                    Ok(job) if job.output_asset.is_some() => {
+                        run_blocking(move || store.get_shot(&parsed.shot_id)).await
                     }
-                    Ok(Err(err)) => api_result::<(), _>(Err(err)),
-                    Err(err) => (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({ "err": format!("task join error: {err}") })),
-                    ),
+                    Ok(job) => api_result::<GenerationJobResult, CoreError>(Ok(job)),
+                    Err(err) => api_result::<(), _>(Err(err)),
                 }
             }
             Err(err) => bad_args(err),
@@ -1577,6 +1633,91 @@ fn build_cors(extra_origin: Option<&str>) -> CorsLayer {
 }
 
 /// Builds the Axum router bound to `addr` with the given capability `token`.
+async fn ollama_status(state: &AppServerState) -> Result<OllamaStatus, CoreError> {
+    let ctx = state.store.provider_ctx("ollama", &state.secrets)?;
+    let version = ollama::detect(&ctx).await;
+    let pulls = state
+        .pulls
+        .lock()
+        .map_err(|_| CoreError::LockPoisoned)?
+        .values()
+        .cloned()
+        .collect();
+    Ok(OllamaStatus {
+        version,
+        recommended: ollama::recommended_models(),
+        pulls,
+    })
+}
+
+/// Starts (or reports) a background Ollama model download; progress is read
+/// via `get_ollama_status`. When it finishes, Ollama is re-verified so the
+/// new model is routable immediately.
+fn start_ollama_pull(state: &AppServerState, model: String) -> Result<PullState, CoreError> {
+    let initial = PullState {
+        model: model.clone(),
+        progress: PullProgress {
+            status: "starting".to_string(),
+            completed_bytes: 0.0,
+            total_bytes: 0.0,
+        },
+        done: false,
+        error: None,
+    };
+    {
+        let mut pulls = state.pulls.lock().map_err(|_| CoreError::LockPoisoned)?;
+        if let Some(existing) = pulls.get(&model)
+            && !existing.done
+        {
+            return Ok(existing.clone());
+        }
+        pulls.insert(model.clone(), initial.clone());
+    }
+    let ctx = state.store.provider_ctx("ollama", &state.secrets)?;
+    let (pulls, store, secrets) = (
+        Arc::clone(&state.pulls),
+        Arc::clone(&state.store),
+        Arc::clone(&state.secrets),
+    );
+    tokio::spawn(async move {
+        let progress_pulls = Arc::clone(&pulls);
+        let name = model.clone();
+        let res = ollama::pull(&ctx, &model, move |p| {
+            if let Ok(mut map) = progress_pulls.lock()
+                && let Some(entry) = map.get_mut(&name)
+            {
+                entry.progress = p;
+            }
+        })
+        .await;
+        if res.is_ok() {
+            let _ = store.verify_provider("ollama", &secrets).await;
+        }
+        if let Ok(mut map) = pulls.lock()
+            && let Some(entry) = map.get_mut(&model)
+        {
+            entry.done = true;
+            entry.error = res.err().map(|e| e.to_string());
+        }
+    });
+    Ok(initial)
+}
+
+/// Resumes provider-side jobs left running by a previous session.
+fn resume_remote_jobs(state: &AppServerState) {
+    let (store, secrets) = (Arc::clone(&state.store), Arc::clone(&state.secrets));
+    let ids = match store.list_resumable_jobs() {
+        Ok(ids) => ids,
+        Err(_) => return,
+    };
+    for id in ids {
+        let (store, secrets) = (Arc::clone(&store), Arc::clone(&secrets));
+        tokio::spawn(async move {
+            let _ = store.resume_remote_job(&secrets, &id).await;
+        });
+    }
+}
+
 pub fn build_router(
     store: Arc<StudioStore>,
     addr: SocketAddr,
@@ -1591,6 +1732,8 @@ pub fn build_router(
     let state = AppServerState {
         store,
         secrets: Arc::new(SecretStore::open_default()),
+        pulls: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
+        resume_once: Arc::new(std::sync::Once::new()),
         token,
         media_base_url,
         allowed_hosts,
@@ -1653,15 +1796,21 @@ pub fn bind_loopback(
 mod tests {
     use std::path::PathBuf;
 
+    use reelmogul_core::ai::providers::{ProviderInfo, ProviderKind};
+    use reelmogul_core::ai::{
+        Capability, ConnectSuggestion, Lifecycle, ModelConstraints, ModelSpec, ModelVariant,
+        NativeAudio, NeedCoverage, Pricing, ProviderFailureKind, ServiceCategory, StudioNeed,
+        TaskFit, VoiceOption,
+    };
     use reelmogul_core::{
-        ApplyDirectorProposalResult, BudgetSummary, Collection, CollectionItem, CostEstimate,
-        CreativeDirection, DirectorProposal, EffectiveDirection, ElementAsset, ElementRevision,
-        GeneratedTakeResult, GenerationJob, GenerationJobResult, GuideStep, ImportLibraryResult,
-        ImportProjectResult, JobStatus, LibraryElement, MediaAsset, MediaKind, ModalityRoute,
-        PingInfo, ProductionGuide, Project, ProjectAttachment, ProjectBible, ProviderCapabilities,
-        ProviderConfig, ProviderModelInfo, ProviderOverview, ProviderStatus, ProviderTestResult,
-        Scene, ScriptBreakdownResult, SecretStatus, Shot, StudioSettings, StylePreset, Take, Video,
-        VideoDetail,
+        ApplyDirectorProposalResult, BudgetSummary, Collection, CollectionItem, ConnectKeyResult,
+        ConnectionCheck, CostEstimate, CreativeDirection, DirectorProposal, EffectiveDirection,
+        ElementAsset, ElementRevision, GateItem, GeneratedTakeResult, GenerationJob,
+        GenerationJobResult, GuideStep, ImportLibraryResult, ImportProjectResult, JobStatus,
+        LibraryElement, MediaAsset, MediaKind, OnboardingStatus, PingInfo, ProductionGuide,
+        Project, ProjectAttachment, ProjectBible, ProviderConfig, ProviderOverview, ProviderStatus,
+        ProviderVoice, RouteOption, Scene, ScriptBreakdownResult, SecretStatus, Shot,
+        StudioSettings, StylePreset, Take, TaskRoute, Video, VideoDetail, VoiceCasting,
     };
     use specta::Types;
     use specta_typescript::Typescript;
@@ -1812,14 +1961,39 @@ mod tests {
             .register::<MediaKind>()
             .register::<StudioSettings>()
             .register::<Modality>()
-            .register::<ProviderModelInfo>()
-            .register::<ProviderCapabilities>()
+            .register::<ServiceCategory>()
+            .register::<Capability>()
+            .register::<NativeAudio>()
+            .register::<VoiceOption>()
+            .register::<ModelConstraints>()
+            .register::<Pricing>()
+            .register::<Lifecycle>()
+            .register::<ModelVariant>()
+            .register::<ModelSpec>()
+            .register::<ProductionTask>()
+            .register::<StudioNeed>()
+            .register::<TaskFit>()
+            .register::<NeedCoverage>()
+            .register::<ConnectSuggestion>()
+            .register::<ProviderFailureKind>()
+            .register::<ProviderKind>()
+            .register::<ProviderInfo>()
             .register::<ProviderConfig>()
-            .register::<ModalityRoute>()
             .register::<SecretStatus>()
+            .register::<ConnectionCheck>()
             .register::<ProviderStatus>()
+            .register::<RouteOption>()
+            .register::<TaskRoute>()
+            .register::<GateItem>()
+            .register::<OnboardingStatus>()
             .register::<ProviderOverview>()
-            .register::<ProviderTestResult>()
+            .register::<ConnectKeyResult>()
+            .register::<OllamaStatus>()
+            .register::<PullState>()
+            .register::<PullProgress>()
+            .register::<RecommendedModel>()
+            .register::<VoiceCasting>()
+            .register::<ProviderVoice>()
             .register::<BudgetSummary>()
             .register::<CostEstimate>()
             .register::<JobStatus>()

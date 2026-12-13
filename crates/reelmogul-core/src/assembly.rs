@@ -24,7 +24,7 @@ pub struct AnimaticShotInput {
 }
 
 /// Single shot input into the deterministic FFmpeg Master Timeline Assembler.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MasterShotInput {
     pub media_path: PathBuf,
     /// `true` for a video take MP4/WebM/MOV, `false` for a still image fallback.
@@ -32,6 +32,9 @@ pub struct MasterShotInput {
     pub duration_ms: u32,
     pub trim_in_ms: u32,
     pub speech_path: Option<PathBuf>,
+    /// Mix the video take's own audio stream at this gain (dB). `Some` only
+    /// for video inputs known to carry audio (joint-AV dialogue or ambience).
+    pub take_audio_gain_db: Option<f64>,
 }
 
 /// Complete deterministic Master Timeline render plan.
@@ -420,6 +423,30 @@ pub fn compile_master_mp4(plan: &MasterAssemblyPlan, dst: &Path) -> Result<(), C
     ));
     audio_labels.push("[abase]".to_string());
 
+    // Embedded take audio (joint AV dialogue / ambience), trimmed with the
+    // picture by the input's -ss/-t and placed at the shot start.
+    for (i, (&in_idx, sh)) in video_input_indices
+        .iter()
+        .zip(plan.shots.iter())
+        .enumerate()
+    {
+        if let (true, Some(db)) = (sh.is_video, sh.take_audio_gain_db) {
+            if !db.is_finite() {
+                return Err(CoreError::InvalidInput(
+                    "take audio gain must be a finite number".to_string(),
+                ));
+            }
+            let db = db.clamp(-40.0, 12.0);
+            let delay_ms = shot_starts_ms[i];
+            let dur_s = format!("{:.3}", f64::from(sh.duration_ms) / 1000.0);
+            let label = format!("[atk{i}]");
+            filter_parts.push(format!(
+                "[{in_idx}:a]asetpts=PTS-STARTPTS,atrim=duration={dur_s},aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,volume={db:.1}dB,adelay={delay_ms}|{delay_ms}{label}"
+            ));
+            audio_labels.push(label);
+        }
+    }
+
     let dlg_db = plan.dialogue_gain_db.clamp(-40.0, 12.0);
     for (k, &(in_idx, delay_ms)) in speech_inputs.iter().enumerate() {
         let label = format!("[adlg{k}]");
@@ -622,6 +649,17 @@ impl StudioStore {
 
             if let Some(vt) = selected_video {
                 let path = self.cas.blob_path(&vt.blob_sha256)?;
+                // Joint-AV takes speak the line in-picture: their audio is the
+                // dialogue and replaces any TTS take. Ambient take audio sits
+                // on the effects bed under TTS dialogue.
+                let take_audio = vt.has_audio && vt.use_take_audio;
+                let take_is_dialogue = take_audio && vt.audio_role == "dialogue";
+                let take_audio_gain_db = take_audio.then_some(if take_is_dialogue {
+                    asm.dialogue_gain_db
+                } else {
+                    asm.sfx_gain_db
+                });
+                let speech_path = if take_is_dialogue { None } else { speech_path };
                 let safe_trim_in = vt.trim_in_ms.min(vt.duration_ms.saturating_sub(200));
                 let eff_dur = match vt.trim_out_ms {
                     Some(out) => out.saturating_sub(safe_trim_in).max(200),
@@ -640,6 +678,7 @@ impl StudioStore {
                     duration_ms: eff_dur,
                     trim_in_ms: safe_trim_in,
                     speech_path,
+                    take_audio_gain_db,
                 });
             } else if let Some(ref still_sha) = shot.still_blob_sha256 {
                 let path = self.cas.blob_path(still_sha)?;
@@ -649,6 +688,7 @@ impl StudioStore {
                     duration_ms: shot.duration_ms.max(200),
                     trim_in_ms: 0,
                     speech_path,
+                    take_audio_gain_db: None,
                 });
             } else {
                 let slate = next_staging_path(&self.data_dir, "master-slate", "png");
@@ -660,6 +700,7 @@ impl StudioStore {
                     duration_ms: shot.duration_ms.max(200),
                     trim_in_ms: 0,
                     speech_path,
+                    take_audio_gain_db: None,
                 });
             }
         }
@@ -766,6 +807,7 @@ mod tests {
     fn renders_three_shot_animatic_mp4_verified_by_ffprobe() {
         let dir = TempDir::new().expect("temp dir");
         let store = StudioStore::open_in_dir(dir.path()).expect("store");
+        store.set_demo_providers(true);
         let proj = store.create_project("Frontier Station").expect("project");
 
         let video = store
@@ -813,6 +855,7 @@ mod tests {
     async fn assembles_master_mp4_with_video_takes_speech_music_and_crossfade() {
         let dir = TempDir::new().expect("temp dir");
         let store = StudioStore::open_in_dir(dir.path()).expect("store");
+        store.set_demo_providers(true);
         let proj = store.create_project("Master Cut Test").expect("project");
 
         let video = store

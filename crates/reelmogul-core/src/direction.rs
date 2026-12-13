@@ -701,6 +701,7 @@ mod tests {
     fn inherits_creative_direction_across_project_scene_and_shot() {
         let dir = TempDir::new().expect("temp dir");
         let store = StudioStore::open_in_dir(dir.path()).expect("store");
+        store.set_demo_providers(true);
         let proj = store.create_project("Frontier Station").expect("project");
 
         let preset = &style_presets()[0];
@@ -757,6 +758,7 @@ mod tests {
     fn persists_project_bible_and_computes_selective_staleness() {
         let dir = TempDir::new().expect("temp dir");
         let store = StudioStore::open_in_dir(dir.path()).expect("store");
+        store.set_demo_providers(true);
         let proj = store.create_project("Noir Rain").expect("project");
 
         let saved = store

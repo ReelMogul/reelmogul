@@ -310,6 +310,8 @@ pub enum ProviderFailureKind {
     Upstream,
     /// Could not reach the provider.
     Network,
+    /// No connected service can do what was asked; the UI offers setup.
+    NotConnected,
 }
 
 impl ProviderFailureKind {
@@ -324,6 +326,7 @@ impl ProviderFailureKind {
             Self::BadRequest => "bad_request",
             Self::Upstream => "upstream",
             Self::Network => "network",
+            Self::NotConnected => "not_connected",
         }
     }
 
@@ -409,6 +412,7 @@ pub fn failure_kind_of(err_message: &str) -> Option<ProviderFailureKind> {
         ProviderFailureKind::BadRequest,
         ProviderFailureKind::Upstream,
         ProviderFailureKind::Network,
+        ProviderFailureKind::NotConnected,
     ]
     .into_iter()
     .find(|k| k.as_str() == kind)

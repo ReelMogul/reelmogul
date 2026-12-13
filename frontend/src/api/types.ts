@@ -53,6 +53,47 @@ export type BudgetSummary = {
 	active_jobs: number,
 };
 
+/**  One atomic thing a model can do. */
+export type Capability = 
+/**  Long-form prose / screenplay writing. */
+"text_write" | 
+/**  Output constrained to a JSON schema. */
+"text_structured" | 
+/**  Understands still images given as input. */
+"vision_image" | 
+/**  Understands video given as input. */
+"vision_video" | 
+/**  Text → image. */
+"image_generate" | 
+/**  Image generation conditioned on one or more reference images. */
+"image_reference" | 
+/**  Text → video. */
+"video_text" | 
+/**  Image → video with the image as the opening frame. */
+"video_image" | 
+/**  Video constrained by both a first and a last frame. */
+"video_first_last" | 
+/**  Video conditioned on subject reference images (characters, objects). */
+"video_reference" | 
+/**  Continue an existing clip. */
+"video_extend" | 
+/**  Generates an audio track together with the picture (see [`NativeAudio`]). */
+"video_native_audio" | 
+/**  Generated speech in the audio track is lip-synced to on-screen faces. */
+"video_lip_sync" | 
+/**  Text → speech. */
+"speech" | 
+/**  Several named speakers with distinct voices in one request. */
+"speech_multi_speaker" | 
+/**  Delivery / style direction ("tense whisper"). */
+"speech_style" | 
+/**  Music generation. */
+"music" | 
+/**  Sound-effect generation. */
+"sfx" | 
+/**  Speech → text. */
+"transcribe";
+
 /**  Apple Photos-style Collection grouping any mix of Media Assets and/or Library Elements. */
 export type Collection = {
 	id: string,
@@ -78,6 +119,29 @@ export type CollectionItem = {
 	sort_order: number,
 	display_name: string,
 	preview_sha256: string | null,
+};
+
+/**  Result of pasting a key. */
+export type ConnectKeyResult = {
+	provider_id: string,
+	status: ProviderStatus,
+	/**  Needs this connection newly covers. */
+	newly_covered: StudioNeed[],
+};
+
+/**  A suggested provider to connect next and what it would add. */
+export type ConnectSuggestion = {
+	provider_id: string,
+	/**  Uncovered needs this provider would cover. */
+	adds: StudioNeed[],
+};
+
+/**  Last verification outcome for a provider. */
+export type ConnectionCheck = {
+	ok: boolean,
+	message: string,
+	failure_kind: ProviderFailureKind | null,
+	checked_at_ms: string,
 };
 
 /**  Upfront cost & budget authorization check for a single job or batch. */
@@ -193,9 +257,29 @@ export type ExportArchiveResult = {
 	data_base64: string,
 };
 
+/**  One gate item of first-run setup. */
+export type GateItem = {
+	task: ProductionTask,
+	need: StudioNeed,
+	/**  A connected model can do it. */
+	routed: boolean,
+	/**  A real generation succeeded. */
+	proven: boolean,
+	provider_id: string | null,
+	model_id: string | null,
+	message: string,
+	/**  Output of the last successful probe (logline text, or frame asset id). */
+	sample_text: string | null,
+	sample_asset_id: string | null,
+};
+
 /**  Combined result of generating a new Take for a Shot. */
 export type GeneratedTakeResult = {
-	take: Take,
+	/**
+	 *  `None` while the job is still running at the provider (it will be
+	 *  created when the job finishes, even after a restart).
+	 */
+	take: Take | null,
 	job_result: GenerationJobResult,
 };
 
@@ -203,6 +287,7 @@ export type GeneratedTakeResult = {
 export type GenerationJob = {
 	id: string,
 	project_id: string | null,
+	task: ProductionTask | null,
 	target_kind: string,
 	target_id: string | null,
 	modality: Modality,
@@ -212,9 +297,17 @@ export type GenerationJob = {
 	status: JobStatus,
 	estimated_cost_cents: number,
 	actual_cost_cents: number | null,
+	/**  The provider may have charged but did not say how much. */
+	cost_unknown: boolean,
+	/**  Work is running at the provider (resumable after restart). */
+	is_remote: boolean,
+	/**  0.0–1.0 when the provider reports progress. */
+	progress: number | null,
 	output_asset_id: string | null,
 	output_text: string | null,
 	error_message: string | null,
+	/**  Parsed from `error_message` for UI directions. */
+	failure_kind: ProviderFailureKind | null,
 	created_at_ms: string,
 	started_at_ms: string | null,
 	completed_at_ms: string | null,
@@ -276,6 +369,13 @@ export type LibraryElement = {
 	updated_at_ms: string,
 };
 
+/**  Availability of a model at the provider. */
+export type Lifecycle = { state: "active" } | { state: "preview" } | 
+/**  Still callable; `retires_at` is an ISO date when announced. */
+{ state: "deprecated"; retires_at: string | null } | 
+/**  No longer callable. */
+{ state: "retired" };
+
 /**  Logical media object referencing an immutable SHA-256 blob in the CAS. */
 export type MediaAsset = {
 	/**  Stable logical asset identifier. */
@@ -309,15 +409,86 @@ export type MediaAsset = {
 /**  High-level media category for an ingested asset. */
 export type MediaKind = "image" | "video" | "audio";
 
-/**  Supported generation modalities across the studio pipeline. */
+/**  What kind of output a job produces (the UI's media vocabulary). */
 export type Modality = "text" | "image" | "video" | "speech" | "music" | "sfx";
 
-/**  Active provider + model routing assignment for a single generation modality. */
-export type ModalityRoute = {
-	modality: Modality,
+/**  Hard limits of a model, used to shape requests and filter routes. */
+export type ModelConstraints = {
+	/**  Allowed clip durations in seconds; empty = any within min/max. */
+	durations_s: (number | null)[],
+	min_duration_s: number | null,
+	max_duration_s: number | null,
+	/**  e.g. `"16:9"`, `"9:16"`, `"1:1"`. Empty = unconstrained / unknown. */
+	aspect_ratios: string[],
+	/**  e.g. `"720p"`, `"1080p"`, `"2K"`. */
+	resolutions: string[],
+	/**  Max reference images accepted in one request (0 = none). */
+	max_reference_images: number,
+	/**  Max input characters (speech) or prompt length, when documented. */
+	max_input_chars: number | null,
+	voices: VoiceOption[],
+};
+
+/**  Everything the studio knows about one model. */
+export type ModelSpec = {
 	provider_id: string,
+	/**  Stable id the studio routes to (for families, the family id). */
 	model_id: string,
-	updated_at_ms: string,
+	display_name: string,
+	capabilities: Capability[],
+	native_audio: NativeAudio,
+	constraints: ModelConstraints,
+	pricing: Pricing,
+	lifecycle: Lifecycle,
+	/**  Upstream ids keyed by the input-shape capability they serve. */
+	variants: ModelVariant[],
+	/**  One-line description in the studio's words. */
+	note: string,
+	/**  `"catalog"` (researched baseline) or `"discovered"` (live listing). */
+	source: string,
+};
+
+/**
+ *  Alternate upstream model id used for a specific input shape, e.g. Venice
+ *  ships separate text-to-video and image-to-video ids for one model family.
+ */
+export type ModelVariant = {
+	capability: Capability,
+	model_id: string,
+};
+
+/**  Whether a video model produces sound with the picture. */
+export type NativeAudio = 
+/**  Picture only. */
+"none" | 
+/**  Audio can be requested or omitted per call. */
+"optional" | 
+/**  Audio is always generated (strip or mute it if unwanted). */
+"always";
+
+/**  Coverage of one need given the connected models. */
+export type NeedCoverage = {
+	need: StudioNeed,
+	required_for_setup: boolean,
+	/**  Providers (connected) with at least one model qualifying for the need's primary task. */
+	covered_by: string[],
+};
+
+/**  Local Ollama runtime status for onboarding. */
+export type OllamaStatus = {
+	/**  Server version when running. */
+	version: string | null,
+	recommended: RecommendedModel[],
+	/**  Downloads started from this app (model -> state). */
+	pulls: PullState[],
+};
+
+/**  First-run setup status. */
+export type OnboardingStatus = {
+	complete: boolean,
+	/**  All gate items proven: setup may be finished. */
+	can_finish: boolean,
+	gate: GateItem[],
 };
 
 /**  Health and storage status returned by the studio engine `ping` command. */
@@ -336,6 +507,19 @@ export type PingInfo = {
 	media_base_url: string,
 };
 
+/**  How a model is billed. Amounts are USD. */
+export type Pricing = 
+/**  No charge (demo, local models). */
+{ unit: "free" } | { unit: "per_million_tokens"; input_usd: number | null; output_usd: number | null } | { unit: "per_image"; usd: number | null } | 
+/**  Per second of generated video or audio. */
+{ unit: "per_second"; usd: number | null } | { unit: "per_million_chars"; usd: number | null } | 
+/**  Flat price per generated item (song, clip). */
+{ unit: "per_item"; usd: number | null } | 
+/**  The provider quotes an exact price before submission. */
+{ unit: "quote" } | 
+/**  Not documented; budget guard uses a conservative fallback. */
+{ unit: "unknown" };
+
 /**  Collapsible Apple-style "Next Step" Production Guide payload so users are never lost. */
 export type ProductionGuide = {
 	project_id: string,
@@ -347,6 +531,27 @@ export type ProductionGuide = {
 	next_step_cta: string,
 	steps: GuideStep[],
 };
+
+/**  Something the studio does that needs an AI model. */
+export type ProductionTask = 
+/**  Writer's Room: screenplays, loglines, breakdown prose. */
+"screenplay" | 
+/**  Director Bar: typed edit proposals (structured JSON). */
+"director_notes" | 
+/**  Compare stills/takes against locked references. */
+"continuity_review" | 
+/**  Library and Creative Direction: character sheets, locations, style frames. */
+"design_reference" | 
+/**  Storyboard: a shot still that keeps cast and location consistent. */
+"storyboard_still" | 
+/**  Director's Room: the moving take for a shot. */
+"shot_take" | 
+/**  Character dialogue lines (split-sync shots). */
+"dialogue" | 
+/**  Score bed under the cut. */
+"score" | 
+/**  Effects / ambience bed. */
+"sound";
 
 /**  Summary of a persisted ReelMogul project. */
 export type Project = {
@@ -408,18 +613,6 @@ export type ProposedChange = {
 	invalidates_takes: boolean,
 };
 
-/**  Static capability metadata for a provider backend. */
-export type ProviderCapabilities = {
-	provider_id: string,
-	display_name: string,
-	subtitle: string,
-	requires_key: boolean,
-	configurable_base_url: boolean,
-	default_base_url: string,
-	supported_modalities: Modality[],
-	recommended_models: ProviderModelInfo[],
-};
-
 /**  Persisted configuration for a provider backend (non-secret fields only). */
 export type ProviderConfig = {
 	provider_id: string,
@@ -428,38 +621,126 @@ export type ProviderConfig = {
 	updated_at_ms: string,
 };
 
-/**  Model descriptor discovered from a provider or built into the catalog. */
-export type ProviderModelInfo = {
-	/**  Model identifier passed to API calls (e.g. `"gemini-3.5-flash-lite"`). */
-	id: string,
-	/**  Human-readable display name. */
+/**  Why a provider call failed, in terms the UI can act on. */
+export type ProviderFailureKind = 
+/**  Key missing, invalid or revoked. */
+"auth" | 
+/**  Billing not enabled / out of credit / plan does not include this. */
+"billing" | 
+/**  Organization or identity verification required (e.g. OpenAI images). */
+"verification" | "rate_limit" | 
+/**  Model unknown, retired, or not available to this account/region. */
+"model_unavailable" | 
+/**  Request blocked by the provider's content policy. */
+"safety" | 
+/**  The studio sent something the provider rejected. */
+"bad_request" | 
+/**  Provider-side error or timeout. */
+"upstream" | 
+/**  Could not reach the provider. */
+"network" | 
+/**  No connected service can do what was asked; the UI offers setup. */
+"not_connected";
+
+/**  Static, user-facing facts about a provider used by onboarding. */
+export type ProviderInfo = {
+	provider_id: string,
 	display_name: string,
-	/**  Modalities supported by this model. */
-	modalities: Modality[],
-	/**  Short capability note. */
-	description: string,
+	kind: ProviderKind,
+	/**  One line on what this provider is good for, in studio terms. */
+	pitch: string,
+	requires_key: boolean,
+	default_base_url: string,
+	configurable_base_url: boolean,
+	/**  Key prefixes used to recognize a pasted key (empty = can't detect). */
+	key_prefixes: string[],
+	/**  Where the user creates a key / installs the runtime. */
+	setup_url: string,
+	/**  Short ordered steps shown next to the key field. */
+	setup_steps: string[],
+	/**  Caveat worth knowing before connecting (billing, verification…). */
+	caveat: string,
 };
 
-/**  Full provider & modality routing overview rendered in Production Office. */
+/**  How a provider is reached and paid for. */
+export type ProviderKind = 
+/**  Built into the app (offline demo). */
+"builtin" | 
+/**  Runs on this machine; no key, no charges. */
+"local" | 
+/**  User's own API key, billed by the provider. */
+"api_key" | 
+/**  Future ReelMogul Cloud: one account, billed by ReelMogul. */
+"managed";
+
+/**  Everything the setup board and Production Office render. */
 export type ProviderOverview = {
 	providers: ProviderStatus[],
-	routes: ModalityRoute[],
+	routes: TaskRoute[],
+	coverage: NeedCoverage[],
+	suggestions: ConnectSuggestion[],
+	onboarding: OnboardingStatus,
 };
 
-/**  Combined provider capabilities, persisted non-secret config, and masked key status. */
+/**  One provider as the setup board shows it. */
 export type ProviderStatus = {
-	capabilities: ProviderCapabilities,
+	info: ProviderInfo,
 	config: ProviderConfig,
 	secret: SecretStatus,
+	/**  `None` until first verified. */
+	check: ConnectionCheck | null,
+	/**  Whether this provider currently counts as connected for routing. */
+	connected: boolean,
+	/**  Needs this provider could cover (from its catalog, before connecting). */
+	offers: StudioNeed[],
+	/**  Models usable now (discovered, or catalog until first verified). */
+	models: ModelSpec[],
 };
 
-/**  Result of testing a provider connection & discovering live models. */
-export type ProviderTestResult = {
-	ok: boolean,
+export type ProviderVoice = {
 	provider_id: string,
-	message: string,
-	discovered_models: ProviderModelInfo[],
-	latency_ms: number,
+	voice_id: string,
+};
+
+/**  Download progress for [`pull`], summed across every layer. */
+export type PullProgress = {
+	/**
+	 *  Ollama's status line ("pulling manifest", "pulling 6a0746a1ec1a",
+	 *  "verifying sha256 digest", "writing manifest", "success").
+	 */
+	status: string,
+	/**  Bytes as f64: exact below 2^53 and representable in TypeScript. */
+	completed_bytes: number | null,
+	total_bytes: number | null,
+};
+
+/**  One Ollama model download. */
+export type PullState = {
+	model: string,
+	progress: PullProgress,
+	done: boolean,
+	error: string | null,
+};
+
+/**  A model the onboarding screen suggests downloading. */
+export type RecommendedModel = {
+	/**  Ollama model tag to pull, e.g. `gemma4:e4b`. */
+	name: string,
+	/**  Approximate download size in GB; `None` when not documented. */
+	size_gb: number | null,
+	/**  Smallest computer memory (GB) it runs comfortably on. */
+	min_ram_gb: number,
+	/**  What the studio uses it for, in plain words. */
+	purpose: string,
+};
+
+/**  A qualifying model for a task. */
+export type RouteOption = {
+	provider_id: string,
+	model_id: string,
+	model_name: string,
+	fit: TaskFit,
+	pricing: Pricing,
 };
 
 /**  A screenplay scene inside a `Video`. */
@@ -507,6 +788,9 @@ export type ServerConnection = {
 	media_base_url: string,
 };
 
+/**  Broad service category a provider sells. */
+export type ServiceCategory = "text" | "image" | "video" | "audio";
+
 /**  An individual storyboarded & shootable shot inside a `Scene`. */
 export type Shot = {
 	id: string,
@@ -530,7 +814,15 @@ export type Shot = {
 	stale_reason: string | null,
 	created_at_ms: string,
 	updated_at_ms: string,
+	/**
+	 *  Audio/video sync: `auto`, `joint` (the video model speaks the line
+	 *  lip-synced) or `split` (silent/ambient picture + cast-voice TTS).
+	 */
+	sync_strategy?: string,
 };
+
+/**  User-facing grouping of tasks (rows on the setup board). */
+export type StudioNeed = "writing" | "images" | "video" | "voices" | "music" | "sound";
 
 /**  User-facing studio preferences persisted in SQLite. */
 export type StudioSettings = {
@@ -561,6 +853,8 @@ export type StylePreset = {
 /**  Parameters accepted when submitting a new generation job. */
 export type SubmitJobRequest = {
 	projectId?: string | null,
+	/**  Production task; derived from `modality` + `target_kind` when absent. */
+	task?: ProductionTask | null,
 	targetKind?: string,
 	targetId?: string | null,
 	modality: Modality,
@@ -595,6 +889,41 @@ export type Take = {
 	trim_out_ms: number | null,
 	notes: string,
 	created_at_ms: string,
+	/**  The take's file carries an audio stream (video takes from AV models). */
+	has_audio?: boolean,
+	/**  `none`, `ambient` (effects/ambience) or `dialogue` (lip-synced line). */
+	audio_role?: string,
+	/**  Mix the take's own audio into the cut. */
+	use_take_audio?: boolean,
+};
+
+/**  How well a model suits a task. */
+export type TaskFit = {
+	qualifies: boolean,
+	/**
+	 *  Required groups not satisfied (each rendered as one capability, the
+	 *  first in its group).
+	 */
+	missing_required: Capability[],
+	missing_preferred: Capability[],
+	/**  Lifecycle or other warnings in plain words. */
+	warnings: string[],
+	/**  Higher is better; used to rank qualifying models. */
+	score: number,
+};
+
+/**  Active route for a production task, with how well it fits. */
+export type TaskRoute = {
+	task: ProductionTask,
+	need: StudioNeed,
+	/**  Empty when no connected service can do the task. */
+	provider_id: string,
+	model_id: string,
+	model_name: string,
+	fit: TaskFit | null,
+	/**  Qualifying connected models the user may switch to. */
+	alternatives: RouteOption[],
+	updated_at_ms: string,
 };
 
 /**  Request to update a Video's Screening Room assembly settings and audio mix. */
@@ -631,6 +960,8 @@ export type UpdateShotRequest = {
 	durationMs?: number,
 	linkedElementIds?: string[],
 	linkedCollectionIds?: string[],
+	/**  `auto`, `joint` or `split`; omitted = unchanged. */
+	syncStrategy?: string | null,
 };
 
 /**  Request payload to create or update a Creative Direction layer. */
@@ -685,4 +1016,21 @@ export type VideoDetail = {
 	video: Video,
 	scenes: Scene[],
 	shots: Shot[],
+};
+
+/**  One character's voice casting, for the Library UI. */
+export type VoiceCasting = {
+	voice_element_id: string,
+	/**  provider_id -> provider voice id. */
+	provider_voices: ProviderVoice[],
+	/**  Characters cast with this voice. */
+	character_element_ids: string[],
+};
+
+/**  Selectable voice offered by a speech model. */
+export type VoiceOption = {
+	id: string,
+	label: string,
+	/**  Short character note ("bright", "gravelly", "warm baritone"). */
+	description: string,
 };

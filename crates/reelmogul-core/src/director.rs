@@ -542,6 +542,7 @@ impl StudioStore {
                         .map(|v| v.clamp(500, 30_000) as u32)
                         .unwrap_or(shot.duration_ms);
                     self.update_shot(UpdateShotRequest {
+                        sync_strategy: None,
                         shot_id: shot.id,
                         title: shot.title,
                         description: shot.description,
@@ -565,6 +566,7 @@ impl StudioStore {
                         .map(str::to_string)
                         .unwrap_or(shot.lighting_note);
                     self.update_shot(UpdateShotRequest {
+                        sync_strategy: None,
                         shot_id: shot.id,
                         title: shot.title,
                         description: shot.description,
@@ -593,6 +595,7 @@ impl StudioStore {
                         .map(str::to_string)
                         .unwrap_or(shot.camera_movement);
                     self.update_shot(UpdateShotRequest {
+                        sync_strategy: None,
                         shot_id: shot.id,
                         title: shot.title,
                         description: shot.description,
@@ -752,6 +755,7 @@ mod tests {
     fn director_bar_proposes_and_applies_timing_mix_transition_and_mood() {
         let dir = TempDir::new().expect("temp dir");
         let store = StudioStore::open_in_dir(dir.path()).expect("store");
+        store.set_demo_providers(true);
         let proj = store.create_project("Director Bar Test").expect("project");
 
         let video = store

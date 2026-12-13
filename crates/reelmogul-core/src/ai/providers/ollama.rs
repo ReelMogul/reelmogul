@@ -774,13 +774,14 @@ pub async fn speech(
 // ---------------------------------------------------------------------------
 
 /// Download progress for [`pull`], summed across every layer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 pub struct PullProgress {
     /// Ollama's status line ("pulling manifest", "pulling 6a0746a1ec1a",
     /// "verifying sha256 digest", "writing manifest", "success").
     pub status: String,
-    pub completed_bytes: u64,
-    pub total_bytes: u64,
+    /// Bytes as f64: exact below 2^53 and representable in TypeScript.
+    pub completed_bytes: f64,
+    pub total_bytes: f64,
 }
 
 #[derive(Default)]
@@ -818,8 +819,8 @@ impl PullState {
         }
         Ok(PullProgress {
             status,
-            completed_bytes: self.layers.values().map(|l| l.0).sum(),
-            total_bytes: self.layers.values().map(|l| l.1).sum(),
+            completed_bytes: self.layers.values().map(|l| l.0).sum::<u64>() as f64,
+            total_bytes: self.layers.values().map(|l| l.1).sum::<u64>() as f64,
         })
     }
 }
@@ -1377,11 +1378,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(seen.len(), 8);
-        assert_eq!(seen[0].total_bytes, 0);
-        assert_eq!((seen[2].completed_bytes, seen[2].total_bytes), (40, 100));
-        assert_eq!((seen[3].completed_bytes, seen[3].total_bytes), (90, 150));
+        assert_eq!(seen[0].total_bytes, 0.0);
+        assert_eq!(
+            (seen[2].completed_bytes, seen[2].total_bytes),
+            (40.0, 100.0)
+        );
+        assert_eq!(
+            (seen[3].completed_bytes, seen[3].total_bytes),
+            (90.0, 150.0)
+        );
         assert_eq!(seen[7].status, "success");
-        assert_eq!(seen[7].completed_bytes, 150);
+        assert_eq!(seen[7].completed_bytes, 150.0);
         assert_eq!(
             mock.requests_to("/api/pull")[0].json(),
             json!({"model": "gemma4:e4b", "stream": true})
