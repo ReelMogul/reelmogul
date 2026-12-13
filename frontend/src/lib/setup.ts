@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 import type {
+  GateItem,
   ModelSpec,
   Pricing,
   ProductionTask,
@@ -110,4 +111,38 @@ export function providerName(ov: ProviderOverview | null, id: string): string {
 
 export function modelLabel(m: Pick<ModelSpec, "display_name" | "model_id">): string {
   return m.display_name || m.model_id;
+}
+
+/** Engine gate messages that describe a state, not a failed test. */
+const NEUTRAL_GATE_MESSAGE = [
+  /^Ready to test\.$/,
+  /^Proven working\.$/,
+  /^Connect a service that can do /,
+  / was disconnected\. Run the test again\.$/,
+  /^The offline demo doesn't count\./,
+];
+
+/** True when the gate item's last test ran and failed. */
+export function gateFailed(item: GateItem | null | undefined): boolean {
+  if (!item || item.proven) return false;
+  const msg = item.message.trim();
+  if (!msg) return false;
+  if (failureKindOf(msg)) return true;
+  return !NEUTRAL_GATE_MESSAGE.some((re) => re.test(msg));
+}
+
+/** What to do about a failed gate test, or null when it didn't fail. */
+export function gateFailureText(item: GateItem | null | undefined): string | null {
+  if (!item || !gateFailed(item)) return null;
+  return failureDirection(failureKindOf(item.message)) ?? plainMessage(item.message);
+}
+
+/** The test's name in sentence fragments: "image test", "writing test". */
+export function gateTestName(item: Pick<GateItem, "need">): string {
+  return item.need === "images" ? "image test" : `${NEED_LABEL[item.need].toLowerCase()} test`;
+}
+
+/** Lowercases a leading ordinary word so a sentence can follow a colon. */
+export function lowerFirst(s: string): string {
+  return /^[A-Z][a-z]*(?=[\s,.']|$)/.test(s) ? s.charAt(0).toLowerCase() + s.slice(1) : s;
 }

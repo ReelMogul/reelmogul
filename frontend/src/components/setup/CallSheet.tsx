@@ -8,7 +8,7 @@ import type {
   StudioNeed,
   TaskRoute,
 } from "../../api/types";
-import { NEEDS, TASK_LABEL, formatPrice, providerName } from "../../lib/setup";
+import { NEEDS, TASK_LABEL, formatPrice, gateFailed, providerName } from "../../lib/setup";
 
 interface CallSheetProps {
   overview: ProviderOverview;
@@ -109,6 +109,7 @@ export function CallSheet({
                   need={need}
                   covered={(cov?.covered_by.length ?? 0) > 0}
                   proven={gate?.proven ?? false}
+                  failed={gateFailed(gate)}
                   isGate={Boolean(gate)}
                   onAskConnect={onAskConnect}
                 />
@@ -125,12 +126,14 @@ function NeedStatus({
   need,
   covered,
   proven,
+  failed,
   isGate,
   onAskConnect,
 }: {
   need: StudioNeed;
   covered: boolean;
   proven: boolean;
+  failed: boolean;
   isGate: boolean;
   onAskConnect?: (need: StudioNeed) => void;
 }) {
@@ -138,6 +141,13 @@ function NeedStatus({
     return (
       <span data-testid={`sheet-status-${need}`} style={{ color: "var(--rm-ink-ok)" }}>
         ✓ tested
+      </span>
+    );
+  }
+  if (covered && isGate && failed) {
+    return (
+      <span data-testid={`sheet-status-${need}`} style={{ color: "var(--rm-ink-fail)" }}>
+        test failed
       </span>
     );
   }

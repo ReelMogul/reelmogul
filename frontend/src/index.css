@@ -55,6 +55,7 @@
   --rm-ink-faint: #8a877e;
   --rm-ink-ok: #1d6b3a;
   --rm-ink-warn: #8a4b06;
+  --rm-ink-fail: #8b1d1d;
   --rm-brad: #b08a3e;
   --rm-script: "Courier Prime", "Courier New", ui-monospace, monospace;
 }

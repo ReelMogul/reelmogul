@@ -23,6 +23,9 @@ export interface MockProviders {
   close: () => Promise<void>;
 }
 
+/** A Google key whose project has billing off: listing works, images fail. */
+export const BILLING_OFF_KEY = "AIzaBillingOffKey12345";
+
 export const MOCK_LOGLINE =
   "A lighthouse keeper learns her beam has been answering a ship lost fifty years ago.";
 
@@ -76,6 +79,11 @@ export async function startMockProviders(framePngPath: string): Promise<MockProv
             { name: "models/gemini-3.8-flash-tts" },
             { name: "models/lyria-3.5" },
           ],
+        });
+      }
+      if (req.method === "POST" && path === "/v1beta/interactions" && req.headers["x-goog-api-key"] === BILLING_OFF_KEY) {
+        return send(400, {
+          error: { message: "Image generation requires billing to be enabled on this project." },
         });
       }
       if (req.method === "POST" && path === "/v1beta/interactions") {

@@ -10,11 +10,21 @@ import type {
   OnboardingStatus,
   ProductionTask,
   ProviderOverview,
+  RouteOption,
   StudioNeed,
 } from "../../api/types";
 import { useFocusTrap } from "../../lib/focusTrap";
 import { blobMediaUrl } from "../../lib/mediaUrl";
-import { failureDirection, failureKindOf, plainMessage, providerName } from "../../lib/setup";
+import {
+  failureDirection,
+  failureKindOf,
+  gateFailed,
+  gateFailureText,
+  gateTestName,
+  lowerFirst,
+  plainMessage,
+  providerName,
+} from "../../lib/setup";
 import { CallSheet } from "./CallSheet";
 import { CrewPanel } from "./CrewPanel";
 
@@ -90,25 +100,21 @@ export function SetupScreen({ dataDir, onDone }: SetupScreenProps) {
     };
   }, [imageGate?.routed, imageGate?.provider_id, imageGate?.model_id]);
 
-  const runTest = async (task: ProductionTask) => {
+  /** Runs a gate test; with `switchTo`, first moves the task to that model. */
+  const runTest = async (task: ProductionTask, switchTo?: RouteOption) => {
     setRunning(task);
     setTestError((e) => ({ ...e, [task]: undefined }));
     try {
+      if (switchTo) await api.updateTaskRoute(task, switchTo.provider_id, switchTo.model_id);
       const st = await api.runOnboardingProbe(task, true);
       if (!mounted.current) return;
       setOnboarding(st);
-      const item = st.gate.find((g) => g.task === task);
-      if (item && !item.proven) {
-        const kind = failureKindOf(item.message);
-        setTestError((e) => ({
-          ...e,
-          [task]: failureDirection(kind) ?? plainMessage(item.message),
-        }));
-      }
       await load();
     } catch (err) {
       if (!mounted.current) return;
       const msg = err instanceof Error ? err.message : String(err);
+      // A switch or test call that fails still leaves the gate worth refreshing.
+      void load();
       setTestError((e) => ({
         ...e,
         [task]: failureDirection(failureKindOf(msg)) ?? plainMessage(msg),
@@ -132,15 +138,31 @@ export function SetupScreen({ dataDir, onDone }: SetupScreenProps) {
 
   const writing = onboarding?.gate.find((g) => g.task === "screenplay");
   const canFinish = onboarding?.can_finish ?? false;
+  const failedBlocker = (item: GateItem) =>
+    `The ${gateTestName(item)} failed: ${lowerFirst(gateFailureText(item) ?? "")}`;
   const blocker = !writing?.routed
     ? "Connect a service that writes."
     : !imageGate?.routed
       ? "Connect a service that makes images."
-      : !writing.proven
-        ? "Run the writing test."
-        : !imageGate.proven
-          ? "Run the image test."
-          : null;
+      : gateFailed(writing)
+        ? failedBlocker(writing)
+        : !writing.proven
+          ? "Run the writing test."
+          : gateFailed(imageGate)
+            ? failedBlocker(imageGate)
+            : !imageGate.proven
+              ? "Run the image test."
+              : null;
+  const frameCostHint =
+    frameCost && frameCost.estimated_cost_cents > 0
+      ? ` (about ${frameCost.estimated_cost_cents}¢)`
+      : "";
+  const writingHint = !writing?.routed ? "Connect a service that writes." : null;
+  const imageHint = !imageGate?.routed
+    ? "Connect a service that makes images."
+    : !writing?.proven
+      ? "Write the logline first."
+      : null;
 
   return (
     <div
@@ -213,9 +235,11 @@ export function SetupScreen({ dataDir, onDone }: SetupScreenProps) {
                     overview={overview}
                     running={running === "screenplay"}
                     disabled={running !== null || !writing?.routed}
-                    action="Write it"
-                    error={testError.screenplay}
-                    onRun={() => void runTest("screenplay")}
+                    action={gateFailed(writing) || testError.screenplay ? "Write it again" : "Write it"}
+                    hint={writingHint}
+                    error={testError.screenplay ?? gateFailureText(writing)}
+                    onRun={(to) => void runTest("screenplay", to)}
+                    onAskConnect={askConnect}
                   />
                   <TestStep
                     n={2}
@@ -224,13 +248,11 @@ export function SetupScreen({ dataDir, onDone }: SetupScreenProps) {
                     overview={overview}
                     running={running === "storyboard_still"}
                     disabled={running !== null || !imageGate?.routed || !writing?.proven}
-                    action={
-                      frameCost && frameCost.estimated_cost_cents > 0
-                        ? `Paint it (about ${frameCost.estimated_cost_cents}¢)`
-                        : "Paint it"
-                    }
-                    error={testError.storyboard_still}
-                    onRun={() => void runTest("storyboard_still")}
+                    action={`${gateFailed(imageGate) || testError.storyboard_still ? "Paint it again" : "Paint it"}${frameCostHint}`}
+                    hint={imageHint}
+                    error={testError.storyboard_still ?? gateFailureText(imageGate)}
+                    onRun={(to) => void runTest("storyboard_still", to)}
+                    onAskConnect={askConnect}
                   />
                 </ol>
               </section>
@@ -242,7 +264,12 @@ export function SetupScreen({ dataDir, onDone }: SetupScreenProps) {
                 Claude, ChatGPT and Gemini subscriptions don't include API access. Each
                 service below says where to create a key.
               </p>
-              <CrewPanel overview={overview} onChanged={load} focusNeed={focusNeed} />
+              <CrewPanel
+                overview={overview}
+                onChanged={load}
+                focusNeed={focusNeed}
+                onboarding={onboarding}
+              />
             </aside>
           </div>
         )}
@@ -280,8 +307,10 @@ function TestStep({
   running,
   disabled,
   action,
+  hint,
   error,
   onRun,
+  onAskConnect,
 }: {
   n: number;
   title: string;
@@ -290,8 +319,11 @@ function TestStep({
   running: boolean;
   disabled: boolean;
   action: string;
-  error?: string;
-  onRun: () => void;
+  /** Why the test can't run yet; shown while it's disabled. */
+  hint: string | null;
+  error?: string | null;
+  onRun: (switchTo?: RouteOption) => void;
+  onAskConnect: (need: StudioNeed) => void;
 }) {
   const who =
     item?.provider_id && item.model_id
@@ -309,7 +341,8 @@ function TestStep({
             <button
               type="button"
               disabled={disabled}
-              onClick={onRun}
+              onClick={() => onRun()}
+              aria-describedby={hint && !item?.proven ? `screen-test-hint-${item?.task ?? n}` : undefined}
               data-testid={`run-test-${item?.task ?? n}`}
               className="rm-focus inline-flex items-center gap-1.5 rounded-[2px] px-3 py-1 font-bold disabled:opacity-40"
               style={{ background: "var(--rm-ink)", color: "var(--rm-paper)" }}
@@ -319,6 +352,16 @@ function TestStep({
             </button>
           )}
         </div>
+        {hint && !item?.proven && !running && (
+          <div
+            id={`screen-test-hint-${item?.task ?? n}`}
+            data-testid={`screen-test-hint-${item?.task ?? n}`}
+            className="text-[11px]"
+            style={{ color: "var(--rm-ink-faint)" }}
+          >
+            {hint}
+          </div>
+        )}
         {who && (
           <div className="text-[11px]" style={{ color: "var(--rm-ink-faint)" }}>
             {who}
@@ -332,13 +375,98 @@ function TestStep({
         {item?.proven && item.sample_asset_id && (
           <ProbeFrame assetId={item.sample_asset_id} />
         )}
-        {error && (
-          <p role="alert" data-testid={`screen-test-error-${item?.task ?? n}`} style={{ color: "#8b1d1d" }}>
+        {error && !running && (
+          <p role="alert" data-testid={`screen-test-error-${item?.task ?? n}`} style={{ color: "var(--rm-ink-fail)" }}>
             {error}
           </p>
         )}
+        {item && gateFailed(item) && !running && (
+          <SwitchModel item={item} overview={overview} disabled={disabled} onRun={onRun} onAskConnect={onAskConnect} />
+        )}
       </div>
     </li>
+  );
+}
+
+/** Account-level failures: every model from that service will fail the same way. */
+const SERVICE_WIDE = new Set(["auth", "billing", "verification", "rate_limit", "network"]);
+
+/** After a failed test: switch the task to another connected model, or say who could do it. */
+function SwitchModel({
+  item,
+  overview,
+  disabled,
+  onRun,
+  onAskConnect,
+}: {
+  item: GateItem;
+  overview: ProviderOverview;
+  disabled: boolean;
+  onRun: (switchTo?: RouteOption) => void;
+  onAskConnect: (need: StudioNeed) => void;
+}) {
+  const kind = failureKindOf(item.message);
+  const serviceWide = kind !== null && SERVICE_WIDE.has(kind);
+  const route = overview.routes.find((r) => r.task === item.task);
+  const options = (route?.alternatives ?? [])
+    .filter((a) => !(a.provider_id === item.provider_id && a.model_id === item.model_id))
+    .filter((a) => !serviceWide || a.provider_id !== item.provider_id)
+    .sort((a, b) => Number(a.provider_id === item.provider_id) - Number(b.provider_id === item.provider_id))
+    .slice(0, 3);
+  const does = item.need === "images" ? "makes images" : "writes";
+
+  if (options.length > 0) {
+    return (
+      <div data-testid={`switch-model-${item.task}`} className="space-y-1.5">
+        <div className="text-[11px]" style={{ color: "var(--rm-ink-soft)" }}>
+          Or run the test on another connected model:
+        </div>
+        <div className="flex flex-wrap gap-2">
+          {options.map((o) => (
+            <button
+              key={`${o.provider_id}::${o.model_id}`}
+              type="button"
+              disabled={disabled}
+              onClick={() => onRun(o)}
+              data-testid={`switch-model-${item.task}-${o.provider_id}`}
+              className="rm-focus rounded-[2px] border px-2.5 py-1 text-left font-bold disabled:opacity-40"
+              style={{ borderColor: "var(--rm-ink)", color: "var(--rm-ink)" }}
+            >
+              Use {o.model_name} ({providerName(overview, o.provider_id)}) instead
+            </button>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  const others = overview.providers
+    .filter(
+      (p) =>
+        p.offers.includes(item.need) &&
+        !p.connected &&
+        p.info.kind !== "builtin" &&
+        p.info.kind !== "managed",
+    )
+    .map((p) => p.info.display_name);
+  if (others.length === 0) return null;
+  const list =
+    others.length === 1
+      ? others[0]
+      : `${others.slice(0, -1).join(", ")} or ${others[others.length - 1]}`;
+  return (
+    <div data-testid={`switch-model-${item.task}`} className="text-[11px]" style={{ color: "var(--rm-ink-soft)" }}>
+      No other connected model {does}. {list} can do it.{" "}
+      <button
+        type="button"
+        onClick={() => onAskConnect(item.need)}
+        data-testid={`switch-connect-${item.task}`}
+        className="rm-focus font-bold underline decoration-dotted underline-offset-2"
+        style={{ color: "var(--rm-ink)" }}
+      >
+        Connect one
+      </button>
+    </div>
   );
 }
 

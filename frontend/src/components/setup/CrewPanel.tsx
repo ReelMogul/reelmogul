@@ -5,7 +5,9 @@ import { ChevronDown, ChevronRight, Download, ExternalLink, Loader2 } from "luci
 import { useEffect, useRef, useState } from "react";
 import { api } from "../../api/client";
 import type {
+  GateItem,
   OllamaStatus,
+  OnboardingStatus,
   ProviderOverview,
   ProviderStatus,
   StudioNeed,
@@ -14,6 +16,10 @@ import {
   NEED_LABEL,
   failureDirection,
   failureKindOf,
+  gateFailed,
+  gateFailureText,
+  gateTestName,
+  lowerFirst,
   plainMessage,
 } from "../../lib/setup";
 
@@ -25,6 +31,8 @@ interface CrewPanelProps {
   focusNeed?: StudioNeed | null;
   /** Hide the offline demo row (setup never offers it). */
   hideDemo?: boolean;
+  /** Setup gate; a provider whose gate test failed says so. */
+  onboarding?: OnboardingStatus | null;
 }
 
 function joinNeeds(needs: StudioNeed[]): string {
@@ -34,7 +42,13 @@ function joinNeeds(needs: StudioNeed[]): string {
 }
 
 /** Connect services: paste any key, or set up local models. */
-export function CrewPanel({ overview, onChanged, focusNeed, hideDemo = true }: CrewPanelProps) {
+export function CrewPanel({
+  overview,
+  onChanged,
+  focusNeed,
+  hideDemo = true,
+  onboarding,
+}: CrewPanelProps) {
   const [keyDraft, setKeyDraft] = useState("");
   const [pickProvider, setPickProvider] = useState<string | null>(null);
   const [connecting, setConnecting] = useState(false);
@@ -257,6 +271,11 @@ export function CrewPanel({ overview, onChanged, focusNeed, hideDemo = true }: C
               setPollNonce((n) => n + 1);
             }}
             highlight={Boolean(focusNeed && p.offers.includes(focusNeed))}
+            gateFailure={
+              onboarding?.gate.find(
+                (g) => g.provider_id === p.info.provider_id && gateFailed(g),
+              ) ?? null
+            }
           />
         ))}
       </ul>
@@ -264,7 +283,18 @@ export function CrewPanel({ overview, onChanged, focusNeed, hideDemo = true }: C
   );
 }
 
-function stateLine(p: ProviderStatus, ollama: OllamaStatus | null): { text: string; tone: string } {
+function stateLine(
+  p: ProviderStatus,
+  ollama: OllamaStatus | null,
+  gateFailure: GateItem | null,
+): { text: string; tone: string } {
+  if (p.connected && gateFailure) {
+    const name = gateTestName(gateFailure);
+    return {
+      text: `${name.charAt(0).toUpperCase()}${name.slice(1)} failed`,
+      tone: "var(--rm-danger)",
+    };
+  }
   if (p.info.kind === "builtin") {
     return p.connected
       ? { text: "On (test mode)", tone: "var(--rm-text-secondary)" }
@@ -295,6 +325,7 @@ function ProviderRow({
   ollama,
   onOllama,
   highlight,
+  gateFailure,
 }: {
   provider: ProviderStatus;
   open: boolean;
@@ -303,6 +334,7 @@ function ProviderRow({
   ollama: OllamaStatus | null;
   onOllama: (s: OllamaStatus) => void;
   highlight: boolean;
+  gateFailure: GateItem | null;
 }) {
   const id = p.info.provider_id;
   const [busy, setBusy] = useState(false);
@@ -312,13 +344,15 @@ function ProviderRow({
     if (!urlEditedRef.current) setUrlDraft(p.config.base_url);
   }, [p.config.base_url]);
   const [message, setMessage] = useState<string | null>(null);
-  const state = stateLine(p, ollama);
+  const state = stateLine(p, ollama, gateFailure);
   const offers = p.offers.length > 0 ? p.offers.map((n) => NEED_LABEL[n]).join(", ") : "";
   const failure =
     p.check && !p.check.ok
       ? (failureDirection(p.check.failure_kind ?? failureKindOf(p.check.message)) ??
         plainMessage(p.check.message))
-      : null;
+      : gateFailure
+        ? `The ${gateTestName(gateFailure)} failed: ${lowerFirst(gateFailureText(gateFailure) ?? "")}`
+        : null;
 
   const run = async (fn: () => Promise<unknown>) => {
     setBusy(true);

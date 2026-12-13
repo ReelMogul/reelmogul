@@ -8,7 +8,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { MOCK_LOGLINE, startMockProviders } from "./mockProviders";
+import { BILLING_OFF_KEY, MOCK_LOGLINE, startMockProviders } from "./mockProviders";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../../..");
 const SERVER_NAME =
@@ -564,6 +564,105 @@ test("First-run setup: real services by capability, gated on a proven screen tes
     await expect(page.getByTestId("connect-drawer")).toHaveCount(0);
 
     expect(consoleErrors, "unexpected browser console errors").toEqual([]);
+  } finally {
+    await stopProcess(server);
+    await mock.close();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("Setup gate pressure: no way into the studio without a proven logline and a proven frame", async ({
+  page,
+}) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "reelmogul-tier2-gate-"));
+  const serverPort = await allocateFreePort();
+  const serverToken = crypto.randomBytes(32).toString("hex");
+  const serverUrl = `http://127.0.0.1:${serverPort}`;
+  const mock = await startMockProviders(SAMPLE_PNG);
+  const env = { REELMOGUL_ANTHROPIC_BASE_URL: mock.url, REELMOGUL_GOOGLE_BASE_URL: mock.url };
+  let server: ChildProcess | null = startServer(dataDir, serverPort, serverToken, env);
+  const shot = (name: string) =>
+    page.screenshot({ path: path.join(ARTIFACTS_DIR, `gate-${name}.png`), fullPage: true });
+  fs.mkdirSync(ARTIFACTS_DIR, { recursive: true });
+
+  try {
+    await waitForHealth(serverUrl, server);
+    await page.addInitScript(
+      (conn: { base_url: string; token: string; media_base_url: string }) => {
+        (window as unknown as { __REELMOGUL_SERVER__: typeof conn }).__REELMOGUL_SERVER__ = conn;
+      },
+      { base_url: serverUrl, token: serverToken, media_base_url: `${serverUrl}/m/${serverToken}` },
+    );
+    await page.goto("/");
+    const setup = page.getByTestId("setup-screen");
+    const open = page.getByTestId("setup-open-studio");
+    await expect(setup).toBeVisible();
+    await shot("1-empty");
+
+    // Keyboard and programmatic escapes do nothing.
+    await page.keyboard.press("Escape");
+    await page.evaluate(() =>
+      (document.querySelector('[data-testid="theme-toggle"]') as HTMLElement | null)?.click(),
+    );
+    await expect(setup).toBeVisible();
+    await expect(open).toBeDisabled();
+    // The finish endpoint itself refuses.
+    const forced = await page.evaluate(
+      async ([b, t]) =>
+        (await fetch(`${b}/api/complete_onboarding`, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: `Bearer ${t}` },
+          body: "{}",
+        }).then((r) => r.json())) as { err?: string },
+      [serverUrl, serverToken],
+    );
+    expect(forced.err).toContain("must be proven working first");
+
+    // Writing connected and proven, but images aren't: still locked.
+    await page.getByTestId("paste-key-input").fill("sk-ant-api03-good");
+    await page.getByTestId("paste-key-connect").click();
+    await expect(page.getByTestId("paste-key-result")).toContainText("Anthropic connected");
+    await expect(page.getByTestId("run-test-storyboard_still")).toBeDisabled();
+    await page.getByTestId("run-test-screenplay").click();
+    await expect(page.getByTestId("screen-test-logline")).toBeVisible();
+    await expect(open).toBeDisabled();
+    await expect(page.getByTestId("setup-blocker")).toContainText("makes images");
+    await shot("2-text-only");
+
+    // An image service that can't generate (billing off) fails the test and
+    // keeps the studio closed, with a direction.
+    await page.getByTestId("paste-key-input").fill(BILLING_OFF_KEY);
+    await page.getByTestId("paste-key-connect").click();
+    await expect(page.getByTestId("paste-key-result")).toContainText("Google connected");
+    await page.getByTestId("run-test-storyboard_still").click();
+    await expect(page.getByTestId("screen-test-error-storyboard_still")).toContainText("billing");
+    await expect(page.getByTestId("screen-test-frame")).toHaveCount(0);
+    await expect(open).toBeDisabled();
+    const blockerText = page.getByTestId("setup-blocker");
+    await expect(blockerText).toContainText(/image test failed/i);
+    await expect(blockerText).toContainText("billing");
+    await expect(page.getByTestId("sheet-status-images")).toHaveText("test failed");
+    await expect(page.getByTestId("provider-state-google")).toContainText("Image test failed");
+    await expect(page.getByTestId("run-test-storyboard_still")).toContainText("again");
+    await shot("3-image-failed");
+
+    // Reload mid-flow: still in setup, writing stays proven, image still not.
+    await page.reload();
+    await expect(setup).toBeVisible();
+    await expect(page.getByTestId("sheet-status-writing")).toHaveText("✓ tested");
+    await expect(page.getByTestId("sheet-status-images")).not.toHaveText("✓ tested");
+    await expect(open).toBeDisabled();
+
+    // A working image key: the frame comes back and only now may setup finish.
+    await page.getByTestId("paste-key-input").fill("AIzaSyGoodMockKey1234");
+    await page.getByTestId("paste-key-connect").click();
+    await expect(page.getByTestId("paste-key-result")).toContainText("Google connected");
+    await page.getByTestId("run-test-storyboard_still").click();
+    await expect(page.getByTestId("screen-test-frame")).toBeVisible();
+    await expect(open).toBeEnabled();
+    await shot("4-proven");
+    await open.click();
+    await expect(setup).toHaveCount(0);
   } finally {
     await stopProcess(server);
     await mock.close();
