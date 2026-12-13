@@ -1014,11 +1014,23 @@ impl StudioStore {
                     fit,
                 })
                 .collect();
+            // Show the effective route: the stored choice while it is still
+            // connected, else what a job would actually use right now.
             let stored = self.stored_route(task)?;
             let (provider_id, model_id, updated) = stored.unwrap_or_default();
             let spec = connected
                 .iter()
-                .find(|s| s.provider_id == provider_id && s.model_id == model_id);
+                .find(|s| s.provider_id == provider_id && s.model_id == model_id)
+                .or_else(|| {
+                    alternatives.first().and_then(|a| {
+                        connected
+                            .iter()
+                            .find(|s| s.provider_id == a.provider_id && s.model_id == a.model_id)
+                    })
+                });
+            let (provider_id, model_id) = spec
+                .map(|s| (s.provider_id.clone(), s.model_id.clone()))
+                .unwrap_or_default();
             out.push(TaskRoute {
                 task,
                 need: task.need(),
