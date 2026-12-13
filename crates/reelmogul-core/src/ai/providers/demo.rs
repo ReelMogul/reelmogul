@@ -131,7 +131,11 @@ pub async fn text(
     let snippet = req.prompt.trim();
     let text = if let Some(schema) = &req.json_schema {
         demo_json_for_schema(schema).to_string()
-    } else if req.system.as_deref().is_some_and(|s| s.contains("Fountain")) {
+    } else if req
+        .system
+        .as_deref()
+        .is_some_and(|s| s.contains("Fountain"))
+    {
         demo_screenplay(snippet)
     } else {
         format!(
