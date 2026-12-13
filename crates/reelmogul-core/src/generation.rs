@@ -1929,17 +1929,30 @@ impl StudioStore {
             &job_id[job_id.len().saturating_sub(8)..],
             out.ext
         );
-        let imported = fs::write(&staging, &out.bytes)
-            .map_err(CoreError::Io)
-            .and_then(|()| {
-                self.import_media_file_as(
-                    &staging,
-                    &filename,
-                    job.project_id.as_deref(),
-                    "generated",
-                    &provenance,
-                )
-            });
+        let written = fs::write(&staging, &out.bytes).map_err(CoreError::Io);
+        // The provider was reached (and may have billed), but what came back
+        // must actually be the kind of media the job asked for before it is
+        // kept or counted as a success (e.g. not junk or audio labeled PNG).
+        if written.is_ok()
+            && let Err(why) = check_generated_media(job.modality, &staging, &filename)
+        {
+            let _ = fs::remove_file(&staging);
+            return self.fail_job(
+                job_id,
+                &failure_msg(ProviderFailureKind::Upstream, why),
+                None,
+                true,
+            );
+        }
+        let imported = written.and_then(|()| {
+            self.import_media_file_as(
+                &staging,
+                &filename,
+                job.project_id.as_deref(),
+                "generated",
+                &provenance,
+            )
+        });
         let _ = fs::remove_file(&staging);
         let asset = match imported {
             Ok(a) => a,
@@ -1959,8 +1972,12 @@ impl StudioStore {
                     ],
                 )?;
                 drop(conn);
+                let job = self.get_job(job_id)?;
+                if job.target_kind == "onboarding_probe" {
+                    self.record_probe(&job, false, &msg, None, None)?;
+                }
                 return Ok(GenerationJobResult {
-                    job: self.get_job(job_id)?,
+                    job,
                     output_asset: None,
                 });
             }
@@ -2353,6 +2370,19 @@ impl StudioStore {
                 task.as_str()
             )));
         }
+        // Later screen tests build on a proven writing test (and must not
+        // spend money before it): refuse before any job is created.
+        if task != ProductionTask::Screenplay
+            && !self
+                .onboarding_status(secrets)?
+                .gate
+                .iter()
+                .any(|g| g.task == ProductionTask::Screenplay && g.proven)
+        {
+            return Err(CoreError::InvalidInput(
+                "Run the writing test first.".to_string(),
+            ));
+        }
         let prompt = match task {
             ProductionTask::Screenplay => {
                 "Write one vivid logline (one sentence, under 30 words) for an original short film. Reply with the logline only.".to_string()
@@ -2413,6 +2443,28 @@ impl StudioStore {
         }
         self.onboarding_status(secrets)
     }
+}
+
+/// Checks that a provider's media output decodes as what `modality` asked
+/// for. Returns a plain, user-facing reason when it doesn't.
+fn check_generated_media(
+    modality: Modality,
+    path: &std::path::Path,
+    filename: &str,
+) -> Result<(), String> {
+    let (expected, what) = match modality {
+        Modality::Image => (media::MediaKind::Image, "an image"),
+        Modality::Video => (media::MediaKind::Video, "a video"),
+        Modality::Speech | Modality::Music | Modality::Sfx => (media::MediaKind::Audio, "audio"),
+        Modality::Text => return Err("The service returned media for a text job.".to_string()),
+    };
+    let wrong = || format!("The service returned something that isn't {what}.");
+    let probe = media::probe_media(path, filename).map_err(|_| wrong())?;
+    let has_picture = probe.width.is_some_and(|w| w > 0) && probe.height.is_some_and(|h| h > 0);
+    if probe.kind != expected || (expected != media::MediaKind::Audio && !has_picture) {
+        return Err(wrong());
+    }
+    Ok(())
 }
 
 /// Plain words for a need, used in messages.
@@ -2890,6 +2942,354 @@ mod tests {
         store.disconnect_provider("google", &secrets).unwrap();
         let st = store.onboarding_status(&secrets).unwrap();
         assert!(!st.gate[1].proven && !st.can_finish);
+    }
+
+    /// Pressure tests: setup must finish only after a real text generation
+    /// and then a real image generation both succeed.
+    struct GateRig {
+        _dir: TempDir,
+        store: StudioStore,
+        secrets: SecretStore,
+        google: MockProvider,
+        _anthropic: MockProvider,
+    }
+
+    async fn gate_rig(logline: &str, image_routes: Vec<MockRoute>) -> GateRig {
+        let dir = TempDir::new().expect("tmp");
+        let store = open_store(dir.path());
+        let secrets = SecretStore::isolated_file(dir.path().join("secrets.env"));
+        let anthropic = anthropic_mock(logline).await;
+        let mut routes = vec![google_listing()];
+        routes.extend(image_routes);
+        let google = MockProvider::start(routes).await;
+        store
+            .set_base_url_override("anthropic", &anthropic.base_url)
+            .unwrap();
+        store
+            .set_base_url_override("google", &google.base_url)
+            .unwrap();
+        store
+            .connect_key(&secrets, "sk-ant-api03-test-key", None)
+            .await
+            .unwrap();
+        store
+            .connect_key(&secrets, "AIzaTestKey123456", None)
+            .await
+            .unwrap();
+        GateRig {
+            _dir: dir,
+            store,
+            secrets,
+            google,
+            _anthropic: anthropic,
+        }
+    }
+
+    fn png_route(dir: &Path) -> MockRoute {
+        let png = media_bytes(dir, "g.png", |p| {
+            media::generate_demo_image(p, "#0ea5e9", 640, 360)
+        });
+        MockRoute::json(
+            "POST",
+            "/v1beta/interactions",
+            200,
+            interaction(
+                "int_img",
+                "completed",
+                json!([{"type": "image", "mime_type": "image/png", "data": b64(&png)}]),
+            ),
+        )
+    }
+
+    fn assert_locked(rig: &GateRig, why: &str) {
+        let st = rig.store.onboarding_status(&rig.secrets).unwrap();
+        assert!(!st.can_finish, "{why}: gate must stay closed");
+        assert!(
+            rig.store.complete_onboarding(&rig.secrets).is_err(),
+            "{why}: finish must be refused"
+        );
+        assert!(
+            !rig.store.get_settings().unwrap().onboarding_completed,
+            "{why}"
+        );
+    }
+
+    #[tokio::test]
+    async fn gate_pressure_text_alone_never_opens_the_studio() {
+        let tmp = TempDir::new().unwrap();
+        let rig = gate_rig(
+            "A keeper hears the sea answer.",
+            vec![png_route(tmp.path())],
+        )
+        .await;
+        assert_locked(&rig, "nothing proven");
+        let st = rig
+            .store
+            .run_onboarding_probe(&rig.secrets, ProductionTask::Screenplay, false)
+            .await
+            .unwrap();
+        assert!(st.gate[0].proven);
+        assert_locked(&rig, "text only");
+    }
+
+    #[tokio::test]
+    async fn gate_pressure_image_test_requires_text_first() {
+        let tmp = TempDir::new().unwrap();
+        let rig = gate_rig(
+            "A keeper hears the sea answer.",
+            vec![png_route(tmp.path())],
+        )
+        .await;
+        let res = rig
+            .store
+            .run_onboarding_probe(&rig.secrets, ProductionTask::StoryboardStill, true)
+            .await;
+        assert!(
+            res.is_err(),
+            "image test before a proven text test must be refused"
+        );
+        assert!(
+            rig.google.requests_to("/v1beta/interactions").is_empty(),
+            "no spend"
+        );
+        assert_locked(&rig, "image attempted first");
+    }
+
+    #[tokio::test]
+    async fn gate_pressure_failed_image_keeps_the_gate_closed() {
+        let rig = gate_rig(
+            "A keeper hears the sea answer.",
+            vec![MockRoute::json(
+                "POST",
+                "/v1beta/interactions",
+                400,
+                json!({"error": {"message": "Image generation requires billing to be enabled."}}),
+            )],
+        )
+        .await;
+        rig.store
+            .run_onboarding_probe(&rig.secrets, ProductionTask::Screenplay, false)
+            .await
+            .unwrap();
+        let st = rig
+            .store
+            .run_onboarding_probe(&rig.secrets, ProductionTask::StoryboardStill, true)
+            .await
+            .unwrap();
+        assert!(!st.gate[1].proven);
+        assert_eq!(
+            ai::failure_kind_of(&st.gate[1].message),
+            Some(ProviderFailureKind::Billing),
+            "{}",
+            st.gate[1].message
+        );
+        assert_locked(&rig, "image failed");
+    }
+
+    #[tokio::test]
+    async fn gate_pressure_non_image_output_is_not_an_image() {
+        let tmp = TempDir::new().unwrap();
+        let wav = media_bytes(tmp.path(), "a.wav", |p| {
+            media::generate_demo_audio(p, 440, 1.0)
+        });
+        for (label, bytes) in [
+            ("garbage bytes", b"definitely not a png".to_vec()),
+            ("valid audio", wav),
+        ] {
+            let rig = gate_rig(
+                "A keeper hears the sea answer.",
+                vec![MockRoute::json(
+                    "POST",
+                    "/v1beta/interactions",
+                    200,
+                    interaction(
+                        "int_img",
+                        "completed",
+                        json!([{"type": "image", "mime_type": "image/png", "data": b64(&bytes)}]),
+                    ),
+                )],
+            )
+            .await;
+            rig.store
+                .run_onboarding_probe(&rig.secrets, ProductionTask::Screenplay, false)
+                .await
+                .unwrap();
+            let st = rig
+                .store
+                .run_onboarding_probe(&rig.secrets, ProductionTask::StoryboardStill, true)
+                .await
+                .unwrap();
+            assert!(
+                !st.gate[1].proven,
+                "{label} must not prove image generation"
+            );
+            assert_locked(&rig, label);
+        }
+    }
+
+    #[tokio::test]
+    async fn gate_pressure_bogus_image_fails_the_job_as_maybe_charged() {
+        let rig = gate_rig(
+            "A keeper hears the sea answer.",
+            vec![MockRoute::json(
+                "POST",
+                "/v1beta/interactions",
+                200,
+                interaction(
+                    "int_img",
+                    "completed",
+                    json!([{"type": "image", "mime_type": "image/png", "data": b64(b"definitely not a png")}]),
+                ),
+            )],
+        )
+        .await;
+        rig.store
+            .run_onboarding_probe(&rig.secrets, ProductionTask::Screenplay, false)
+            .await
+            .unwrap();
+        let st = rig
+            .store
+            .run_onboarding_probe(&rig.secrets, ProductionTask::StoryboardStill, true)
+            .await
+            .unwrap();
+        let item = &st.gate[1];
+        assert!(!item.proven);
+        assert!(item.message.contains("isn't an image"), "{}", item.message);
+        assert_eq!(
+            ai::failure_kind_of(&item.message),
+            Some(ProviderFailureKind::Upstream)
+        );
+        let job = rig
+            .store
+            .list_jobs(None, 10)
+            .unwrap()
+            .into_iter()
+            .find(|j| j.modality == Modality::Image)
+            .expect("image job");
+        assert_eq!(job.status, JobStatus::Failed);
+        assert!(job.output_asset_id.is_none());
+        assert!(
+            job.estimated_cost_cents > 0 && job.cost_unknown,
+            "reached the provider: counted as maybe charged"
+        );
+        let generated: i64 = rig
+            .store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM media_assets WHERE source = 'generated'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(generated, 0, "the bogus output is not kept");
+    }
+
+    #[test]
+    fn generated_media_must_match_what_the_job_asked_for() {
+        let dir = TempDir::new().unwrap();
+        let png = dir.path().join("x.png");
+        media::generate_demo_image(&png, "#0ea5e9", 320, 180).unwrap();
+        let mp4 = dir.path().join("x.mp4");
+        media::generate_demo_video(&mp4, "#0ea5e9", 1.0, 440).unwrap();
+        let wav = dir.path().join("x.wav");
+        media::generate_demo_audio(&wav, 440, 0.5).unwrap();
+        let junk = dir.path().join("junk.png");
+        fs::write(&junk, b"definitely not a png").unwrap();
+
+        // (modality, file, name it was saved under, ok?)
+        let cases = [
+            (Modality::Image, &png, "image-1.png", true),
+            (Modality::Video, &mp4, "video-1.mp4", true),
+            (Modality::Speech, &wav, "speech-1.wav", true),
+            (Modality::Music, &wav, "music-1.wav", true),
+            (Modality::Sfx, &wav, "sfx-1.wav", true),
+            // A video job that receives a still image (labeled as video).
+            (Modality::Video, &png, "video-1.mp4", false),
+            (Modality::Video, &wav, "video-1.mp4", false),
+            (Modality::Image, &mp4, "image-1.png", false),
+            (Modality::Image, &wav, "image-1.png", false),
+            (Modality::Image, &junk, "image-1.png", false),
+            (Modality::Speech, &png, "speech-1.wav", false),
+            (Modality::Music, &junk, "music-1.wav", false),
+        ];
+        for (modality, path, name, ok) in cases {
+            let res = check_generated_media(modality, path, name);
+            assert_eq!(
+                res.is_ok(),
+                ok,
+                "{modality:?} given {name} from {path:?}: {res:?}"
+            );
+        }
+        assert_eq!(
+            check_generated_media(Modality::Video, &png, "video-1.mp4").unwrap_err(),
+            "The service returned something that isn't a video."
+        );
+    }
+
+    #[tokio::test]
+    async fn gate_pressure_blank_text_is_not_writing() {
+        let tmp = TempDir::new().unwrap();
+        for blank in ["", "   \n  "] {
+            let rig = gate_rig(blank, vec![png_route(tmp.path())]).await;
+            let st = rig
+                .store
+                .run_onboarding_probe(&rig.secrets, ProductionTask::Screenplay, false)
+                .await
+                .unwrap();
+            assert!(
+                !st.gate[0].proven,
+                "blank text {blank:?} must not prove writing"
+            );
+            assert_locked(&rig, "blank text");
+        }
+    }
+
+    #[tokio::test]
+    async fn gate_pressure_proof_lapses_when_a_key_goes_bad() {
+        let tmp = TempDir::new().unwrap();
+        let rig = gate_rig(
+            "A keeper hears the sea answer.",
+            vec![png_route(tmp.path())],
+        )
+        .await;
+        rig.store
+            .run_onboarding_probe(&rig.secrets, ProductionTask::Screenplay, false)
+            .await
+            .unwrap();
+        rig.store
+            .run_onboarding_probe(&rig.secrets, ProductionTask::StoryboardStill, true)
+            .await
+            .unwrap();
+        assert!(
+            rig.store
+                .onboarding_status(&rig.secrets)
+                .unwrap()
+                .can_finish
+        );
+        // The image key is replaced by one the provider refuses.
+        rig.google.push_route(MockRoute::json(
+            "GET",
+            "/v1beta/models",
+            403,
+            json!({"error": {"message": "API key not valid"}}),
+        ));
+        let refused = MockProvider::start(vec![MockRoute::json(
+            "GET",
+            "/v1beta/models",
+            400,
+            json!({"error": {"message": "API key not valid. Please pass a valid API key."}}),
+        )])
+        .await;
+        rig.store
+            .set_base_url_override("google", &refused.base_url)
+            .unwrap();
+        rig.store
+            .connect_key(&rig.secrets, "AIzaRevokedKey99999", None)
+            .await
+            .unwrap();
+        assert_locked(&rig, "image key went bad after the test");
     }
 
     #[tokio::test]
