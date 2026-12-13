@@ -248,6 +248,32 @@ pub struct ParsedShot {
     pub character_names: Vec<String>,
 }
 
+/// Appended to every shot prompt: one continuous, clean film frame.
+pub const CLEAN_FRAME: &str = "One continuous cinematic shot filling the whole frame: no on-screen text, captions, subtitles, labels, slates, timecodes, watermarks, split screens or panels";
+
+/// Whether `text` names `name` as a whole word (case-insensitive; matches
+/// possessives like "JONAS'S" and names followed by punctuation).
+pub fn mentions_name(text: &str, name: &str) -> bool {
+    let name = name.trim().to_lowercase();
+    if name.is_empty() {
+        return false;
+    }
+    let hay = text.to_lowercase();
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut from = 0;
+    while let Some(pos) = hay[from..].find(&name) {
+        let start = from + pos;
+        let end = start + name.len();
+        let before_ok = hay[..start].chars().next_back().is_none_or(|c| !is_word(c));
+        let after_ok = hay[end..].chars().next().is_none_or(|c| !is_word(c));
+        if before_ok && after_ok {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
 /// Deterministically parses `.txt`, `.md`, or `.fountain` screenplays into
 /// structured Scenes, Shots, Characters, and Locations with zero AI latency or cost.
 pub fn parse_screenplay(raw_script: &str) -> ParsedScreenplay {
@@ -410,6 +436,8 @@ fn parse_scene_body_into_shots(
     char_set: &mut BTreeSet<String>,
 ) -> Vec<ParsedShot> {
     let mut shots: Vec<ParsedShot> = Vec::new();
+    // Most recent action paragraph: what the camera sees while a line is said.
+    let mut last_action = String::new();
     let mut i = 0;
 
     while i < lines.len() {
@@ -447,10 +475,15 @@ fn parse_scene_body_into_shots(
                 char_set.insert(speaker.clone());
                 let words = dialogue.split_whitespace().count() as u32;
                 let dur = (1500 + words.saturating_mul(320)).clamp(2000, 6000);
-                let desc = if paren_note.is_empty() {
-                    format!("{speaker} delivers line in {location}.")
+                let how = if paren_note.is_empty() {
+                    String::new()
                 } else {
-                    format!("{speaker} ({paren_note}) delivers line in {location}.")
+                    format!(" ({paren_note})")
+                };
+                let desc = if last_action.is_empty() {
+                    format!("{speaker} speaks{how} in {location}.")
+                } else {
+                    format!("{speaker} speaks{how}. {last_action}")
                 };
                 shots.push(ParsedShot {
                     title: format!("{speaker} Close-Up"),
@@ -513,6 +546,7 @@ fn parse_scene_body_into_shots(
             i += 1;
         }
         let action = action_parts.join(" ");
+        last_action = action.clone();
         let is_first = shots.is_empty();
         shots.push(ParsedShot {
             title: if is_first {
@@ -964,7 +998,19 @@ impl StudioStore {
                     if let Some(lid) = loc_elem_id {
                         linked_ids.push(lid.clone());
                     }
-                    for ch_name in &sh.character_names {
+                    // Speakers, plus every known character the action text
+                    // names: a shot that shows MARA must carry MARA's
+                    // reference sheet even when she has no line in it.
+                    let mut names: Vec<String> = sh.character_names.clone();
+                    for (kind, key) in elem_by_key.keys() {
+                        if *kind == ElementKind::Character
+                            && mentions_name(&format!("{} {}", sh.title, sh.description), key)
+                            && !names.iter().any(|n| n.eq_ignore_ascii_case(key))
+                        {
+                            names.push(key.clone());
+                        }
+                    }
+                    for ch_name in &names {
                         if let Some(cid) =
                             elem_by_key.get(&(ElementKind::Character, ch_name.to_ascii_lowercase()))
                             && !linked_ids.contains(cid)
@@ -1306,19 +1352,31 @@ impl StudioStore {
         if !eff.compiled_prompt_prefix.is_empty() {
             visual.push(eff.compiled_prompt_prefix.clone());
         }
-        visual.push(format!(
-            "Shot {}: {} ({} framing, {}mm lens, {} camera)",
-            shot.shot_number, shot.title, shot.framing, shot.lens_mm, shot.camera_movement
-        ));
+        // Describe the picture, then the camera as an instruction. Labels
+        // like "Shot 6: Establishing (24mm lens)" get drawn into the frame
+        // as slates and captions by image/video models (seen in the first
+        // real film review), so no shot numbers or headers go in.
         if !shot.description.is_empty() {
             visual.push(shot.description.clone());
+        } else {
+            visual.push(shot.title.clone());
         }
+        visual.push(format!(
+            "Filmed as a {} shot on a {}mm lens, camera {}",
+            shot.framing.to_lowercase(),
+            shot.lens_mm,
+            match shot.camera_movement.to_lowercase().as_str() {
+                "static" => "locked off".to_string(),
+                other => other.to_string(),
+            }
+        ));
         if !shot.lighting_note.is_empty() {
             visual.push(format!("Lighting note: {}", shot.lighting_note));
         }
         if !cast_notes.is_empty() {
             visual.push(format!("Continuity references: {}", cast_notes.join("; ")));
         }
+        visual.push(CLEAN_FRAME.to_string());
         let visual_prompt = visual.join(". ");
         // Stills benefit from knowing the line (expression, gesture); video
         // takes carry dialogue only through their audio intent.
@@ -1661,6 +1719,31 @@ pub(crate) fn load_shot(conn: &Connection, shot_id: &str) -> Result<Shot, CoreEr
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn names_match_whole_words_and_possessives_only() {
+        assert!(mentions_name(
+            "Green radar light washes over MARA, 40s.",
+            "mara"
+        ));
+        assert!(mentions_name("the beam crosses JONAS'S face", "jonas"));
+        assert!(!mentions_name("A MARATHON of static.", "mara"));
+        assert!(!mentions_name("", "mara"));
+    }
+
+    #[test]
+    fn dialogue_shots_carry_the_action_the_camera_sees() {
+        let p = parse_screenplay(
+            "INT. HARBOR OFFICE - NIGHT\n\nMARA leans close to the radar scope.\n\nMARA\nNothing out there.\n",
+        );
+        let shots = &p.scenes[0].shots;
+        assert_eq!(shots.len(), 2);
+        assert_eq!(
+            shots[1].description,
+            "Mara speaks. MARA leans close to the radar scope."
+        );
+        assert!(!shots[1].description.contains("delivers line"));
+    }
+
     use super::*;
     use tempfile::TempDir;
 
