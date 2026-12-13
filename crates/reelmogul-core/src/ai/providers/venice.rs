@@ -30,6 +30,8 @@
 //! - **Music / SFX**: the `music` listing, queued through `/audio/queue` and
 //!   polled through `/audio/retrieve`. Speech-like entries in that listing
 //!   (voice changer, ElevenLabs TTS) are skipped.
+//! - **Transcription**: the `asr` listing, `POST /audio/transcriptions`
+//!   (multipart) with `timestamps=true`; see [`transcribe`].
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -38,6 +40,7 @@ use serde_json::{Value, json};
 
 use crate::CoreError;
 use crate::ai::http::{RawResponse, ext_for_mime, send, send_json};
+use crate::ai::providers::openai::{Multipart, per_second_cost, timed_items, upload_filename};
 use crate::ai::request::*;
 use crate::ai::spec::{
     Capability, Lifecycle, ModelConstraints, ModelSpec, ModelVariant, NativeAudio, Pricing,
@@ -49,7 +52,7 @@ pub const DEFAULT_BASE_URL: &str = "https://api.venice.ai/api/v1";
 const PROVIDER: &str = "venice";
 const NAME: &str = "Venice";
 /// Listing types fetched by [`verify`], in request order.
-const LISTING_TYPES: [&str; 6] = ["text", "image", "inpaint", "video", "tts", "music"];
+const LISTING_TYPES: [&str; 7] = ["text", "image", "inpaint", "video", "tts", "music", "asr"];
 const POLL_INTERVAL: Duration = Duration::from_secs(10);
 /// Venice accepts up to 50 `reference_image_urls`, but per-model limits are
 /// not listed; stay well inside what reference-to-video models honor.
@@ -109,6 +112,7 @@ fn specs_from_listing(entries: &[Value], source: &str) -> Vec<ModelSpec> {
     out.extend(video_specs(&of_type("video")));
     out.extend(of_type("tts").into_iter().filter_map(tts_spec));
     out.extend(of_type("music").into_iter().filter_map(audio_spec));
+    out.extend(of_type("asr").into_iter().filter_map(asr_spec));
     for s in &mut out {
         s.source = source.to_string();
     }
@@ -569,6 +573,21 @@ fn supports_lyrics(id: &str) -> bool {
     id.starts_with("minimax-music") || id.starts_with("ace-step")
 }
 
+fn asr_spec(m: &Value) -> Option<ModelSpec> {
+    let id = m["id"].as_str()?;
+    let s = &m["model_spec"];
+    Some(ModelSpec {
+        capabilities: vec![Capability::Transcribe],
+        pricing: s
+            .pointer("/pricing/per_audio_second/usd")
+            .and_then(Value::as_f64)
+            .map_or(Pricing::Unknown, |usd| Pricing::PerSecond { usd }),
+        lifecycle: lifecycle_of(s),
+        note: "Speech to text; word timings when the model returns them.".to_string(),
+        ..ModelSpec::new(PROVIDER, id, &name_of(m, id))
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Shared call plumbing
 // ---------------------------------------------------------------------------
@@ -648,6 +667,8 @@ fn not_ok(message: String, failure: Option<ProviderFailureKind>) -> VerifyResult
 fn listing_type_of(spec: &ModelSpec) -> &'static str {
     if spec.has(Capability::Speech) {
         "tts"
+    } else if spec.has(Capability::Transcribe) {
+        "asr"
     } else if spec.has(Capability::Music) || spec.has(Capability::Sfx) {
         "music"
     } else {
@@ -1513,6 +1534,110 @@ pub async fn poll(ctx: &ProviderCtx, job: &RemoteJob) -> Result<PollResult, Core
 }
 
 // ---------------------------------------------------------------------------
+// Transcription
+// ---------------------------------------------------------------------------
+
+/// Default Venice speech-to-text model.
+pub const DEFAULT_ASR_MODEL: &str = "nvidia/parakeet-tdt-0.6b-v3";
+
+/// Builds the `/audio/transcriptions` form: `file`, `model`,
+/// `response_format=json`, `timestamps=true` and an ISO-639-1 `language`
+/// hint when given. Venice rejects unknown fields, so the request's
+/// vocabulary `prompt` is not sent.
+fn transcribe_form(spec: &ModelSpec, req: &TranscribeRequest) -> (String, Vec<u8>) {
+    let mut form = Multipart::new();
+    let model = if spec.model_id.trim().is_empty() {
+        DEFAULT_ASR_MODEL
+    } else {
+        spec.model_id.as_str()
+    };
+    form.text("model", model);
+    form.text("response_format", "json");
+    form.text("timestamps", "true");
+    if let Some(lang) = req
+        .language
+        .as_deref()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+    {
+        let primary = lang.split(['-', '_']).next().unwrap_or(lang);
+        form.text("language", &primary.to_ascii_lowercase());
+    }
+    form.file("file", &upload_filename(req), &req.mime_type, &req.audio);
+    form.finish()
+}
+
+/// Approximates word timings from segments by splitting each segment's text
+/// on whitespace and dividing its time span evenly between the words. Used
+/// only when Venice returns segment but not word timestamps, so these
+/// timings are estimates (accurate to the segment, not to the word).
+fn words_from_segments(segments: &[TranscriptWord]) -> Vec<TranscriptWord> {
+    let mut out = Vec::new();
+    for seg in segments {
+        let words: Vec<&str> = seg.word.split_whitespace().collect();
+        if words.is_empty() {
+            continue;
+        }
+        let span = (seg.end_s - seg.start_s).max(0.0);
+        let step = span / words.len() as f32;
+        for (i, w) in words.iter().enumerate() {
+            let start = seg.start_s + step * i as f32;
+            out.push(TranscriptWord {
+                word: (*w).to_string(),
+                start_s: start,
+                end_s: if i + 1 == words.len() {
+                    seg.start_s + span
+                } else {
+                    start + step
+                },
+            });
+        }
+    }
+    out
+}
+
+/// Parses `{text, duration, timestamps?: {word: [{word,start,end}],
+/// segment: [{text,start,end}], char: [...]}}`. Word timings are used as
+/// given; with only segments, they are approximated (see
+/// [`words_from_segments`]); with neither, `words` is empty.
+fn parse_transcription(spec: &ModelSpec, resp: &Value) -> Result<TranscribeOutput, CoreError> {
+    let text = resp["text"]
+        .as_str()
+        .ok_or_else(|| upstream("Venice transcription response had no text"))?
+        .trim()
+        .to_string();
+    let ts = &resp["timestamps"];
+    let mut words = timed_items(ts.get("word"), "word");
+    if words.is_empty() {
+        words = words_from_segments(&timed_items(ts.get("segment"), "text"));
+    }
+    Ok(TranscribeOutput {
+        text,
+        words,
+        model: spec.model_id.clone(),
+        cost_usd: per_second_cost(spec, resp["duration"].as_f64()),
+    })
+}
+
+/// Speech-to-text via `POST /audio/transcriptions` (multipart). Timestamps
+/// are always requested; whether word, segment or no timings come back
+/// depends on the model.
+pub async fn transcribe(
+    ctx: &ProviderCtx,
+    spec: &ModelSpec,
+    req: &TranscribeRequest,
+) -> Result<TranscribeOutput, CoreError> {
+    let (content_type, body) = transcribe_form(spec, req);
+    let http = ctx
+        .http
+        .post(ctx.url("audio/transcriptions"))
+        .header(reqwest::header::CONTENT_TYPE, content_type)
+        .body(body);
+    let resp = send_json(ctx, authed(ctx, http)?).await?;
+    parse_transcription(spec, &resp)
+}
+
+// ---------------------------------------------------------------------------
 // Baseline snapshot (GET /models, 2026-12-12; trimmed to the fields used)
 // ---------------------------------------------------------------------------
 
@@ -1560,6 +1685,11 @@ const BASELINE: &str = r#"
 {"id":"flux-3-text-to-video","type":"video","model_spec":{"name":"Flux 3","constraints":{"model_type":"text-to-video","aspect_ratios":["auto","21:9","16:9","4:3","1:1","3:4","9:16","9:21"],"resolutions":["720p","1080p","1440p","2160p"],"durations":["5s","10s","15s","20s"],"audio":true,"audio_configurable":false},"traits":[]}}
 {"id":"flux-3-image-to-video","type":"video","model_spec":{"name":"Flux 3","constraints":{"model_type":"image-to-video","aspect_ratios":["auto","21:9","16:9","4:3","1:1","3:4","9:16","9:21"],"resolutions":["720p","1080p","1440p","2160p"],"durations":["5s","10s","15s","20s"],"audio":true,"audio_configurable":false},"traits":[]}}
 {"id":"flux-3-first-last-frame-to-video","type":"video","model_spec":{"name":"Flux 3 First Last Frame","constraints":{"model_type":"image-to-video","aspect_ratios":["auto","21:9","16:9","4:3","1:1","3:4","9:16","9:21"],"resolutions":["720p","1080p","1440p","2160p"],"durations":["5s","10s","15s","20s"],"audio":true,"audio_configurable":false},"traits":[]}}
+{"id":"nvidia/parakeet-tdt-0.6b-v3","type":"asr","model_spec":{"name":"Parakeet ASR","pricing":{"per_audio_second":{"usd":0.0001,"diem":0.0001}},"traits":[]}}
+{"id":"openai/whisper-large-v3","type":"asr","model_spec":{"name":"Whisper Large V3","pricing":{"per_audio_second":{"usd":0.0001,"diem":0.0001}},"traits":[]}}
+{"id":"fal-ai/wizper","type":"asr","model_spec":{"name":"Wizper (Whisper v3)","pricing":{"per_audio_second":{"usd":0.0001,"diem":0.0001}},"traits":[]}}
+{"id":"elevenlabs/scribe-v2","type":"asr","model_spec":{"name":"ElevenLabs Scribe V2","pricing":{"per_audio_second":{"usd":0.000167,"diem":0.000167}},"traits":[]}}
+{"id":"stt-xai-v1","type":"asr","model_spec":{"name":"xAI Speech to Text v1","pricing":{"per_audio_second":{"usd":0.00003148,"diem":0.00003148}},"traits":[]}}
 "#;
 
 #[cfg(test)]
@@ -1690,6 +1820,19 @@ mod tests {
         let sfx = spec("elevenlabs-sound-effects-v2");
         assert!(sfx.has(Capability::Sfx) && !sfx.has(Capability::Music));
         assert!(spec("mmaudio-v2-text-to-audio").has(Capability::Sfx));
+
+        let asr: Vec<&str> = all
+            .iter()
+            .filter(|m| m.has(Capability::Transcribe))
+            .map(|m| m.model_id.as_str())
+            .collect();
+        assert_eq!(asr.len(), 5);
+        assert_eq!(asr[0], DEFAULT_ASR_MODEL);
+        assert_eq!(
+            spec(DEFAULT_ASR_MODEL).pricing,
+            Pricing::PerSecond { usd: 0.0001 }
+        );
+        assert_eq!(listing_type_of(&spec("stt-xai-v1")), "asr");
     }
 
     #[test]
@@ -1775,6 +1918,8 @@ mod tests {
                   "pricing": {"durations": {"60": {"usd": 0.69, "max_seconds": 60}}}}},
                 {"id": "elevenlabs-tts-v4", "type": "music", "model_spec": {"default_voice": "x"}}
             ])),
+            listing(json!([{"id": "nvidia/parakeet-tdt-0.6b-v3", "type": "asr", "model_spec": {
+                "name": "Parakeet ASR", "pricing": {"per_audio_second": {"usd": 0.0002}}}}])),
         ])
         .await;
         let v = verify(&ctx(&mock.base_url)).await.unwrap();
@@ -1802,6 +1947,11 @@ mod tests {
         assert!(find("wan-9-video-to-video").is_none());
         assert_eq!(find("tts-kokoro").unwrap().constraints.voices.len(), 2);
         assert!(find("elevenlabs-tts-v4").is_none());
+        let parakeet = find("nvidia/parakeet-tdt-0.6b-v3").unwrap();
+        assert!(parakeet.has(Capability::Transcribe));
+        assert_eq!(parakeet.source, "discovered");
+        assert_eq!(parakeet.pricing, Pricing::PerSecond { usd: 0.0002 });
+        assert_eq!(find("stt-xai-v1").unwrap().lifecycle, Lifecycle::Retired);
         // Baseline models missing from the live listing are flagged retired.
         assert_eq!(find("kimi-k3").unwrap().lifecycle, Lifecycle::Retired);
 
@@ -1812,7 +1962,8 @@ mod tests {
             .collect();
         assert_eq!(
             queries,
-            ["text", "image", "inpaint", "video", "tts", "music"].map(|t| format!("type={t}"))
+            ["text", "image", "inpaint", "video", "tts", "music", "asr"]
+                .map(|t| format!("type={t}"))
         );
         assert_bearer_only(&mock);
     }
@@ -2513,5 +2664,165 @@ mod tests {
         };
         let err = video(&no_key, &spec("wan-3-0"), &req).await.unwrap_err();
         assert_eq!(kind_of(&err), Some(ProviderFailureKind::Auth));
+    }
+
+    fn transcribe_req() -> TranscribeRequest {
+        TranscribeRequest {
+            audio: b"ID3\x00\xffmp3-bytes".to_vec(),
+            mime_type: "audio/mpeg".into(),
+            filename: "line.mp3".into(),
+            language: Some("fr-CA".into()),
+            prompt: Some("Mara".into()),
+        }
+    }
+
+    fn field(name: &str, value: &str) -> String {
+        format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n")
+    }
+
+    #[tokio::test]
+    async fn transcribe_sends_multipart_and_reads_word_timestamps() {
+        let mock = MockProvider::start(vec![MockRoute::json(
+            "POST",
+            "/api/v1/audio/transcriptions",
+            200,
+            json!({"text": "Bonjour Mara.", "duration": 3.0, "timestamps": {
+                "word": [{"word": "Bonjour", "start": 0.0, "end": 0.5},
+                         {"word": "Mara.", "start": 0.6, "end": 1.0}],
+                "segment": [{"text": "Bonjour Mara.", "start": 0.0, "end": 1.0}],
+                "char": []}}),
+        )])
+        .await;
+        let out = transcribe(
+            &ctx(&mock.base_url),
+            &spec(DEFAULT_ASR_MODEL),
+            &transcribe_req(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.text, "Bonjour Mara.");
+        assert_eq!(out.words.len(), 2);
+        assert_eq!(
+            out.words[1],
+            TranscriptWord {
+                word: "Mara.".into(),
+                start_s: 0.6,
+                end_s: 1.0
+            }
+        );
+        assert_eq!(out.model, DEFAULT_ASR_MODEL);
+        assert!((out.cost_usd.unwrap() - 0.0003).abs() < 1e-12);
+
+        let r = &mock.requests_to("/api/v1/audio/transcriptions")[0];
+        let ct = r.header("content-type").unwrap();
+        assert!(ct.starts_with("multipart/form-data; boundary="), "{ct}");
+        let b = String::from_utf8_lossy(&r.body).into_owned();
+        assert!(b.contains(&field("model", DEFAULT_ASR_MODEL)), "{b}");
+        assert!(b.contains(&field("response_format", "json")));
+        assert!(b.contains(&field("timestamps", "true")));
+        assert!(b.contains(&field("language", "fr")));
+        assert!(
+            !b.contains("name=\"prompt\""),
+            "Venice rejects unknown fields"
+        );
+        assert!(
+            r.body
+                .windows(b"ID3\x00\xffmp3-bytes".len())
+                .any(|w| w == b"ID3\x00\xffmp3-bytes")
+        );
+        assert!(
+            b.contains("name=\"file\"; filename=\"line.mp3\"\r\nContent-Type: audio/mpeg\r\n\r\n")
+        );
+        assert_bearer_only(&mock);
+    }
+
+    #[tokio::test]
+    async fn transcribe_splits_segments_when_no_word_timings() {
+        let mock = MockProvider::start(vec![
+            MockRoute::json(
+                "POST",
+                "/api/v1/audio/transcriptions",
+                200,
+                json!({"text": "We are late. Run.", "timestamps": {
+                    "segment": [{"text": " We are late.", "start": 1.0, "end": 2.5},
+                                {"text": "Run.", "start": 3.0, "end": 3.4}]}}),
+            )
+            .times(1),
+            MockRoute::json(
+                "POST",
+                "/api/v1/audio/transcriptions",
+                200,
+                json!({"text": "No timings."}),
+            ),
+        ])
+        .await;
+        let c = ctx(&mock.base_url);
+        let s = spec("fal-ai/wizper");
+        let out = transcribe(&c, &s, &transcribe_req()).await.unwrap();
+        let got: Vec<(&str, f32, f32)> = out
+            .words
+            .iter()
+            .map(|w| (w.word.as_str(), w.start_s, w.end_s))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("We", 1.0, 1.5),
+                ("are", 1.5, 2.0),
+                ("late.", 2.0, 2.5),
+                ("Run.", 3.0, 3.4)
+            ]
+        );
+        assert_eq!(out.cost_usd, None, "no duration, no cost");
+
+        let out = transcribe(&c, &s, &transcribe_req()).await.unwrap();
+        assert_eq!(out.text, "No timings.");
+        assert!(out.words.is_empty());
+    }
+
+    #[tokio::test]
+    async fn transcribe_maps_auth_and_http_failures() {
+        let mock = MockProvider::start(vec![
+            MockRoute::json(
+                "POST",
+                "/api/v1/audio/transcriptions",
+                401,
+                json!({"error": format!("Authentication failed for {KEY}")}),
+            )
+            .times(1),
+            MockRoute::json(
+                "POST",
+                "/api/v1/audio/transcriptions",
+                402,
+                json!({"error": "Insufficient USD or Diem balance"}),
+            )
+            .times(1),
+            MockRoute::json(
+                "POST",
+                "/api/v1/audio/transcriptions",
+                200,
+                json!({"duration": 1.0}),
+            ),
+        ])
+        .await;
+        let c = ctx(&mock.base_url);
+        let s = spec(DEFAULT_ASR_MODEL);
+        let err = transcribe(&c, &s, &transcribe_req()).await.unwrap_err();
+        assert_eq!(kind_of(&err), Some(ProviderFailureKind::Auth));
+        assert!(!err.to_string().contains(KEY), "{err}");
+        let err = transcribe(&c, &s, &transcribe_req()).await.unwrap_err();
+        assert_eq!(kind_of(&err), Some(ProviderFailureKind::Billing));
+        let err = transcribe(&c, &s, &transcribe_req()).await.unwrap_err();
+        assert_eq!(kind_of(&err), Some(ProviderFailureKind::Upstream));
+
+        let no_key = ProviderCtx {
+            api_key: None,
+            ..ctx(&mock.base_url)
+        };
+        let err = transcribe(&no_key, &s, &transcribe_req())
+            .await
+            .unwrap_err();
+        assert_eq!(kind_of(&err), Some(ProviderFailureKind::Auth));
+        assert_eq!(mock.requests().len(), 3);
     }
 }

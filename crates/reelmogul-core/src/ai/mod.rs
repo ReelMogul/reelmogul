@@ -19,8 +19,8 @@ use crate::CoreError;
 pub use request::{
     AudioIntent, DialogueLine, ImageInput, ImageRequest, MediaOutput, MusicRequest, PollResult,
     ProviderCtx, ProviderFailure, ProviderFailureKind, RefRole, RemoteJob, SfxRequest, SpeechLine,
-    SpeechRequest, Submission, TextOutput, TextRequest, Usage, VerifyResult, VideoRequest,
-    failure_kind_of, reference_legend,
+    SpeechRequest, Submission, TextOutput, TextRequest, TranscribeOutput, TranscribeRequest,
+    TranscriptWord, Usage, VerifyResult, VideoRequest, failure_kind_of, reference_legend,
 };
 pub use routing::{
     ConnectSuggestion, NeedCoverage, ProductionTask, StudioNeed, TaskFit, best_model_for, coverage,
@@ -260,6 +260,25 @@ pub async fn sfx(
         "demo" => providers::demo::sfx(ctx, spec, req).await,
         "venice" => providers::venice::sfx(ctx, spec, req).await,
         _ => Err(not_offered(spec, "sound effects")),
+    }
+}
+
+/// Speech-to-text, preferring models that return word timings.
+pub async fn transcribe(
+    ctx: &ProviderCtx,
+    spec: &ModelSpec,
+    req: &TranscribeRequest,
+) -> Result<TranscribeOutput, CoreError> {
+    require_any(spec, &[Capability::Transcribe], "transcription")?;
+    if req.audio.is_empty() {
+        return Err(CoreError::InvalidInput(
+            "transcription audio is empty".into(),
+        ));
+    }
+    match ctx.provider_id.as_str() {
+        "openai" => providers::openai::transcribe(ctx, spec, req).await,
+        "venice" => providers::venice::transcribe(ctx, spec, req).await,
+        _ => Err(not_offered(spec, "transcription")),
     }
 }
 

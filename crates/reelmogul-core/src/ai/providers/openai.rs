@@ -12,6 +12,9 @@
 //! - Speech: `POST /audio/speech` (deprecated by OpenAI, retires 2027-01-06).
 //!   One request per call; multi-line requests are joined into one input and
 //!   spoken with the first line's voice.
+//! - Transcription: `POST /audio/transcriptions` (multipart). `whisper-1`
+//!   is asked for `verbose_json` with word timestamps; other models return
+//!   plain `json` text only.
 //! - No video (Sora API shut down 2026-09-24), no music, no SFX.
 //!
 //! The key travels only in `Authorization: Bearer`.
@@ -34,6 +37,9 @@ const SPEECH_MAX_CHARS: usize = 4096;
 /// OpenAI text-to-speech endpoint retirement date.
 const SPEECH_RETIRES: &str = "2027-01-06";
 const IMAGE_MAX_REFS: u32 = 16;
+/// The only OpenAI transcription model that returns word timestamps.
+const WHISPER_MODEL: &str = "whisper-1";
+const WHISPER_RETIRES: &str = "2027-02-26";
 
 fn deprecated(date: &str) -> Lifecycle {
     Lifecycle::Deprecated {
@@ -199,6 +205,25 @@ pub fn catalog() -> Vec<ModelSpec> {
             lifecycle: deprecated(SPEECH_RETIRES),
             note: format!("Basic voices, no delivery direction. {speech_note}"),
             ..ModelSpec::new(PROVIDER, "tts-1", "TTS-1")
+        },
+        // Listed before `gpt-transcribe` so routing prefers word timings.
+        ModelSpec {
+            capabilities: vec![Capability::Transcribe],
+            // $0.006 per minute.
+            pricing: Pricing::PerSecond { usd: 0.0001 },
+            lifecycle: deprecated(WHISPER_RETIRES),
+            note: format!(
+                "Transcription with word timings. Deprecated by OpenAI; retires \
+                 {WHISPER_RETIRES}."
+            ),
+            ..ModelSpec::new(PROVIDER, WHISPER_MODEL, "Whisper")
+        },
+        ModelSpec {
+            capabilities: vec![Capability::Transcribe],
+            // $0.0045 per minute.
+            pricing: Pricing::PerSecond { usd: 0.000075 },
+            note: "Accurate transcription, text only (no word timings).".to_string(),
+            ..ModelSpec::new(PROVIDER, "gpt-transcribe", "GPT Transcribe")
         },
     ]
 }
@@ -714,6 +739,192 @@ pub async fn speech(
     }))
 }
 
+// ---------------------------------------------------------------------------
+// Transcription
+// ---------------------------------------------------------------------------
+
+/// Hand-built `multipart/form-data` body (the workspace's reqwest is built
+/// without its `multipart` feature). Shared with the Venice adapter.
+pub(crate) struct Multipart {
+    boundary: String,
+    parts: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+/// Strips characters that would break a quoted header parameter.
+fn header_param(s: &str) -> String {
+    s.chars()
+        .filter(|c| !matches!(c, '"' | '\\' | '\r' | '\n'))
+        .collect()
+}
+
+impl Multipart {
+    pub(crate) fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        Self {
+            boundary: format!("ReelMogulBoundary{nanos:016x}{seq:08x}"),
+            parts: Vec::new(),
+        }
+    }
+
+    pub(crate) fn text(&mut self, name: &str, value: &str) {
+        let head = format!(
+            "Content-Disposition: form-data; name=\"{}\"\r\n\r\n",
+            header_param(name)
+        );
+        self.parts
+            .push((head.into_bytes(), value.as_bytes().to_vec()));
+    }
+
+    pub(crate) fn file(&mut self, name: &str, filename: &str, mime: &str, bytes: &[u8]) {
+        let mime = if mime.trim().is_empty() || mime.contains(['\r', '\n']) {
+            "application/octet-stream"
+        } else {
+            mime.trim()
+        };
+        let head = format!(
+            "Content-Disposition: form-data; name=\"{}\"; filename=\"{}\"\r\n\
+             Content-Type: {mime}\r\n\r\n",
+            header_param(name),
+            header_param(filename),
+        );
+        self.parts.push((head.into_bytes(), bytes.to_vec()));
+    }
+
+    /// Returns (Content-Type header value, body). The boundary is extended
+    /// until it occurs in no part, so payload bytes can never end a part.
+    pub(crate) fn finish(mut self) -> (String, Vec<u8>) {
+        let contains = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+        while self
+            .parts
+            .iter()
+            .any(|(_, v)| contains(v, self.boundary.as_bytes()))
+        {
+            self.boundary.push('x');
+        }
+        let mut body = Vec::new();
+        for (head, value) in &self.parts {
+            body.extend_from_slice(format!("--{}\r\n", self.boundary).as_bytes());
+            body.extend_from_slice(head);
+            body.extend_from_slice(value);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(format!("--{}--\r\n", self.boundary).as_bytes());
+        (
+            format!("multipart/form-data; boundary={}", self.boundary),
+            body,
+        )
+    }
+}
+
+/// File name for the upload part: the request's, or one derived from the MIME
+/// type (providers sniff the format from the extension).
+pub(crate) fn upload_filename(req: &TranscribeRequest) -> String {
+    let name = req.filename.trim();
+    if name.is_empty() {
+        format!("audio.{}", ext_for_mime(&req.mime_type))
+    } else {
+        name.to_string()
+    }
+}
+
+/// Cost from the billed audio length when the model is priced per second.
+pub(crate) fn per_second_cost(spec: &ModelSpec, duration_s: Option<f64>) -> Option<f64> {
+    match (&spec.pricing, duration_s) {
+        (Pricing::PerSecond { usd }, Some(d)) if d.is_finite() && d >= 0.0 => Some(usd * d),
+        _ => None,
+    }
+}
+
+/// Reads `[{<text_key>, start, end}]` timing items, skipping malformed ones.
+pub(crate) fn timed_items(items: Option<&Value>, text_key: &str) -> Vec<TranscriptWord> {
+    items
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|w| {
+            Some(TranscriptWord {
+                word: w.get(text_key)?.as_str()?.trim().to_string(),
+                start_s: w.get("start")?.as_f64()? as f32,
+                end_s: w.get("end")?.as_f64()? as f32,
+            })
+        })
+        .filter(|w| !w.word.is_empty())
+        .collect()
+}
+
+/// Builds the `/audio/transcriptions` form. `whisper-1` gets `verbose_json`
+/// with word granularity; other models only support `json` (text only).
+fn transcribe_form(spec: &ModelSpec, req: &TranscribeRequest) -> (String, Vec<u8>) {
+    let mut form = Multipart::new();
+    form.text("model", &spec.model_id);
+    if spec.model_id == WHISPER_MODEL {
+        form.text("response_format", "verbose_json");
+        form.text("timestamp_granularities[]", "word");
+    } else {
+        form.text("response_format", "json");
+    }
+    if let Some(lang) = req
+        .language
+        .as_deref()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+    {
+        // ISO-639-1: the primary subtag of a BCP-47 tag (`en-US` → `en`).
+        let primary = lang.split(['-', '_']).next().unwrap_or(lang);
+        form.text("language", &primary.to_ascii_lowercase());
+    }
+    if let Some(prompt) = req
+        .prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        form.text("prompt", prompt);
+    }
+    form.file("file", &upload_filename(req), &req.mime_type, &req.audio);
+    form.finish()
+}
+
+fn parse_transcription(spec: &ModelSpec, resp: &Value) -> Result<TranscribeOutput, CoreError> {
+    let text = resp
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or_else(|| upstream("OpenAI transcription response had no text"))?
+        .trim()
+        .to_string();
+    let duration = resp
+        .get("duration")
+        .and_then(Value::as_f64)
+        .or_else(|| resp.pointer("/usage/seconds").and_then(Value::as_f64));
+    Ok(TranscribeOutput {
+        text,
+        words: timed_items(resp.get("words"), "word"),
+        model: spec.model_id.clone(),
+        cost_usd: per_second_cost(spec, duration),
+    })
+}
+
+pub async fn transcribe(
+    ctx: &ProviderCtx,
+    spec: &ModelSpec,
+    req: &TranscribeRequest,
+) -> Result<TranscribeOutput, CoreError> {
+    let (content_type, body) = transcribe_form(spec, req);
+    let http = ctx
+        .http
+        .post(ctx.url("audio/transcriptions"))
+        .header(reqwest::header::CONTENT_TYPE, content_type)
+        .body(body);
+    let resp = send_json(ctx, authed(ctx, http)?).await?;
+    parse_transcription(spec, &resp)
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -1111,7 +1322,8 @@ mod tests {
                  "shutdown_date": "2020-01-01"},
                 {"id": "gpt-6.4-nova", "object": "model", "owned_by": "openai"},
                 {"id": "gpt-6-realtime", "object": "model", "owned_by": "openai"},
-                {"id": "whisper-1", "object": "model", "owned_by": "openai"}
+                {"id": "whisper-1", "object": "model", "owned_by": "openai"},
+                {"id": "gpt-transcribe", "object": "model", "owned_by": "openai"}
             ]}),
         )])
         .await;
@@ -1130,6 +1342,8 @@ mod tests {
                 "gpt-image-2.6-sunburst",
                 "gpt-image-2",
                 "tts-1",
+                "whisper-1",
+                "gpt-transcribe",
                 "gpt-6.4-nova"
             ]
         );
@@ -1137,6 +1351,9 @@ mod tests {
         assert_eq!(by("gpt-6.2-sol").lifecycle, Lifecycle::Active);
         assert_eq!(by("gpt-image-2").lifecycle, deprecated("2027-02-10"));
         assert_eq!(by("tts-1").lifecycle, Lifecycle::Retired);
+        assert!(by("whisper-1").has(Capability::Transcribe));
+        assert_eq!(by("whisper-1").lifecycle, deprecated("2027-02-26"));
+        assert!(by("gpt-transcribe").has(Capability::Transcribe));
         let nova = by("gpt-6.4-nova");
         assert_eq!(nova.source, "discovered");
         assert_eq!(nova.pricing, Pricing::Unknown);
@@ -1213,11 +1430,188 @@ mod tests {
             "GET",
             "/v1/models",
             200,
-            json!({"data": [{"id": "whisper-1"}]}),
+            json!({"data": [{"id": "dall-e-3"}]}),
         )])
         .await;
         let v = verify(&ctx(&mock.base_url)).await.unwrap();
         assert!(!v.ok);
         assert_eq!(v.failure, Some(ProviderFailureKind::ModelUnavailable));
+    }
+
+    fn transcribe_req() -> TranscribeRequest {
+        TranscribeRequest {
+            audio: b"RIFF\x01\x02WAVEdata".to_vec(),
+            mime_type: "audio/wav".into(),
+            filename: "take-3.wav".into(),
+            language: Some("en-US".into()),
+            prompt: Some("Mara, Pier 9".into()),
+        }
+    }
+
+    fn body_str(r: &crate::ai::mock::RecordedRequest) -> String {
+        String::from_utf8_lossy(&r.body).into_owned()
+    }
+
+    fn field(name: &str, value: &str) -> String {
+        format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n")
+    }
+
+    #[test]
+    fn catalog_prefers_whisper_for_word_timings() {
+        let ids: Vec<String> = catalog()
+            .into_iter()
+            .filter(|m| m.has(Capability::Transcribe))
+            .map(|m| m.model_id)
+            .collect();
+        assert_eq!(ids, ["whisper-1", "gpt-transcribe"]);
+        assert_eq!(spec("whisper-1").lifecycle, deprecated("2027-02-26"));
+        assert_eq!(
+            spec("gpt-transcribe").pricing,
+            Pricing::PerSecond { usd: 0.000075 }
+        );
+    }
+
+    #[test]
+    fn multipart_boundary_never_occurs_in_payload() {
+        let mut probe = Multipart::new();
+        probe.text("x", "");
+        let boundary = probe.boundary.clone();
+        let mut form = Multipart::new();
+        form.boundary = boundary.clone();
+        form.file("file", "a\"b\r\n.wav", "audio/wav", boundary.as_bytes());
+        let (ct, body) = form.finish();
+        let used = ct.strip_prefix("multipart/form-data; boundary=").unwrap();
+        assert_ne!(used, boundary);
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.starts_with(&format!("--{used}\r\n")));
+        assert!(text.ends_with(&format!("--{used}--\r\n")));
+        assert!(text.contains("filename=\"ab.wav\""), "{text}");
+    }
+
+    #[tokio::test]
+    async fn transcribe_whisper_sends_multipart_with_word_granularity() {
+        let mock = MockProvider::start(vec![MockRoute::json(
+            "POST",
+            "/v1/audio/transcriptions",
+            200,
+            json!({"task": "transcribe", "language": "english", "duration": 2.5,
+                   "text": " We're late. ",
+                   "words": [{"word": "We're", "start": 0.1, "end": 0.42},
+                             {"word": "late.", "start": 0.5, "end": 0.9},
+                             {"word": "bad"}]}),
+        )])
+        .await;
+        let out = transcribe(&ctx(&mock.base_url), &spec("whisper-1"), &transcribe_req())
+            .await
+            .unwrap();
+        assert_eq!(out.text, "We're late.");
+        assert_eq!(
+            out.words,
+            vec![
+                TranscriptWord {
+                    word: "We're".into(),
+                    start_s: 0.1,
+                    end_s: 0.42
+                },
+                TranscriptWord {
+                    word: "late.".into(),
+                    start_s: 0.5,
+                    end_s: 0.9
+                },
+            ]
+        );
+        assert_eq!(out.model, "whisper-1");
+        assert!((out.cost_usd.unwrap() - 0.00025).abs() < 1e-12);
+
+        let r = &mock.requests_to("/v1/audio/transcriptions")[0];
+        assert_eq!(r.header("authorization"), Some(&*format!("Bearer {KEY}")));
+        assert!(r.query.is_empty());
+        let ct = r.header("content-type").unwrap();
+        let boundary = ct.strip_prefix("multipart/form-data; boundary=").unwrap();
+        let b = body_str(r);
+        assert!(b.contains(&field("model", "whisper-1")), "{b}");
+        assert!(b.contains(&field("response_format", "verbose_json")), "{b}");
+        assert!(
+            b.contains(&field("timestamp_granularities[]", "word")),
+            "{b}"
+        );
+        assert!(b.contains(&field("language", "en")), "{b}");
+        assert!(b.contains(&field("prompt", "Mara, Pier 9")), "{b}");
+        assert!(b.contains(
+            "Content-Disposition: form-data; name=\"file\"; filename=\"take-3.wav\"\r\n\
+             Content-Type: audio/wav\r\n\r\nRIFF\x01\x02WAVEdata\r\n"
+        ));
+        assert!(b.ends_with(&format!("--{boundary}--\r\n")));
+        assert!(!b.contains(KEY));
+    }
+
+    #[tokio::test]
+    async fn transcribe_gpt_transcribe_is_text_only_json() {
+        let mock = MockProvider::start(vec![MockRoute::json(
+            "POST",
+            "/v1/audio/transcriptions",
+            200,
+            json!({"text": "Run."}),
+        )])
+        .await;
+        let req = TranscribeRequest {
+            filename: String::new(),
+            language: None,
+            prompt: None,
+            ..transcribe_req()
+        };
+        let out = transcribe(&ctx(&mock.base_url), &spec("gpt-transcribe"), &req)
+            .await
+            .unwrap();
+        assert_eq!(out.text, "Run.");
+        assert!(out.words.is_empty());
+        assert_eq!(out.cost_usd, None);
+        let b = body_str(&mock.requests_to("/v1/audio/transcriptions")[0]);
+        assert!(b.contains(&field("model", "gpt-transcribe")));
+        assert!(b.contains(&field("response_format", "json")));
+        assert!(!b.contains("timestamp_granularities"));
+        assert!(!b.contains("name=\"language\"") && !b.contains("name=\"prompt\""));
+        assert!(b.contains("filename=\"audio.wav\""), "{b}");
+    }
+
+    #[tokio::test]
+    async fn transcribe_maps_auth_and_http_failures() {
+        let mock = MockProvider::start(vec![
+            MockRoute::json(
+                "POST",
+                "/v1/audio/transcriptions",
+                401,
+                json!({"error": {"message": format!("Incorrect API key provided: {KEY}")}}),
+            )
+            .times(1),
+            MockRoute::json(
+                "POST",
+                "/v1/audio/transcriptions",
+                400,
+                json!({"error": {"message": "Invalid file format."}}),
+            )
+            .times(1),
+            MockRoute::json("POST", "/v1/audio/transcriptions", 200, json!({"x": 1})),
+        ])
+        .await;
+        let c = ctx(&mock.base_url);
+        let s = spec("whisper-1");
+        let err = transcribe(&c, &s, &transcribe_req()).await.unwrap_err();
+        assert_eq!(kind(&err), Some(ProviderFailureKind::Auth));
+        assert!(!err.to_string().contains(KEY), "{err}");
+        let err = transcribe(&c, &s, &transcribe_req()).await.unwrap_err();
+        assert_eq!(kind(&err), Some(ProviderFailureKind::BadRequest));
+        let err = transcribe(&c, &s, &transcribe_req()).await.unwrap_err();
+        assert_eq!(kind(&err), Some(ProviderFailureKind::Upstream));
+
+        let no_key = ProviderCtx {
+            api_key: None,
+            ..ctx(&mock.base_url)
+        };
+        let err = transcribe(&no_key, &s, &transcribe_req())
+            .await
+            .unwrap_err();
+        assert_eq!(kind(&err), Some(ProviderFailureKind::Auth));
+        assert_eq!(mock.requests().len(), 3, "no request without a key");
     }
 }

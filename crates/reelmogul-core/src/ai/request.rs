@@ -246,6 +246,36 @@ pub struct SfxRequest {
     pub duration_s: f32,
 }
 
+/// Speech-to-text request (used by the film review loop).
+#[derive(Debug, Clone, Default)]
+pub struct TranscribeRequest {
+    pub audio: Vec<u8>,
+    pub mime_type: String,
+    /// File name with extension; providers sniff the format from it.
+    pub filename: String,
+    /// BCP-47 language hint (e.g. `"en"`).
+    pub language: Option<String>,
+    /// Vocabulary / context hint (character names, places).
+    pub prompt: Option<String>,
+}
+
+/// One transcribed word with its time in the audio.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+pub struct TranscriptWord {
+    pub word: String,
+    pub start_s: f32,
+    pub end_s: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct TranscribeOutput {
+    pub text: String,
+    /// Word timings when the model provides them (empty otherwise).
+    pub words: Vec<TranscriptWord>,
+    pub model: String,
+    pub cost_usd: Option<f64>,
+}
+
 /// Generated media bytes.
 #[derive(Debug, Clone)]
 pub struct MediaOutput {
