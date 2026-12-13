@@ -83,6 +83,26 @@ struct ProjectBundle {
     shots: Vec<Shot>,
     takes: Vec<Take>,
     assemblies: Vec<AssemblyConfig>,
+    /// Voice casting (Voice element -> provider voice id). Absent in
+    /// archives written before schema v7.
+    #[serde(default)]
+    voice_castings: Vec<VoiceCastingRecord>,
+    /// Character element -> cast Voice element.
+    #[serde(default)]
+    character_voices: Vec<CharacterVoiceRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct VoiceCastingRecord {
+    voice_element_id: String,
+    provider_id: String,
+    voice_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CharacterVoiceRecord {
+    character_element_id: String,
+    voice_element_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -256,7 +276,44 @@ impl StudioStore {
             (assemblies, dirs, revs, eassets, assets)
         };
 
+        let (voice_castings, character_voices) = {
+            let ids: HashSet<&str> = elements.iter().map(|e| e.id.as_str()).collect();
+            let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+            let mut stmt =
+                conn.prepare("SELECT voice_element_id, provider_id, voice_id FROM voice_castings")?;
+            let castings: Vec<VoiceCastingRecord> = stmt
+                .query_map([], |r| {
+                    Ok(VoiceCastingRecord {
+                        voice_element_id: r.get(0)?,
+                        provider_id: r.get(1)?,
+                        voice_id: r.get(2)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .filter(|c| ids.contains(c.voice_element_id.as_str()))
+                .collect();
+            let mut stmt = conn
+                .prepare("SELECT character_element_id, voice_element_id FROM character_voices")?;
+            let cast: Vec<CharacterVoiceRecord> = stmt
+                .query_map([], |r| {
+                    Ok(CharacterVoiceRecord {
+                        character_element_id: r.get(0)?,
+                        voice_element_id: r.get(1)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .filter(|c| {
+                    ids.contains(c.character_element_id.as_str())
+                        && ids.contains(c.voice_element_id.as_str())
+                })
+                .collect();
+            (castings, cast)
+        };
         let bundle = ProjectBundle {
+            voice_castings,
+            character_voices,
             project,
             bible,
             creative_directions,
@@ -595,6 +652,33 @@ impl StudioStore {
                         i64::from(ea.sort_order),
                         ea.created_at_ms,
                     ],
+                )?;
+            }
+        }
+
+        // Voice casting, remapped onto the imported elements.
+        for vc in &bundle.voice_castings {
+            if let Some(new_vid) = elem_map.get(&vc.voice_element_id)
+                && crate::ai::canonical_provider_id(&vc.provider_id).is_ok()
+                && !vc.voice_id.trim().is_empty()
+                && vc.voice_id.len() <= 128
+            {
+                tx.execute(
+                    "INSERT OR REPLACE INTO voice_castings (voice_element_id, provider_id, voice_id)
+                     VALUES (?1, ?2, ?3)",
+                    params![new_vid, vc.provider_id, vc.voice_id.trim()],
+                )?;
+            }
+        }
+        for cv in &bundle.character_voices {
+            if let (Some(new_cid), Some(new_vid)) = (
+                elem_map.get(&cv.character_element_id),
+                elem_map.get(&cv.voice_element_id),
+            ) {
+                tx.execute(
+                    "INSERT OR REPLACE INTO character_voices (character_element_id, voice_element_id)
+                     VALUES (?1, ?2)",
+                    params![new_cid, new_vid],
                 )?;
             }
         }
@@ -1631,6 +1715,22 @@ mod tests {
         src_store
             .attach_to_project(&proj.id, "element", &hero.id)
             .expect("attach");
+        let voice = src_store
+            .create_library_element(CreateElementRequest {
+                project_id: Some(proj.id.clone()),
+                kind: ElementKind::Voice,
+                name: "Mara's voice".to_string(),
+                description: String::new(),
+                prompt_notes: "low, steady alto".to_string(),
+                initial_asset_ids: Vec::new(),
+            })
+            .expect("voice");
+        src_store
+            .cast_character_voice(&hero.id, Some(&voice.id))
+            .expect("cast");
+        src_store
+            .set_voice_casting(&voice.id, "google", "Kore")
+            .expect("voice casting");
 
         let video = src_store
             .create_video(CreateVideoRequest {
@@ -1674,6 +1774,12 @@ mod tests {
         let imported = dst_store
             .import_rmproject(&proj_zip)
             .expect("import rmproject");
+        // Voice casting survives the round trip, remapped to the new elements.
+        let cast = dst_store
+            .cast_voice_for(&imported.project.id, "CAPTAIN MARA", Some("google"))
+            .expect("cast voice");
+        assert_eq!(cast.description, "low, steady alto");
+        assert_eq!(cast.voice_id.as_deref(), Some("Kore"));
         assert_eq!(imported.project.name, "Orbital Lighthouse");
         assert_eq!(imported.imported_videos, 1);
         assert!(imported.imported_shots >= 2);

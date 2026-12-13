@@ -54,7 +54,7 @@ struct AppServerState {
     secrets: Arc<SecretStore>,
     /// Ollama model downloads in progress (model name -> latest progress).
     pulls: Arc<std::sync::Mutex<std::collections::BTreeMap<String, PullState>>>,
-    /// Remote jobs from a previous run are resumed once, on the first request.
+    /// Starts the remote-job sweep once, on the first request (inside the runtime).
     resume_once: Arc<std::sync::Once>,
     token: String,
     media_base_url: String,
@@ -840,7 +840,7 @@ async fn dispatch_api(
     let resume_state = state.clone();
     state
         .resume_once
-        .call_once(move || resume_remote_jobs(&resume_state));
+        .call_once(move || start_remote_job_sweep(&resume_state));
     match cmd.as_str() {
         "ping" => {
             let media_base_url = state.media_base_url.clone();
@@ -1737,19 +1737,29 @@ fn start_ollama_pull(state: &AppServerState, model: String) -> Result<PullState,
     Ok(initial)
 }
 
-/// Resumes provider-side jobs left running by a previous session.
-fn resume_remote_jobs(state: &AppServerState) {
+/// How often the server checks for provider-side jobs nobody is polling.
+const REMOTE_JOB_SWEEP: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Keeps provider-side jobs moving: on start (jobs left by a previous
+/// session) and then periodically (jobs that outlived a foreground wait).
+/// The engine lets only one poller own a job, so sweeps never double-poll.
+fn start_remote_job_sweep(state: &AppServerState) {
     let (store, secrets) = (Arc::clone(&state.store), Arc::clone(&state.secrets));
-    let ids = match store.list_resumable_jobs() {
-        Ok(ids) => ids,
-        Err(_) => return,
-    };
-    for id in ids {
-        let (store, secrets) = (Arc::clone(&store), Arc::clone(&secrets));
-        tokio::spawn(async move {
-            let _ = store.resume_remote_job(&secrets, &id).await;
-        });
-    }
+    tokio::spawn(async move {
+        loop {
+            if let Ok(ids) = store.list_resumable_jobs() {
+                for id in ids {
+                    let (store, secrets) = (Arc::clone(&store), Arc::clone(&secrets));
+                    tokio::spawn(async move {
+                        if let Err(err) = store.resume_remote_job(&secrets, &id).await {
+                            eprintln!("reelmogul: could not resume job {id}: {err}");
+                        }
+                    });
+                }
+            }
+            tokio::time::sleep(REMOTE_JOB_SWEEP).await;
+        }
+    });
 }
 
 pub fn build_router(

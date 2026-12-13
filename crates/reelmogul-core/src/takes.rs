@@ -141,6 +141,32 @@ impl StudioStore {
         notes: &str,
         auto_select: bool,
     ) -> Result<Take, CoreError> {
+        self.create_take_with_audio(
+            shot_id,
+            modality,
+            asset_id,
+            job_id,
+            notes,
+            auto_select,
+            false,
+            "none",
+        )
+    }
+
+    /// [`Self::create_take`] that also records the take's audio in the same
+    /// transaction, so a crash can't leave a speaking take marked silent.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_take_with_audio(
+        &self,
+        shot_id: &str,
+        modality: &str,
+        asset_id: &str,
+        job_id: Option<&str>,
+        notes: &str,
+        auto_select: bool,
+        has_audio: bool,
+        audio_role: &str,
+    ) -> Result<Take, CoreError> {
         let expected_kind = expected_media_kind_for_take(modality)?;
         let now_ms = unix_millis();
         let now_str = now_ms.to_string();
@@ -206,8 +232,8 @@ impl StudioStore {
             "INSERT INTO takes (
                 id, shot_id, video_id, modality, take_number, asset_id, job_id,
                 is_selected, is_stale, stale_reason, duration_ms, trim_in_ms, trim_out_ms,
-                notes, created_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, NULL, ?9, 0, NULL, ?10, ?11)",
+                notes, created_at_ms, has_audio, audio_role
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, NULL, ?9, 0, NULL, ?10, ?11, ?12, ?13)",
             params![
                 id,
                 shot_id,
@@ -220,6 +246,8 @@ impl StudioStore {
                 duration_ms,
                 notes.trim(),
                 now_str,
+                i64::from(has_audio),
+                audio_role,
             ],
         )?;
 
@@ -784,21 +812,6 @@ impl StudioStore {
             Some(id) => Ok(Some(load_take(&conn, &id)?)),
             None => Ok(None),
         }
-    }
-
-    /// Records whether a take carries audio and what it is for.
-    pub(crate) fn set_take_audio(
-        &self,
-        take_id: &str,
-        has_audio: bool,
-        role: &str,
-    ) -> Result<(), CoreError> {
-        let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
-        conn.execute(
-            "UPDATE takes SET has_audio = ?2, audio_role = ?3 WHERE id = ?1",
-            params![take_id, i64::from(has_audio), role],
-        )?;
-        Ok(())
     }
 
     /// Toggles whether a take's own audio is mixed into the cut.

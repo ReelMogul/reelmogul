@@ -652,7 +652,12 @@ impl StudioStore {
                 // Joint-AV takes speak the line in-picture: their audio is the
                 // dialogue and replaces any TTS take. Ambient take audio sits
                 // on the effects bed under TTS dialogue.
-                let take_audio = vt.has_audio && vt.use_take_audio;
+                // Trust the file, not the flag: an imported or hand-edited
+                // take may claim audio it doesn't have, which would break
+                // the FFmpeg graph for the whole cut.
+                let take_audio = vt.has_audio
+                    && vt.use_take_audio
+                    && media::probe_media(&path, "take.mp4").is_ok_and(|p| p.has_audio);
                 let take_is_dialogue = take_audio && vt.audio_role == "dialogue";
                 let take_audio_gain_db = take_audio.then_some(if take_is_dialogue {
                     asm.dialogue_gain_db

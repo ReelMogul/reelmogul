@@ -34,6 +34,8 @@ pub struct StudioStore {
     pub(crate) base_url_overrides: Mutex<std::collections::BTreeMap<String, String>>,
     /// How long a foreground request waits on remote work, in ms.
     pub(crate) foreground_wait_ms: std::sync::atomic::AtomicU64,
+    /// Remote jobs currently being polled by this process.
+    pub(crate) active_polls: Mutex<std::collections::HashSet<String>>,
 }
 
 /// Maximum decoded size accepted by base64 media upload (48 MiB).
@@ -111,6 +113,7 @@ impl StudioStore {
             foreground_wait_ms: std::sync::atomic::AtomicU64::new(
                 crate::generation::DEFAULT_FOREGROUND_WAIT_MS,
             ),
+            active_polls: Mutex::new(std::collections::HashSet::new()),
         })
     }
 
@@ -219,7 +222,10 @@ impl StudioStore {
                 next.theme
             )));
         }
-        if next.onboarding_completed && !self.get_settings()?.onboarding_completed {
+        // Setup completion is owned by complete_onboarding: a settings save
+        // can neither finish setup nor (from a stale UI) un-finish it.
+        let stored_onboarding = self.get_settings()?.onboarding_completed;
+        if next.onboarding_completed && !stored_onboarding {
             return Err(CoreError::InvalidInput(
                 "First-run setup finishes only after writing and images are proven working (complete_onboarding).".to_string(),
             ));
@@ -236,14 +242,6 @@ impl StudioStore {
         for (k, v) in [
             ("theme", next.theme.as_str()),
             ("ai_mode", next.ai_mode.as_str()),
-            (
-                "onboarding_completed",
-                if next.onboarding_completed {
-                    "true"
-                } else {
-                    "false"
-                },
-            ),
         ] {
             tx.execute(
                 "INSERT INTO studio_settings (key, value) VALUES (?1, ?2)
@@ -252,7 +250,10 @@ impl StudioStore {
             )?;
         }
         tx.commit()?;
-        Ok(next)
+        Ok(StudioSettings {
+            onboarding_completed: stored_onboarding,
+            ..next
+        })
     }
 
     /// Creates and persists a new project with a validated non-empty name.

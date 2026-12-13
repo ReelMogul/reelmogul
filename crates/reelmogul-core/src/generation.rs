@@ -36,6 +36,39 @@ pub const DEMO_PROVIDERS_ENV: &str = "REELMOGUL_DEMO_PROVIDERS";
 /// Longest a foreground request waits on remote work before handing the job
 /// to the background poller (20 minutes).
 pub const DEFAULT_FOREGROUND_WAIT_MS: u64 = 20 * 60 * 1000;
+/// How long accepted remote work may keep erroring on poll before it is
+/// failed (with its cost counted as unknown).
+const POLL_ERROR_PATIENCE: Duration = Duration::from_secs(30 * 60);
+
+/// Marks a job as being polled by this process; released on drop.
+struct PollGuard<'a> {
+    store: &'a StudioStore,
+    job_id: String,
+}
+
+impl<'a> PollGuard<'a> {
+    fn claim(store: &'a StudioStore, job_id: &str) -> Result<Option<Self>, CoreError> {
+        let mut active = store
+            .active_polls
+            .lock()
+            .map_err(|_| CoreError::LockPoisoned)?;
+        if !active.insert(job_id.to_string()) {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            store,
+            job_id: job_id.to_string(),
+        }))
+    }
+}
+
+impl Drop for PollGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.store.active_polls.lock() {
+            active.remove(&self.job_id);
+        }
+    }
+}
 
 /// What kind of output a job produces (the UI's media vocabulary).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
@@ -449,6 +482,20 @@ struct StoredJobParams {
     color_hex: Option<String>,
     #[serde(default)]
     audio_role: Option<String>,
+    /// Engine extras needed to re-run a generic job faithfully.
+    #[serde(default)]
+    system: Option<String>,
+    #[serde(default)]
+    json_schema: Option<serde_json::Value>,
+    #[serde(default)]
+    labeled_refs: Vec<StoredRef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredRef {
+    asset_id: String,
+    role: RefRole,
+    label: String,
 }
 
 /// Whether `REELMOGUL_DEMO_PROVIDERS=1` is set (tests/dev only).
@@ -1307,7 +1354,7 @@ impl StudioStore {
             let updated = conn.execute(
                 "UPDATE generation_jobs
                  SET status = 'cancelled', completed_at_ms = ?2, error_message = 'Cancelled by user',
-                     cost_unknown = CASE WHEN remote_json IS NOT NULL AND estimated_cost_cents > 0 THEN 1 ELSE cost_unknown END
+                     cost_unknown = CASE WHEN estimated_cost_cents > 0 THEN 1 ELSE cost_unknown END
                  WHERE id = ?1 AND status IN ('queued', 'running')",
                 params![job_id, completed_at_ms],
             )?;
@@ -1407,6 +1454,17 @@ impl StudioStore {
             duration_secs: req.duration_secs,
             color_hex: req.color_hex.clone(),
             audio_role: extras.audio_role.clone(),
+            system: extras.system.clone(),
+            json_schema: extras.json_schema.clone(),
+            labeled_refs: extras
+                .references
+                .iter()
+                .map(|r| StoredRef {
+                    asset_id: r.asset_id.clone(),
+                    role: r.role,
+                    label: r.label.clone(),
+                })
+                .collect(),
         };
         let job_id =
             self.insert_running_job(&req, task, &spec, &prompt, &stored_params, per_item_cents)?;
@@ -1426,7 +1484,15 @@ impl StudioStore {
                 )
                 .await
             }
-            Err(err) => self.fail_job(&job_id, &err, ctx.api_key.as_deref()),
+            Err(err) => {
+                // A timeout or dropped connection on a paid submit may still
+                // have been accepted and billed; a rejection was not.
+                let maybe_charged = matches!(
+                    ai::failure_kind_of(&err.to_string()),
+                    Some(ProviderFailureKind::Network | ProviderFailureKind::Upstream)
+                );
+                self.fail_job(&job_id, &err, ctx.api_key.as_deref(), maybe_charged)
+            }
         }
     }
 
@@ -1653,7 +1719,8 @@ impl StudioStore {
     }
 
     /// Polls remote work until done, failed, cancelled, or `max_wait`
-    /// elapses (then the job stays running for the background poller).
+    /// elapses (then the job stays running for the background sweep). Only
+    /// one poller per job runs at a time in this process.
     async fn poll_remote_job(
         &self,
         ctx: &ProviderCtx,
@@ -1662,7 +1729,15 @@ impl StudioStore {
         per_item_cents: u32,
         max_wait: Duration,
     ) -> Result<GenerationJobResult, CoreError> {
+        let Some(_owner) = PollGuard::claim(self, job_id)? else {
+            // Another poller (foreground or sweep) already owns this job.
+            return Ok(GenerationJobResult {
+                job: self.get_job(job_id)?,
+                output_asset: None,
+            });
+        };
         let started = Instant::now();
+        let mut errors_since: Option<Instant> = None;
         let mut transient_errors = 0u32;
         loop {
             if self.get_job(job_id)?.status != JobStatus::Running {
@@ -1676,13 +1751,15 @@ impl StudioStore {
                     return self.complete_media_job(job_id, out, per_item_cents);
                 }
                 Ok(PollResult::Failed { failure }) => {
-                    return self.fail_job(job_id, &failure.into(), ctx.api_key.as_deref());
+                    // The provider itself reports the work failed.
+                    return self.fail_job(job_id, &failure.into(), ctx.api_key.as_deref(), false);
                 }
                 Ok(PollResult::Pending {
                     progress,
                     retry_after,
                 }) => {
                     transient_errors = 0;
+                    errors_since = None;
                     if let Some(p) = progress {
                         let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
                         conn.execute(
@@ -1701,13 +1778,33 @@ impl StudioStore {
                     tokio::time::sleep(wait).await;
                 }
                 Err(err) => {
+                    // The provider accepted this (paid) work, so stay patient
+                    // through outages, rate limits and even a temporarily
+                    // broken key; give up only on a definitive rejection or
+                    // after a long run of errors, and then count the charge
+                    // as unknown rather than free.
                     let kind = ai::failure_kind_of(&err.to_string());
-                    let transient = kind.is_none_or(ProviderFailureKind::retryable);
+                    let definitive = matches!(
+                        kind,
+                        Some(
+                            ProviderFailureKind::BadRequest
+                                | ProviderFailureKind::ModelUnavailable
+                                | ProviderFailureKind::Safety
+                        )
+                    );
+                    let since = *errors_since.get_or_insert_with(Instant::now);
                     transient_errors += 1;
-                    if !transient || transient_errors > 5 {
-                        return self.fail_job(job_id, &err, ctx.api_key.as_deref());
+                    if definitive || since.elapsed() >= POLL_ERROR_PATIENCE {
+                        return self.fail_job(job_id, &err, ctx.api_key.as_deref(), true);
                     }
-                    tokio::time::sleep(Duration::from_secs(u64::from(transient_errors) * 5)).await;
+                    if started.elapsed() >= max_wait {
+                        return Ok(GenerationJobResult {
+                            job: self.get_job(job_id)?,
+                            output_asset: None,
+                        });
+                    }
+                    let backoff = Duration::from_secs(u64::from(transient_errors.min(12)) * 5);
+                    tokio::time::sleep(backoff).await;
                 }
             }
         }
@@ -1791,7 +1888,7 @@ impl StudioStore {
         }
         let job = self.get_job(job_id)?;
         if job.status == JobStatus::Completed {
-            self.finalize_job(&job, None)?;
+            self.finalize_or_note(&job, None)?;
         }
         Ok(GenerationJobResult {
             job: self.get_job(job_id)?,
@@ -1889,7 +1986,7 @@ impl StudioStore {
         };
         let job = self.get_job(job_id)?;
         if updated > 0 {
-            self.finalize_job(&job, Some(&asset))?;
+            self.finalize_or_note(&job, Some(&asset))?;
         }
         Ok(GenerationJobResult {
             job: self.get_job(job_id)?,
@@ -1897,30 +1994,61 @@ impl StudioStore {
         })
     }
 
+    /// Fails a running job. `maybe_charged` is set when the provider may have
+    /// accepted (and billed) the work even though we have no result: the
+    /// estimate then stays counted against the budget as an unknown charge.
     fn fail_job(
         &self,
         job_id: &str,
         err: &CoreError,
         secret: Option<&str>,
+        maybe_charged: bool,
     ) -> Result<GenerationJobResult, CoreError> {
         let safe = sanitize_error_message(&err.to_string(), secret);
-        {
+        let updated = {
             let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
             conn.execute(
                 "UPDATE generation_jobs
-                 SET status = 'failed', actual_cost_cents = 0, error_message = ?2, completed_at_ms = ?3
+                 SET status = 'failed', actual_cost_cents = 0, error_message = ?2, completed_at_ms = ?3,
+                     cost_unknown = CASE WHEN ?4 AND estimated_cost_cents > 0 THEN 1 ELSE cost_unknown END
                  WHERE id = ?1 AND status = 'running'",
-                params![job_id, safe, unix_millis().to_string()],
-            )?;
-        }
+                params![job_id, safe, unix_millis().to_string(), maybe_charged],
+            )?
+        };
         let job = self.get_job(job_id)?;
-        if job.target_kind == "onboarding_probe" {
+        // Only the poller that actually failed the job records the probe, so a
+        // late loser of a race can't overwrite a successful screen test.
+        if updated > 0 && job.target_kind == "onboarding_probe" {
             self.record_probe(&job, false, &safe, None, None)?;
         }
         Ok(GenerationJobResult {
             job,
             output_asset: None,
         })
+    }
+
+    /// Runs [`Self::finalize_job`]; if applying the result fails (e.g. the
+    /// shot was deleted meanwhile), the job stays completed with its output
+    /// asset and a note explaining what couldn't be applied.
+    fn finalize_or_note(
+        &self,
+        job: &GenerationJob,
+        asset: Option<&MediaAsset>,
+    ) -> Result<(), CoreError> {
+        if let Err(err) = self.finalize_job(job, asset) {
+            let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+            conn.execute(
+                "UPDATE generation_jobs SET error_message = ?2 WHERE id = ?1",
+                params![
+                    job.id,
+                    format!(
+                        "Generated, but applying it to {} failed: {err}",
+                        job.target_kind
+                    )
+                ],
+            )?;
+        }
+        Ok(())
     }
 
     /// Applies a completed job's effect on its target. Runs identically for
@@ -1943,15 +2071,16 @@ impl StudioStore {
                     .and_then(|p| media::probe_media(&p, &a.filename).ok())
                     .is_some_and(|p| p.has_audio);
                 let role = self.intended_audio_role(job)?;
-                let take = self.create_take(
+                self.create_take_with_audio(
                     shot_id,
                     "video",
                     &a.id,
                     Some(&job.id),
                     &format!("Generated via {} ({})", job.model_id, job.provider_id),
                     true,
+                    has_audio,
+                    if has_audio { &role } else { "none" },
                 )?;
-                self.set_take_audio(&take.id, has_audio, if has_audio { &role } else { "none" })?;
             }
             ("shot_take_speech", Some(shot_id), Some(a)) => {
                 self.create_take(
@@ -1999,6 +2128,10 @@ impl StudioStore {
     }
 
     /// Re-submits a failed or cancelled job as a fresh durable job record.
+    /// Shot, still and assembly-track jobs re-run through their owning
+    /// generator so the opening frame, audio intent and cast voice are rebuilt
+    /// from the shot's current state; other jobs keep their stored prompt,
+    /// system prompt, schema and labeled references.
     pub async fn retry_job(
         &self,
         secrets: &SecretStore,
@@ -2006,6 +2139,45 @@ impl StudioStore {
         confirm_paid: bool,
     ) -> Result<GenerationJobResult, CoreError> {
         let job = self.get_job(job_id)?;
+        if !matches!(job.status, JobStatus::Failed | JobStatus::Cancelled) {
+            return Err(CoreError::InvalidInput(format!(
+                "only failed or cancelled jobs can be retried (this one is {})",
+                job.status.as_str()
+            )));
+        }
+        let target = job.target_id.clone().unwrap_or_default();
+        match job.target_kind.as_str() {
+            "shot_take_video" | "shot_take_speech" if !target.is_empty() => {
+                let modality = if job.target_kind == "shot_take_video" {
+                    "video"
+                } else {
+                    "speech"
+                };
+                return Ok(self
+                    .generate_shot_take(secrets, &target, modality, confirm_paid)
+                    .await?
+                    .job_result);
+            }
+            "storyboard_still" if !target.is_empty() => {
+                return self
+                    .generate_shot_still(secrets, &target, confirm_paid)
+                    .await;
+            }
+            "assembly_music" | "assembly_sfx" if !target.is_empty() => {
+                let modality = job.target_kind.trim_start_matches("assembly_").to_string();
+                return Ok(self
+                    .generate_video_audio_track(
+                        secrets,
+                        &target,
+                        &modality,
+                        &job.prompt,
+                        confirm_paid,
+                    )
+                    .await?
+                    .1);
+            }
+            _ => {}
+        }
         let params_json: String = {
             let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
             conn.query_row(
@@ -2015,7 +2187,22 @@ impl StudioStore {
             )?
         };
         let p: StoredJobParams = serde_json::from_str(&params_json).unwrap_or_default();
-        self.run_generation_job(
+        let extras = JobExtras {
+            references: p
+                .labeled_refs
+                .iter()
+                .map(|r| LabeledRef {
+                    asset_id: r.asset_id.clone(),
+                    role: r.role,
+                    label: r.label.clone(),
+                })
+                .collect(),
+            system: p.system.clone(),
+            json_schema: p.json_schema.clone(),
+            audio_role: p.audio_role.clone(),
+            ..JobExtras::default()
+        };
+        self.run_job_with(
             secrets,
             SubmitJobRequest {
                 project_id: job.project_id,
@@ -2032,6 +2219,7 @@ impl StudioStore {
                 color_hex: p.color_hex,
                 confirm_paid,
             },
+            extras,
         )
         .await
     }
@@ -2389,6 +2577,8 @@ fn query_budget_summary(conn: &rusqlite::Connection) -> Result<BudgetSummary, Co
     let (spent, pending, completed, failed, active): (i64, i64, i64, i64, i64) = conn.query_row(
         "SELECT
             COALESCE(SUM(CASE WHEN status = 'completed' THEN COALESCE(actual_cost_cents, estimated_cost_cents)
+                              WHEN status IN ('failed', 'cancelled') AND cost_unknown = 1
+                                  THEN MAX(COALESCE(actual_cost_cents, 0), estimated_cost_cents)
                               WHEN status IN ('failed', 'cancelled') THEN COALESCE(actual_cost_cents, 0) ELSE 0 END), 0),
             COALESCE(SUM(CASE WHEN status IN ('queued', 'running') THEN estimated_cost_cents ELSE 0 END), 0),
             COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0),
@@ -2955,6 +3145,79 @@ mod tests {
             store.list_resumable_jobs().unwrap(),
             vec!["job-c".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_or_abandoned_paid_work_still_counts_against_the_cap() {
+        let dir = TempDir::new().expect("tmp");
+        let store = open_store(dir.path());
+        let secrets = SecretStore::isolated_file(dir.path().join("secrets.env"));
+        {
+            let conn = store.conn.lock().unwrap();
+            for (id, status, est, remote, unknown) in [
+                ("paid-cancelled", "running", 500, Some("{}"), 0),
+                ("free-cancelled", "running", 0, None::<&str>, 0),
+                ("gave-up", "failed", 300, Some("{}"), 1),
+                ("rejected", "failed", 200, None, 0),
+            ] {
+                conn.execute(
+                    "INSERT INTO generation_jobs (id, target_kind, modality, provider_id, model_id, prompt,
+                        status, estimated_cost_cents, created_at_ms, remote_json, cost_unknown)
+                     VALUES (?1, 'standalone', 'video', 'google', 'm', 'p', ?2, ?3, '1', ?4, ?5)",
+                    params![id, status, est, remote, unknown],
+                )
+                .unwrap();
+            }
+        }
+        store.cancel_job("paid-cancelled").unwrap();
+        store.cancel_job("free-cancelled").unwrap();
+        let b = store.get_budget_summary().unwrap();
+        // 500 (cancelled after acceptance) + 300 (abandoned) count; the
+        // provider-rejected job and the free one don't.
+        assert_eq!(b.total_spent_cents, 800);
+        assert_eq!(b.pending_estimated_cents, 0);
+
+        // Retry is only for failed/cancelled work.
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO generation_jobs (id, target_kind, modality, provider_id, model_id, prompt,
+                    status, estimated_cost_cents, created_at_ms) VALUES
+                    ('live', 'standalone', 'video', 'google', 'm', 'p', 'running', 0, '1')",
+                [],
+            )
+            .unwrap();
+        }
+        let err = store.retry_job(&secrets, "live", false).await.unwrap_err();
+        assert!(
+            err.to_string().contains("only failed or cancelled"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn stale_settings_saves_never_change_setup_completion() {
+        let dir = TempDir::new().expect("tmp");
+        let store = open_store(dir.path());
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO studio_settings (key, value) VALUES ('onboarding_completed', 'true')",
+                [],
+            )
+            .unwrap();
+        }
+        // A UI that loaded settings before setup finished saves a theme change.
+        let saved = store
+            .update_settings(crate::project::StudioSettings {
+                theme: "light".into(),
+                ai_mode: "keys".into(),
+                onboarding_completed: false,
+            })
+            .unwrap();
+        assert!(saved.onboarding_completed);
+        assert!(store.get_settings().unwrap().onboarding_completed);
+        assert_eq!(store.get_settings().unwrap().theme, "light");
     }
 
     #[test]
