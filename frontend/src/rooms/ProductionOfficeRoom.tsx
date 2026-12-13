@@ -7,12 +7,9 @@ import {
   CheckCircle2,
   Cpu,
   DollarSign,
-  KeyRound,
   RefreshCw,
   RotateCcw,
-  ShieldCheck,
   Sparkles,
-  Trash2,
   Wand2,
   XCircle,
 } from "lucide-react";
@@ -24,53 +21,56 @@ import type {
   GenerationJob,
   GenerationJobResult,
   Modality,
-  ProviderModelInfo,
+  ProductionTask,
   ProviderOverview,
-  ProviderStatus,
-  ProviderTestResult,
 } from "../api/types";
+import { CallSheet } from "../components/setup/CallSheet";
+import { TASK_ONE, failureDirection, plainMessage } from "../lib/setup";
+
+const STATUS_LABEL: Record<GenerationJob["status"], string> = {
+  queued: "Queued",
+  running: "Rendering",
+  completed: "Done",
+  failed: "Failed",
+  cancelled: "Cancelled",
+};
+import { CrewPanel } from "../components/setup/CrewPanel";
 import { blobMediaUrl } from "../lib/mediaUrl";
+import { RenderQueue } from "../components/RenderQueue";
+import { formatUsd, type ActiveRenders } from "../lib/useActiveRenders";
 
 interface ProductionOfficeRoomProps {
   activeProjectId: string | null;
   onMediaGenerated: () => Promise<void>;
+  /** Shared live job state (also drives the sidebar tally light). */
+  renders: ActiveRenders;
+  /** Non-zero when the render queue was asked for (e.g. from the tally light). */
+  renderQueueSignal: number;
+  onRenderQueueShown: () => void;
 }
 
 type OfficeTab = "providers" | "jobs" | "budget";
 
-const MODALITY_LABELS: Record<Modality, { label: string; hint: string }> = {
-  text: { label: "Text & Scripts", hint: "Screenplays, breakdowns, director notes" },
-  image: { label: "Images & Stills", hint: "Character sheets, locations, storyboards" },
-  video: { label: "Video Takes", hint: "Shot motion generation" },
-  speech: { label: "Dialogue / TTS", hint: "Character voice synthesis" },
-  music: { label: "Music Score", hint: "Original soundtrack cues" },
-  sfx: { label: "Sound Effects", hint: "Foley and atmospheric beds" },
-};
-
-function formatUsd(cents: number): string {
-  return `$${(cents / 100).toFixed(2)}`;
-}
 
 export function ProductionOfficeRoom({
   activeProjectId,
   onMediaGenerated,
+  renders,
+  renderQueueSignal,
+  onRenderQueueShown,
 }: ProductionOfficeRoomProps) {
-  const [tab, setTab] = useState<OfficeTab>("providers");
+  const [tab, setTab] = useState<OfficeTab>(
+    renderQueueSignal > 0 ? "jobs" : "providers",
+  );
+  const jobs = renders.jobs;
+  const refreshJobs = renders.refresh;
+  const queueHeadingRef = useRef<HTMLHeadingElement>(null);
   const [overview, setOverview] = useState<ProviderOverview | null>(null);
   const [budget, setBudget] = useState<BudgetSummary | null>(null);
-  const [jobs, setJobs] = useState<GenerationJob[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  // Per-provider UI state (never holds persisted keys; inputs stay blank after save)
-  const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({});
-  const [urlDrafts, setUrlDrafts] = useState<Record<string, string>>({});
-  const [testResults, setTestResults] = useState<
-    Record<string, ProviderTestResult>
-  >({});
-  const [busyProviders, setBusyProviders] = useState<Record<string, number>>(
-    {},
-  );
+  const [busyTask, setBusyTask] = useState<ProductionTask | null>(null);
   const [busyJobs, setBusyJobs] = useState<Record<string, boolean>>({});
 
   // Quick Generation Sandbox state
@@ -102,47 +102,54 @@ export function ProductionOfficeRoom({
     };
   }, []);
 
-  const setProviderBusy = (providerId: string, delta: 1 | -1) => {
-    setBusyProviders((prev) => {
-      const next = Math.max(0, (prev[providerId] ?? 0) + delta);
-      return { ...prev, [providerId]: next };
-    });
-  };
-
   const loadAll = useCallback(async () => {
     const seq = ++loadSeqRef.current;
     try {
-      const [ov, bud, jobList] = await Promise.all([
+      const [ov, bud] = await Promise.all([
         api.getProviderOverview(),
         api.getBudgetSummary(),
-        api.listJobs(null, 50),
+        refreshJobs(),
       ]);
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
       setOverview(ov);
       setBudget(bud);
-      setJobs(jobList);
       if (!budgetDirtyRef.current) {
         setBudgetDollars((bud.limit_cents / 100).toFixed(2));
       }
-      setUrlDrafts((prev) => {
-        const next = { ...prev };
-        for (const p of ov.providers) {
-          if (next[p.capabilities.provider_id] === undefined) {
-            next[p.capabilities.provider_id] = p.config.base_url;
-          }
-        }
-        return next;
-      });
       setError(null);
     } catch (err) {
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
     }
-  }, []);
+  }, [refreshJobs]);
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  // Asked to show the render queue: open Jobs and put focus on it.
+  useEffect(() => {
+    if (renderQueueSignal <= 0) return;
+    setTab("jobs");
+    onRenderQueueShown();
+    window.requestAnimationFrame(() => {
+      const el = queueHeadingRef.current;
+      if (!el) return;
+      el.focus({ preventScroll: true });
+      el.scrollIntoView({ block: "start", behavior: "smooth" });
+    });
+  }, [renderQueueSignal, onRenderQueueShown]);
+
+  // Keep spend figures current as renders start and finish.
+  const activeCount = renders.active.length;
+  useEffect(() => {
+    void api
+      .getBudgetSummary()
+      .then((bud) => {
+        if (mountedRef.current) setBudget(bud);
+      })
+      .catch(() => {});
+  }, [activeCount]);
 
   const sandboxDurationSecs = sandboxModality === "video" ? 4.0 : 1.5;
 
@@ -162,114 +169,21 @@ export function ProductionOfficeRoom({
     };
   }, [sandboxModality, sandboxDurationSecs, overview, budget]);
 
-  const handleSaveKey = async (providerId: string) => {
-    const raw = (keyDrafts[providerId] ?? "").trim();
-    if (!raw) return;
-    setProviderBusy(providerId, 1);
-    setError(null);
-    setNotice(null);
-    try {
-      await api.setProviderSecret(providerId, raw);
-      if (!mountedRef.current) return;
-      setKeyDrafts((prev) => ({ ...prev, [providerId]: "" }));
-      setNotice(`Saved API key securely for ${providerId}.`);
-      await loadAll();
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (mountedRef.current) setProviderBusy(providerId, -1);
-    }
-  };
-
-  const handleDeleteKey = async (providerId: string) => {
-    setProviderBusy(providerId, 1);
-    setError(null);
-    setNotice(null);
-    try {
-      await api.deleteProviderSecret(providerId);
-      if (!mountedRef.current) return;
-      setNotice(`Removed stored API key for ${providerId}.`);
-      await loadAll();
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (mountedRef.current) setProviderBusy(providerId, -1);
-    }
-  };
-
-  const handleSaveEndpoint = async (providerId: string) => {
-    setProviderBusy(providerId, 1);
-    setError(null);
-    setNotice(null);
-    try {
-      await api.updateProviderConfig(
-        providerId,
-        urlDrafts[providerId] ?? "",
-        true,
-      );
-      if (!mountedRef.current) return;
-      setNotice(`Updated endpoint URL for ${providerId}.`);
-      await loadAll();
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (mountedRef.current) setProviderBusy(providerId, -1);
-    }
-  };
-
-  const handleTestProvider = async (provider: ProviderStatus) => {
-    const pid = provider.capabilities.provider_id;
-    setProviderBusy(pid, 1);
-    setError(null);
-    try {
-      const res = await api.testProviderConnection(
-        pid,
-        provider.capabilities.configurable_base_url
-          ? urlDrafts[pid]
-          : undefined,
-      );
-      if (!mountedRef.current) return;
-      setTestResults((prev) => ({ ...prev, [pid]: res }));
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (mountedRef.current) setProviderBusy(pid, -1);
-    }
-  };
-
-  const handleApplyPreset = async (providerId: string) => {
-    setProviderBusy(providerId, 1);
-    setError(null);
-    setNotice(null);
-    try {
-      await api.applyProviderPresetRoutes(providerId);
-      if (!mountedRef.current) return;
-      setNotice(`Routed supported modalities to ${providerId}.`);
-      await loadAll();
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (mountedRef.current) setProviderBusy(providerId, -1);
-    }
-  };
-
   const handleUpdateRoute = async (
-    modality: Modality,
+    task: ProductionTask,
     providerId: string,
     modelId: string,
   ) => {
     setError(null);
+    setBusyTask(task);
     try {
-      await api.updateModalityRoute(modality, providerId, modelId);
+      await api.updateTaskRoute(task, providerId, modelId);
       await loadAll();
     } catch (err) {
       if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (mountedRef.current) setBusyTask(null);
     }
   };
 
@@ -398,24 +312,9 @@ export function ProductionOfficeRoom({
     }
   };
 
-  const modelsForProvider = (
-    providerId: string,
-    modality: Modality,
-  ): ProviderModelInfo[] => {
-    const discovered = testResults[providerId]?.discovered_models ?? [];
-    const recommended =
-      overview?.providers.find((p) => p.capabilities.provider_id === providerId)
-        ?.capabilities.recommended_models ?? [];
-    const seen = new Set<string>();
-    const combined: ProviderModelInfo[] = [];
-    for (const m of [...recommended, ...discovered]) {
-      if (m.modalities.includes(modality) && !seen.has(m.id)) {
-        seen.add(m.id);
-        combined.push(m);
-      }
-    }
-    return combined;
-  };
+  // Active renders live in the queue above (with a confirmed cancel); the
+  // history lists only work that has finished one way or another.
+  const historyJobs = jobs.filter((j) => j.status !== "queued" && j.status !== "running");
 
   const effectiveSpent = budget
     ? budget.total_spent_cents + budget.pending_estimated_cents
@@ -440,8 +339,7 @@ export function ProductionOfficeRoom({
             className="mt-1 text-sm"
             style={{ color: "var(--rm-text-secondary)" }}
           >
-            Connect AI providers, route models by modality, monitor durable
-            jobs, and guard spend.
+            Choose who does each job, connect services, watch jobs and guard spend.
           </p>
         </div>
 
@@ -454,7 +352,7 @@ export function ProductionOfficeRoom({
         >
           {(
             [
-              { id: "providers", label: "Providers & Routing", icon: Cpu },
+              { id: "providers", label: "Crew & Services", icon: Cpu },
               {
                 id: "jobs",
                 label: `Jobs (${jobs.length})`,
@@ -519,374 +417,29 @@ export function ProductionOfficeRoom({
       {/* TAB 1: PROVIDERS & ROUTING */}
       {tab === "providers" && overview && (
         <div className="space-y-7">
-          {/* Provider Cards */}
-          <div className="grid gap-4 lg:grid-cols-3">
-            {overview.providers.map((provider) => {
-              const pid = provider.capabilities.provider_id;
-              const testRes = testResults[pid];
-              const isBusy = (busyProviders[pid] ?? 0) > 0;
-              return (
-                <div
-                  key={pid}
-                  data-testid={`provider-card-${pid}`}
-                  className="rm-card flex flex-col justify-between rounded-2xl p-5"
-                >
-                  <div className="space-y-4">
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <h2 className="text-sm font-semibold">
-                          {provider.capabilities.display_name}
-                        </h2>
-                        <p
-                          className="mt-1 text-xs"
-                          style={{ color: "var(--rm-text-secondary)" }}
-                        >
-                          {provider.capabilities.subtitle}
-                        </p>
-                      </div>
-                      <span
-                        data-testid={`provider-badge-${pid}`}
-                        className="shrink-0 rounded-full px-2.5 py-0.5 text-[11px] font-medium"
-                        style={{
-                          background:
-                            pid === "demo" || provider.secret.has_key
-                              ? "rgba(34, 197, 94, 0.14)"
-                              : "var(--rm-elevated)",
-                          color:
-                            pid === "demo" || provider.secret.has_key
-                              ? "var(--rm-success)"
-                              : "var(--rm-text-muted)",
-                        }}
-                      >
-                        {pid === "demo"
-                          ? "Offline $0"
-                          : provider.secret.has_key
-                            ? "Key Saved"
-                            : "No Key"}
-                      </span>
-                    </div>
-
-                    {/* Secret Key Controls */}
-                    {pid !== "demo" && (
-                      <div className="space-y-2">
-                        {provider.secret.has_key && (
-                          <div
-                            data-testid={`secret-status-${pid}`}
-                            className="flex items-center justify-between rounded-xl px-3 py-2 text-xs"
-                            style={{
-                              background: "var(--rm-elevated)",
-                              border: "1px solid var(--rm-hairline)",
-                            }}
-                          >
-                            <span className="flex items-center gap-1.5 font-mono">
-                              <ShieldCheck
-                                className="h-3.5 w-3.5"
-                                style={{ color: "var(--rm-success)" }}
-                              />
-                              {provider.secret.masked_preview}
-                            </span>
-                            <span
-                              className="text-[10px] uppercase"
-                              style={{ color: "var(--rm-text-muted)" }}
-                            >
-                              {provider.secret.source}
-                            </span>
-                          </div>
-                        )}
-                        <div className="flex gap-2">
-                          <input
-                            type="password"
-                            value={keyDrafts[pid] ?? ""}
-                            onChange={(e) =>
-                              setKeyDrafts((prev) => ({
-                                ...prev,
-                                [pid]: e.target.value,
-                              }))
-                            }
-                            placeholder={
-                              pid === "gemini"
-                                ? "Paste Gemini AI Studio key..."
-                                : "Optional Bearer API key..."
-                            }
-                            data-testid={`secret-input-${pid}`}
-                            className="min-w-0 flex-1 rounded-xl px-3 py-2 text-xs outline-none"
-                            style={{
-                              background: "var(--rm-elevated)",
-                              border: "1px solid var(--rm-hairline-strong)",
-                              color: "var(--rm-text)",
-                            }}
-                          />
-                          <button
-                            type="button"
-                            disabled={isBusy || !(keyDrafts[pid] ?? "").trim()}
-                            onClick={() => void handleSaveKey(pid)}
-                            data-testid={`save-secret-${pid}`}
-                            className="flex items-center gap-1 rounded-xl px-3 py-2 text-xs font-semibold disabled:opacity-40"
-                            style={{
-                              background: "var(--rm-accent)",
-                              color: "var(--rm-accent-ink)",
-                            }}
-                          >
-                            <KeyRound className="h-3.5 w-3.5" />
-                            Save
-                          </button>
-                          {provider.secret.has_key && (
-                            <button
-                              type="button"
-                              disabled={isBusy}
-                              onClick={() => void handleDeleteKey(pid)}
-                              data-testid={`delete-secret-${pid}`}
-                              title="Remove saved API key"
-                              className="rounded-xl px-2.5 py-2 text-xs"
-                              style={{
-                                background: "var(--rm-elevated)",
-                                border: "1px solid var(--rm-hairline)",
-                                color: "var(--rm-danger)",
-                              }}
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Configurable Base URL (OpenAI-compatible / Ollama / LM Studio) */}
-                    {provider.capabilities.configurable_base_url && (
-                      <div className="flex gap-2">
-                        <input
-                          type="url"
-                          value={urlDrafts[pid] ?? ""}
-                          onChange={(e) =>
-                            setUrlDrafts((prev) => ({
-                              ...prev,
-                              [pid]: e.target.value,
-                            }))
-                          }
-                          placeholder="http://127.0.0.1:11434/v1"
-                          data-testid={`baseurl-input-${pid}`}
-                          className="min-w-0 flex-1 rounded-xl px-3 py-2 font-mono text-[11px] outline-none"
-                          style={{
-                            background: "var(--rm-elevated)",
-                            border: "1px solid var(--rm-hairline-strong)",
-                            color: "var(--rm-text)",
-                          }}
-                        />
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => void handleSaveEndpoint(pid)}
-                          data-testid={`save-baseurl-${pid}`}
-                          className="rounded-xl px-3 py-2 text-xs font-medium"
-                          style={{
-                            background: "var(--rm-elevated)",
-                            border: "1px solid var(--rm-hairline-strong)",
-                            color: "var(--rm-text)",
-                          }}
-                        >
-                          Save URL
-                        </button>
-                      </div>
-                    )}
-
-                    {/* Test Result Banner */}
-                    {testRes && (
-                      <div
-                        data-testid={`test-result-${pid}`}
-                        className="rounded-xl px-3 py-2 text-xs"
-                        style={{
-                          background: testRes.ok
-                            ? "rgba(34, 197, 94, 0.1)"
-                            : "rgba(239, 68, 68, 0.1)",
-                          border: testRes.ok
-                            ? "1px solid rgba(34, 197, 94, 0.25)"
-                            : "1px solid rgba(239, 68, 68, 0.25)",
-                          color: testRes.ok
-                            ? "var(--rm-success)"
-                            : "var(--rm-danger)",
-                        }}
-                      >
-                        <div className="font-medium">{testRes.message}</div>
-                        {testRes.discovered_models.length > 0 && (
-                          <div className="mt-1.5 flex flex-wrap gap-1">
-                            {testRes.discovered_models.slice(0, 6).map((m) => (
-                              <span
-                                key={m.id}
-                                className="rounded-md px-1.5 py-0.5 font-mono text-[10px]"
-                                style={{
-                                  background: "var(--rm-surface)",
-                                  color: "var(--rm-text-secondary)",
-                                }}
-                              >
-                                {m.id}
-                              </span>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Card Footer Actions */}
-                  <div className="mt-4 flex gap-2 pt-3" style={{ borderTop: "1px solid var(--rm-hairline)" }}>
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      onClick={() => void handleTestProvider(provider)}
-                      data-testid={`test-provider-${pid}`}
-                      className="flex flex-1 items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-xs font-medium"
-                      style={{
-                        background: "var(--rm-elevated)",
-                        border: "1px solid var(--rm-hairline-strong)",
-                        color: "var(--rm-text)",
-                      }}
-                    >
-                      <RefreshCw
-                        className={`h-3.5 w-3.5 ${isBusy ? "animate-spin" : ""}`}
-                      />
-                      Test &amp; Discover
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      onClick={() => void handleApplyPreset(pid)}
-                      data-testid={`use-preset-${pid}`}
-                      className="rounded-xl px-3 py-2 text-xs font-medium"
-                      style={{
-                        background: "var(--rm-accent-soft)",
-                        color: "var(--rm-accent)",
-                      }}
-                    >
-                      Use Default
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
+          <div className="grid gap-8 lg:grid-cols-12">
+            <div className="lg:col-span-7">
+              <CallSheet
+                overview={overview}
+                mode="office"
+                busyTask={busyTask}
+                onRouteChange={(task, providerId, modelId) =>
+                  void handleUpdateRoute(task, providerId, modelId)
+                }
+              />
+            </div>
+            <aside className="lg:col-span-5">
+              <h2 className="mb-1 text-sm font-semibold">Services</h2>
+              <p className="mb-4 text-xs" style={{ color: "var(--rm-text-secondary)" }}>
+                Connect, check or remove the services your crew runs on.
+              </p>
+              <CrewPanel overview={overview} onChanged={() => loadAll()} hideDemo={false} />
+            </aside>
           </div>
 
-          {/* Modality Routing + Quick Generation Sandbox */}
           <div className="grid gap-6 lg:grid-cols-12">
-            {/* Modality Routing Table */}
-            <section className="rm-card rounded-2xl p-5 lg:col-span-7">
-              <div className="mb-4 flex items-center justify-between">
-                <div>
-                  <h2 className="text-sm font-semibold">
-                    Per-Modality Routing
-                  </h2>
-                  <p
-                    className="text-xs"
-                    style={{ color: "var(--rm-text-secondary)" }}
-                  >
-                    Mix and match providers — e.g. Gemini for scripts/images and
-                    Demo for free motion previews.
-                  </p>
-                </div>
-              </div>
-              <div className="space-y-2.5">
-                {overview.routes.map((route) => {
-                  const meta = MODALITY_LABELS[route.modality];
-                  const models = modelsForProvider(
-                    route.provider_id,
-                    route.modality,
-                  );
-                  return (
-                    <div
-                      key={route.modality}
-                      data-testid={`route-row-${route.modality}`}
-                      className="grid grid-cols-12 items-center gap-2 rounded-xl px-3 py-2.5"
-                      style={{
-                        background: "var(--rm-elevated)",
-                        border: "1px solid var(--rm-hairline)",
-                      }}
-                    >
-                      <div className="col-span-4">
-                        <div className="text-xs font-medium">{meta.label}</div>
-                        <div
-                          className="truncate text-[11px]"
-                          style={{ color: "var(--rm-text-muted)" }}
-                        >
-                          {meta.hint}
-                        </div>
-                      </div>
-                      <div className="col-span-4">
-                        <select
-                          aria-label={`${meta.label} provider`}
-                          data-testid={`route-provider-${route.modality}`}
-                          value={route.provider_id}
-                          onChange={(e) => {
-                            const nextProv = e.target.value;
-                            const firstModel =
-                              modelsForProvider(nextProv, route.modality)[0]
-                                ?.id ?? "";
-                            void handleUpdateRoute(
-                              route.modality,
-                              nextProv,
-                              firstModel,
-                            );
-                          }}
-                          className="w-full rounded-lg px-2.5 py-1.5 text-xs outline-none"
-                          style={{
-                            background: "var(--rm-surface)",
-                            border: "1px solid var(--rm-hairline-strong)",
-                            color: "var(--rm-text)",
-                          }}
-                        >
-                          {overview.providers
-                            .filter((p) =>
-                              p.capabilities.supported_modalities.includes(
-                                route.modality,
-                              ),
-                            )
-                            .map((p) => (
-                              <option
-                                key={p.capabilities.provider_id}
-                                value={p.capabilities.provider_id}
-                              >
-                                {p.capabilities.display_name}
-                              </option>
-                            ))}
-                        </select>
-                      </div>
-                      <div className="col-span-4">
-                        <select
-                          aria-label={`${meta.label} model`}
-                          data-testid={`route-model-${route.modality}`}
-                          value={route.model_id}
-                          onChange={(e) =>
-                            void handleUpdateRoute(
-                              route.modality,
-                              route.provider_id,
-                              e.target.value,
-                            )
-                          }
-                          className="w-full rounded-lg px-2.5 py-1.5 font-mono text-[11px] outline-none"
-                          style={{
-                            background: "var(--rm-surface)",
-                            border: "1px solid var(--rm-hairline-strong)",
-                            color: "var(--rm-text)",
-                          }}
-                        >
-                          {models.map((m) => (
-                            <option key={m.id} value={m.id}>
-                              {m.id}
-                            </option>
-                          ))}
-                          {!models.some((m) => m.id === route.model_id) && (
-                            <option value={route.model_id}>
-                              {route.model_id}
-                            </option>
-                          )}
-                        </select>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </section>
-
             {/* Quick Generation Sandbox */}
-            <section className="rm-card flex flex-col justify-between rounded-2xl p-5 lg:col-span-5">
+            <section className="rm-card flex flex-col justify-between rounded-2xl p-5 lg:col-span-12">
               <div className="space-y-4">
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-2">
@@ -915,7 +468,7 @@ export function ProductionOfficeRoom({
                 </div>
 
                 <div className="flex flex-wrap gap-1.5">
-                  {(["image", "text", "video", "speech"] as const).map((m) => (
+                  {(["image", "text", "video", "speech", "sfx"] as const).map((m) => (
                     <button
                       key={m}
                       type="button"
@@ -1018,7 +571,7 @@ export function ProductionOfficeRoom({
                     <div className="mb-2 flex items-center justify-between text-[11px]">
                       <span className="font-mono">{lastResult.job.model_id}</span>
                       <span
-                        className="font-medium uppercase"
+                        className="font-medium"
                         style={{
                           color:
                             lastResult.job.status === "completed"
@@ -1073,16 +626,25 @@ export function ProductionOfficeRoom({
 
       {/* TAB 2: DURABLE JOBS QUEUE */}
       {tab === "jobs" && (
+        <RenderQueue
+          ref={queueHeadingRef}
+          active={renders.active}
+          overview={overview}
+          onChanged={refreshJobs}
+        />
+      )}
+
+      {tab === "jobs" && (
         <section className="rm-card rounded-2xl p-5">
           <div className="mb-4 flex items-center justify-between">
             <div>
-              <h2 className="text-sm font-semibold">Durable Job History</h2>
+              <h2 className="text-sm font-semibold">History</h2>
               <p
                 className="text-xs"
                 style={{ color: "var(--rm-text-secondary)" }}
               >
-                Persisted in SQLite — interrupted runs automatically reconcile
-                on restart so you can retry cleanly.
+                Every finished generation, the model that made it and what it
+                cost. Failed or cancelled runs can be retried.
               </p>
             </div>
             <button
@@ -1100,7 +662,7 @@ export function ProductionOfficeRoom({
             </button>
           </div>
 
-          {jobs.length === 0 ? (
+          {historyJobs.length === 0 ? (
             <div
               className="rounded-xl p-8 text-center text-sm"
               style={{
@@ -1108,12 +670,12 @@ export function ProductionOfficeRoom({
                 color: "var(--rm-text-muted)",
               }}
             >
-              No generation jobs yet. Run a quick test in Providers &amp;
-              Routing or generate an asset in the Library.
+              Nothing has finished yet. Run a quick test in Crew &amp;
+              Services or generate an asset in the Library.
             </div>
           ) : (
             <div className="space-y-2.5" data-testid="jobs-list">
-              {jobs.map((job) => (
+              {historyJobs.map((job) => (
                 <div
                   key={job.id}
                   data-testid="job-row"
@@ -1126,7 +688,7 @@ export function ProductionOfficeRoom({
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <span
-                        className="rounded-md px-2 py-0.5 text-[10px] font-semibold uppercase"
+                        className="rounded-md px-2 py-0.5 text-[11px] font-semibold"
                         style={{
                           background:
                             job.status === "completed"
@@ -1142,10 +704,10 @@ export function ProductionOfficeRoom({
                                 : "var(--rm-accent)",
                         }}
                       >
-                        {job.status}
+                        {STATUS_LABEL[job.status]}
                       </span>
-                      <span className="text-xs font-semibold uppercase">
-                        {job.modality}
+                      <span className="text-xs font-semibold">
+                        {job.task ? TASK_ONE[job.task] : job.modality}
                       </span>
                       <span
                         className="font-mono text-[11px]"
@@ -1160,6 +722,7 @@ export function ProductionOfficeRoom({
                         {formatUsd(
                           job.actual_cost_cents ?? job.estimated_cost_cents,
                         )}
+                        {job.cost_unknown ? " (provider may have charged; amount unknown)" : ""}
                       </span>
                     </div>
                     <p
@@ -1173,7 +736,7 @@ export function ProductionOfficeRoom({
                         className="mt-1 text-xs"
                         style={{ color: "var(--rm-danger)" }}
                       >
-                        {job.error_message}
+                        {failureDirection(job.failure_kind) ?? plainMessage(job.error_message)}
                       </p>
                     )}
                   </div>

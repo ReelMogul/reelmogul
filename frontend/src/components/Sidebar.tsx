@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import type { PingInfo, ProductionGuide, Project } from "../api/types";
 import { ROOM_SECTIONS, ROOMS, type RoomId } from "../lib/rooms";
+import { RenderingIndicator } from "./RenderingIndicator";
 
 interface SidebarProps {
   activeRoom: RoomId;
@@ -26,9 +27,12 @@ interface SidebarProps {
   onSelectProject: (id: string) => void;
   theme: "dark" | "light";
   onToggleTheme: () => void;
-  onOpenWelcome: () => void;
+  onOpenConnect: () => void;
   ping: PingInfo | null;
   guide: ProductionGuide | null;
+  activeRenderCount: number;
+  activeRenderCostCents: number;
+  onOpenRenderQueue: () => void;
 }
 
 const ROOM_ICONS: Record<RoomId, typeof Home> = {
@@ -50,9 +54,12 @@ export function Sidebar({
   onSelectProject,
   theme,
   onToggleTheme,
-  onOpenWelcome,
+  onOpenConnect,
   ping,
   guide,
+  activeRenderCount,
+  activeRenderCostCents,
+  onOpenRenderQueue,
 }: SidebarProps) {
   const roomStatusDot = (roomId: RoomId): "complete" | "current" | null => {
     if (!guide) return null;
@@ -119,6 +126,12 @@ export function Sidebar({
           {ping?.status ?? "connecting"}
         </span>
       </div>
+
+      <RenderingIndicator
+        count={activeRenderCount}
+        costCents={activeRenderCostCents}
+        onOpen={onOpenRenderQueue}
+      />
 
       {/* Active Project selector */}
       <div
@@ -259,18 +272,18 @@ export function Sidebar({
           </button>
           <button
             type="button"
-            data-testid="open-welcome-btn"
-            onClick={onOpenWelcome}
+            data-testid="open-connect-btn"
+            onClick={onOpenConnect}
             className="flex items-center justify-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium"
             style={{
               background: "var(--rm-elevated)",
               border: "1px solid var(--rm-hairline)",
               color: "var(--rm-text-secondary)",
             }}
-            title="Studio Setup & AI Mode"
+            title="Connect AI services"
           >
             <Sparkles className="h-3.5 w-3.5" />
-            Setup
+            Services
           </button>
         </div>
         {ping && (

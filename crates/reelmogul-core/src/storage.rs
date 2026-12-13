@@ -18,7 +18,7 @@ use crate::project::{MediaAsset, PingInfo, Project, StudioSettings};
 /// Environment variable overriding the studio storage root directory.
 pub const DATA_DIR_ENV: &str = "REELMOGUL_DATA_DIR";
 
-const SCHEMA_VERSION: i32 = 6;
+const SCHEMA_VERSION: i32 = 7;
 
 /// Thread-safe native studio metadata store backed by SQLite (WAL + FULL sync)
 /// and a SHA-256 content-addressable blob store.
@@ -26,6 +26,19 @@ pub struct StudioStore {
     pub(crate) data_dir: PathBuf,
     pub(crate) cas: CasStore,
     pub(crate) conn: Mutex<Connection>,
+    /// Lets the offline demo provider count as connected (and pass the
+    /// onboarding gate). Seeded from `REELMOGUL_DEMO_PROVIDERS=1`; tests set
+    /// it directly. Never settable through the API.
+    pub(crate) demo_providers: std::sync::atomic::AtomicBool,
+    /// Per-provider base URL overrides (tests point adapters at mock servers).
+    pub(crate) base_url_overrides: Mutex<std::collections::BTreeMap<String, String>>,
+    /// How long a foreground request waits on remote work, in ms.
+    pub(crate) foreground_wait_ms: std::sync::atomic::AtomicU64,
+    /// Remote jobs currently being polled by this process.
+    pub(crate) active_polls: Mutex<std::collections::HashSet<String>>,
+    /// Opt-in replay cache for identical generation requests (film test
+    /// loop only; never enabled by the app).
+    pub(crate) generation_cache: Mutex<Option<PathBuf>>,
 }
 
 /// Maximum decoded size accepted by base64 media upload (48 MiB).
@@ -75,15 +88,20 @@ impl StudioStore {
 
         migrate(&mut conn)?;
 
-        // Crash-recovery reconciliation: any generation job left in 'running'
-        // or 'queued' status from a previous terminated process becomes failed & retryable.
+        // Crash-recovery reconciliation. Jobs the provider already accepted
+        // (remote_json set) stay 'running' and are resumed by
+        // `StudioStore::resume_remote_jobs`. Jobs interrupted before the
+        // provider confirmed are failed and retryable; if they were paid the
+        // provider may still have charged, so their cost is marked unknown
+        // rather than blindly resubmitted.
         let reconciled_at = unix_millis().to_string();
         conn.execute(
             "UPDATE generation_jobs
              SET status = 'failed',
-                 error_message = 'Interrupted by studio restart — click Retry to run again',
+                 error_message = 'Interrupted by studio restart before the provider confirmed — click Retry to run again',
+                 cost_unknown = CASE WHEN estimated_cost_cents > 0 THEN 1 ELSE 0 END,
                  completed_at_ms = ?1
-             WHERE status IN ('queued', 'running')",
+             WHERE status IN ('queued', 'running') AND remote_json IS NULL",
             params![reconciled_at],
         )?;
 
@@ -91,6 +109,15 @@ impl StudioStore {
             data_dir,
             cas,
             conn: Mutex::new(conn),
+            demo_providers: std::sync::atomic::AtomicBool::new(
+                crate::generation::demo_providers_enabled(),
+            ),
+            base_url_overrides: Mutex::new(std::collections::BTreeMap::new()),
+            foreground_wait_ms: std::sync::atomic::AtomicU64::new(
+                crate::generation::DEFAULT_FOREGROUND_WAIT_MS,
+            ),
+            active_polls: Mutex::new(std::collections::HashSet::new()),
+            generation_cache: Mutex::new(None),
         })
     }
 
@@ -181,7 +208,7 @@ impl StudioStore {
             let (k, v) = row?;
             match k.as_str() {
                 "theme" if v == "dark" || v == "light" => settings.theme = v,
-                "ai_mode" if matches!(v.as_str(), "demo" | "gemini" | "openai_compat" | "none") => {
+                "ai_mode" if is_known_ai_mode(&v) => {
                     settings.ai_mode = v;
                 }
                 "onboarding_completed" => settings.onboarding_completed = v == "true",
@@ -199,10 +226,15 @@ impl StudioStore {
                 next.theme
             )));
         }
-        if !matches!(
-            next.ai_mode.as_str(),
-            "demo" | "gemini" | "openai_compat" | "none"
-        ) {
+        // Setup completion is owned by complete_onboarding: a settings save
+        // can neither finish setup nor (from a stale UI) un-finish it.
+        let stored_onboarding = self.get_settings()?.onboarding_completed;
+        if next.onboarding_completed && !stored_onboarding {
+            return Err(CoreError::InvalidInput(
+                "First-run setup finishes only after writing and images are proven working (complete_onboarding).".to_string(),
+            ));
+        }
+        if !is_known_ai_mode(&next.ai_mode) {
             return Err(CoreError::InvalidInput(format!(
                 "unsupported ai_mode: {}",
                 next.ai_mode
@@ -214,14 +246,6 @@ impl StudioStore {
         for (k, v) in [
             ("theme", next.theme.as_str()),
             ("ai_mode", next.ai_mode.as_str()),
-            (
-                "onboarding_completed",
-                if next.onboarding_completed {
-                    "true"
-                } else {
-                    "false"
-                },
-            ),
         ] {
             tx.execute(
                 "INSERT INTO studio_settings (key, value) VALUES (?1, ?2)
@@ -230,7 +254,10 @@ impl StudioStore {
             )?;
         }
         tx.commit()?;
-        Ok(next)
+        Ok(StudioSettings {
+            onboarding_completed: stored_onboarding,
+            ..next
+        })
     }
 
     /// Creates and persists a new project with a validated non-empty name.
@@ -899,8 +926,118 @@ fn migrate(conn: &mut Connection) -> Result<(), CoreError> {
         )?;
     }
 
+    if current < 7 {
+        // v7: category-based AI services (docs/ai-services.md).
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS task_routes (
+                 task TEXT PRIMARY KEY,
+                 provider_id TEXT NOT NULL,
+                 model_id TEXT NOT NULL,
+                 updated_at_ms TEXT NOT NULL DEFAULT ''
+             );
+
+             -- Live-discovered model specs per provider (refreshed on verify).
+             CREATE TABLE IF NOT EXISTS provider_models (
+                 provider_id TEXT NOT NULL,
+                 model_id TEXT NOT NULL,
+                 spec_json TEXT NOT NULL,
+                 refreshed_at_ms TEXT NOT NULL,
+                 PRIMARY KEY (provider_id, model_id)
+             );
+
+             -- Last verification outcome per provider (connection state for the UI).
+             CREATE TABLE IF NOT EXISTS provider_checks (
+                 provider_id TEXT PRIMARY KEY,
+                 ok INTEGER NOT NULL,
+                 message TEXT NOT NULL,
+                 failure_kind TEXT,
+                 checked_at_ms TEXT NOT NULL
+             );
+
+             -- Proof that a gate task really generated (first-run setup).
+             CREATE TABLE IF NOT EXISTS onboarding_probes (
+                 task TEXT PRIMARY KEY,
+                 provider_id TEXT NOT NULL,
+                 model_id TEXT NOT NULL,
+                 job_id TEXT REFERENCES generation_jobs(id) ON DELETE SET NULL,
+                 ok INTEGER NOT NULL,
+                 message TEXT NOT NULL DEFAULT '',
+                 at_ms TEXT NOT NULL
+             );
+
+             ALTER TABLE generation_jobs ADD COLUMN task TEXT NOT NULL DEFAULT '';
+             ALTER TABLE generation_jobs ADD COLUMN remote_json TEXT;
+             ALTER TABLE generation_jobs ADD COLUMN progress REAL;
+             ALTER TABLE generation_jobs ADD COLUMN cost_unknown INTEGER NOT NULL DEFAULT 0;
+
+             ALTER TABLE shots ADD COLUMN sync_strategy TEXT NOT NULL DEFAULT 'auto';
+
+             ALTER TABLE takes ADD COLUMN has_audio INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE takes ADD COLUMN audio_role TEXT NOT NULL DEFAULT 'none';
+             ALTER TABLE takes ADD COLUMN use_take_audio INTEGER NOT NULL DEFAULT 1;
+
+             -- Voice casting: a Voice element maps to one voice per provider;
+             -- a Character element is cast with one Voice element.
+             CREATE TABLE IF NOT EXISTS voice_castings (
+                 voice_element_id TEXT NOT NULL REFERENCES library_elements(id) ON DELETE CASCADE,
+                 provider_id TEXT NOT NULL,
+                 voice_id TEXT NOT NULL,
+                 PRIMARY KEY (voice_element_id, provider_id)
+             );
+             CREATE TABLE IF NOT EXISTS character_voices (
+                 character_element_id TEXT PRIMARY KEY REFERENCES library_elements(id) ON DELETE CASCADE,
+                 voice_element_id TEXT NOT NULL REFERENCES library_elements(id) ON DELETE CASCADE
+             );
+
+             -- Provider id rename: gemini -> google (keychain keys keep GEMINI_API_KEY).
+             UPDATE OR IGNORE provider_configs SET provider_id = 'google' WHERE provider_id = 'gemini';
+             DELETE FROM provider_configs WHERE provider_id = 'gemini';
+             UPDATE generation_jobs SET provider_id = 'google' WHERE provider_id = 'gemini';
+
+             -- Carry modality routes over to production tasks.
+             INSERT OR IGNORE INTO task_routes (task, provider_id, model_id, updated_at_ms)
+                 SELECT t.task, CASE r.provider_id WHEN 'gemini' THEN 'google' ELSE r.provider_id END,
+                        r.model_id, r.updated_at_ms
+                 FROM modality_routes r
+                 JOIN (SELECT 'text' AS modality, 'screenplay' AS task
+                       UNION ALL SELECT 'text', 'director_notes'
+                       UNION ALL SELECT 'image', 'design_reference'
+                       UNION ALL SELECT 'image', 'storyboard_still'
+                       UNION ALL SELECT 'video', 'shot_take'
+                       UNION ALL SELECT 'speech', 'dialogue'
+                       UNION ALL SELECT 'music', 'score'
+                       UNION ALL SELECT 'sfx', 'sound') t ON t.modality = r.modality;
+
+             UPDATE studio_settings SET value = 'google' WHERE key = 'ai_mode' AND value = 'gemini';
+             -- First-run setup is now gated on proven text + image generation;
+             -- studios set up before v7 go through it once.
+             UPDATE studio_settings SET value = 'false' WHERE key = 'onboarding_completed';
+
+             PRAGMA user_version = 7;",
+        )?;
+    }
+
     tx.commit()?;
     Ok(())
+}
+
+/// First-run path the user chose: `cloud` (future ReelMogul Cloud), `keys`
+/// (own API keys), `local` (Ollama / local servers), `mixed`, or the legacy
+/// values kept for older studios (`demo`, `none`, `gemini`, `google`,
+/// `openai_compat`).
+fn is_known_ai_mode(v: &str) -> bool {
+    matches!(
+        v,
+        "cloud"
+            | "keys"
+            | "local"
+            | "mixed"
+            | "demo"
+            | "none"
+            | "gemini"
+            | "google"
+            | "openai_compat"
+    )
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
@@ -961,6 +1098,7 @@ mod tests {
     fn ping_reports_empty_store() {
         let dir = TempDir::new().expect("temp dir");
         let store = StudioStore::open_in_dir(dir.path()).expect("open store");
+        store.set_demo_providers(true);
         let info = store.ping().expect("ping");
 
         assert_eq!(info.status, "ok");
@@ -976,6 +1114,7 @@ mod tests {
 
         let created = {
             let store = StudioStore::open_in_dir(dir.path()).expect("open store");
+            store.set_demo_providers(true);
             let p1 = store
                 .create_project_with_description("  Frontier Station  ", "70s orbital mystery")
                 .expect("create p1");
@@ -987,6 +1126,7 @@ mod tests {
         };
 
         let reopened = StudioStore::open_in_dir(dir.path()).expect("reopen store");
+        reopened.set_demo_providers(true);
         let listed = reopened.list_projects().expect("list");
         assert_eq!(listed, created);
 
@@ -998,20 +1138,29 @@ mod tests {
     fn settings_persist_and_validate() {
         let dir = TempDir::new().expect("temp dir");
         let store = StudioStore::open_in_dir(dir.path()).expect("open store");
+        store.set_demo_providers(true);
         let defaults = store.get_settings().expect("defaults");
         assert_eq!(defaults.theme, "dark");
         assert!(!defaults.onboarding_completed);
 
+        // Finishing setup is gated (complete_onboarding), never a plain settings write.
+        let refused = store.update_settings(StudioSettings {
+            theme: "light".to_string(),
+            ai_mode: "keys".to_string(),
+            onboarding_completed: true,
+        });
+        assert!(refused.is_err());
         let updated = store
             .update_settings(StudioSettings {
                 theme: "light".to_string(),
                 ai_mode: "gemini".to_string(),
-                onboarding_completed: true,
+                onboarding_completed: false,
             })
             .expect("update settings");
         assert_eq!(updated.theme, "light");
 
         let reopened = StudioStore::open_in_dir(dir.path()).expect("reopen");
+        reopened.set_demo_providers(true);
         assert_eq!(reopened.get_settings().expect("reload"), updated);
 
         assert!(
@@ -1028,6 +1177,7 @@ mod tests {
     fn imports_demo_video_into_cas_with_thumbnail_and_resolves_blob() {
         let dir = TempDir::new().expect("temp dir");
         let store = StudioStore::open_in_dir(dir.path()).expect("open store");
+        store.set_demo_providers(true);
         let proj = store.create_project("Orbital").expect("project");
 
         let asset = store
@@ -1064,6 +1214,7 @@ mod tests {
             .expect("seed v1");
         }
         let store = StudioStore::open_in_dir(dir.path()).expect("migrate v1->v2");
+        store.set_demo_providers(true);
         let projects = store.list_projects().expect("list");
         assert_eq!(projects.len(), 1);
         assert_eq!(projects[0].name, "Legacy Film");
@@ -1074,6 +1225,7 @@ mod tests {
     fn rejects_blank_project_name() {
         let dir = TempDir::new().expect("temp dir");
         let store = StudioStore::open_in_dir(dir.path()).expect("open store");
+        store.set_demo_providers(true);
         let err = store
             .create_project("   ")
             .expect_err("blank name should fail");
@@ -1105,6 +1257,7 @@ mod tests {
     fn enables_wal_and_full_sync() {
         let dir = TempDir::new().expect("temp dir");
         let store = StudioStore::open_in_dir(dir.path()).expect("open store");
+        store.set_demo_providers(true);
         let conn = store.conn.lock().expect("lock");
         let journal: String = conn
             .pragma_query_value(None, "journal_mode", |row| row.get(0))

@@ -23,6 +23,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { VoiceCastingPanel } from "../components/VoiceCasting";
 import { api } from "../api/client";
 import type {
   Collection,
@@ -1522,6 +1523,7 @@ export function LibraryRoom({
                         : "Save Changes"}
                     </button>
                   </div>
+                  <VoiceCastingPanel element={selectedElement} elements={elements} />
                 </div>
               </div>
             ) : (

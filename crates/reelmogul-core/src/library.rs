@@ -223,7 +223,208 @@ pub struct UpdateElementRequest {
     pub prompt_notes: String,
 }
 
+/// Voice resolved for a speaker: casting description (used to direct
+/// joint-AV video models and TTS style) and the provider voice id, if cast.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CastVoice {
+    pub description: String,
+    pub voice_id: Option<String>,
+}
+
+/// One character's voice casting, for the Library UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct VoiceCasting {
+    pub voice_element_id: String,
+    /// provider_id -> provider voice id.
+    pub provider_voices: Vec<ProviderVoice>,
+    /// Characters cast with this voice.
+    pub character_element_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct ProviderVoice {
+    pub provider_id: String,
+    pub voice_id: String,
+}
+
 impl StudioStore {
+    /// Casts a Character element with a Voice element (or clears it with `None`).
+    pub fn cast_character_voice(
+        &self,
+        character_element_id: &str,
+        voice_element_id: Option<&str>,
+    ) -> Result<(), CoreError> {
+        let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let kind_of = |id: &str| -> Result<String, CoreError> {
+            conn.query_row(
+                "SELECT kind FROM library_elements WHERE id = ?1",
+                params![id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .ok_or_else(|| CoreError::NotFound(format!("library element {id}")))
+        };
+        if kind_of(character_element_id)? != "character" {
+            return Err(CoreError::InvalidInput(
+                "only characters can be cast with a voice".into(),
+            ));
+        }
+        match voice_element_id {
+            Some(v) => {
+                if kind_of(v)? != "voice" {
+                    return Err(CoreError::InvalidInput("cast a Voice element".into()));
+                }
+                conn.execute(
+                    "INSERT INTO character_voices (character_element_id, voice_element_id) VALUES (?1, ?2)
+                     ON CONFLICT(character_element_id) DO UPDATE SET voice_element_id = excluded.voice_element_id",
+                    params![character_element_id, v],
+                )?;
+            }
+            None => {
+                conn.execute(
+                    "DELETE FROM character_voices WHERE character_element_id = ?1",
+                    params![character_element_id],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Sets (or clears with an empty id) the provider voice a Voice element uses.
+    pub fn set_voice_casting(
+        &self,
+        voice_element_id: &str,
+        provider_id: &str,
+        voice_id: &str,
+    ) -> Result<VoiceCasting, CoreError> {
+        let provider_id = crate::ai::canonical_provider_id(provider_id)?;
+        {
+            let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+            let kind: String = conn
+                .query_row(
+                    "SELECT kind FROM library_elements WHERE id = ?1",
+                    params![voice_element_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    CoreError::NotFound(format!("library element {voice_element_id}"))
+                })?;
+            if kind != "voice" {
+                return Err(CoreError::InvalidInput(
+                    "voice casting applies to Voice elements".into(),
+                ));
+            }
+            let v = voice_id.trim();
+            if v.is_empty() {
+                conn.execute(
+                    "DELETE FROM voice_castings WHERE voice_element_id = ?1 AND provider_id = ?2",
+                    params![voice_element_id, provider_id],
+                )?;
+            } else {
+                if v.len() > 128 || v.chars().any(char::is_control) {
+                    return Err(CoreError::InvalidInput("invalid voice id".into()));
+                }
+                conn.execute(
+                    "INSERT INTO voice_castings (voice_element_id, provider_id, voice_id) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(voice_element_id, provider_id) DO UPDATE SET voice_id = excluded.voice_id",
+                    params![voice_element_id, provider_id, v],
+                )?;
+            }
+        }
+        self.get_voice_casting(voice_element_id)
+    }
+
+    /// Reads a Voice element's casting.
+    pub fn get_voice_casting(&self, voice_element_id: &str) -> Result<VoiceCasting, CoreError> {
+        let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT provider_id, voice_id FROM voice_castings WHERE voice_element_id = ?1 ORDER BY provider_id",
+        )?;
+        let provider_voices = stmt
+            .query_map(params![voice_element_id], |r| {
+                Ok(ProviderVoice {
+                    provider_id: r.get(0)?,
+                    voice_id: r.get(1)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut stmt = conn.prepare(
+            "SELECT character_element_id FROM character_voices WHERE voice_element_id = ?1",
+        )?;
+        let character_element_ids = stmt
+            .query_map(params![voice_element_id], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(VoiceCasting {
+            voice_element_id: voice_element_id.to_string(),
+            provider_voices,
+            character_element_ids,
+        })
+    }
+
+    /// Voice for a screenplay speaker in a project: finds the Character
+    /// element by name (ignoring extensions like "(V.O.)"), follows its cast
+    /// Voice element, and returns the voice description plus the voice id
+    /// for `provider_id` when cast. Unknown speakers get an empty voice.
+    pub fn cast_voice_for(
+        &self,
+        project_id: &str,
+        speaker: &str,
+        provider_id: Option<&str>,
+    ) -> Result<CastVoice, CoreError> {
+        let name = speaker
+            .split('(')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        if name.is_empty() {
+            return Ok(CastVoice::default());
+        }
+        let elements = self.list_library_elements(Some(project_id), true, None)?;
+        let Some(character) = elements
+            .iter()
+            .find(|e| e.kind == ElementKind::Character && e.name.trim().to_lowercase() == name)
+        else {
+            return Ok(CastVoice::default());
+        };
+        let voice_elem_id: Option<String> = {
+            let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+            conn.query_row(
+                "SELECT voice_element_id FROM character_voices WHERE character_element_id = ?1",
+                params![character.id],
+                |r| r.get(0),
+            )
+            .optional()?
+        };
+        let Some(voice_elem_id) = voice_elem_id else {
+            return Ok(CastVoice::default());
+        };
+        let voice_elem = elements.iter().find(|e| e.id == voice_elem_id);
+        let description = voice_elem
+            .map(|v| {
+                if v.prompt_notes.trim().is_empty() {
+                    v.description.trim().to_string()
+                } else {
+                    v.prompt_notes.trim().to_string()
+                }
+            })
+            .unwrap_or_default();
+        let voice_id = match provider_id {
+            Some(p) => self
+                .get_voice_casting(&voice_elem_id)?
+                .provider_voices
+                .into_iter()
+                .find(|pv| pv.provider_id == p)
+                .map(|pv| pv.voice_id),
+            None => None,
+        };
+        Ok(CastVoice {
+            description,
+            voice_id,
+        })
+    }
+
     /// Creates a new Global (`project_id: None`) or Project-scoped Library element at `v1 (draft)`.
     pub fn create_library_element(
         &self,
@@ -1435,6 +1636,7 @@ mod tests {
     fn immutable_lock_and_smart_link_auto_pin_preserve_v1_on_v2_edit() {
         let dir = TempDir::new().expect("temp dir");
         let store = StudioStore::open_in_dir(dir.path()).expect("open store");
+        store.set_demo_providers(true);
         let proj = store.create_project("Frontier Station").expect("project");
 
         // 1. Day-0 Global media upload (no project needed)

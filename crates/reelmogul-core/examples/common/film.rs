@@ -1,0 +1,438 @@
+// Copyright 2026 Bloq Inc.
+// SPDX-License-Identifier: GPL-3.0-only
+
+//! Shared by the live-proof and film-loop examples: the "Harbor Light" test
+//! film recipe and a small run report. Included with `#[path]`.
+
+#![allow(dead_code)]
+
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use reelmogul_core::ai::{self, ProductionTask};
+use reelmogul_core::{
+    CreateElementRequest, CreateVideoRequest, ElementKind, ElementLifecycle, GenerationJobResult,
+    JobExtras, JobStatus, SecretStore, StudioStore, SubmitJobRequest,
+};
+
+#[derive(Default)]
+pub struct Report {
+    pub rows: Vec<String>,
+    pub spent_cents: u32,
+    pub failures: u32,
+}
+
+impl Report {
+    #[allow(clippy::too_many_arguments)] // one row of the report table
+    pub fn record(
+        &mut self,
+        provider: &str,
+        what: &str,
+        model: &str,
+        outcome: &str,
+        cents: u32,
+        secs: f32,
+        note: &str,
+    ) {
+        self.spent_cents += cents;
+        if !outcome.starts_with("ok") {
+            self.failures += 1;
+        }
+        let line = format!(
+            "| {provider} | {what} | {model} | {outcome} | ${:.2} | {secs:.1}s | {note} |",
+            f64::from(cents) / 100.0
+        );
+        println!("{line}");
+        self.rows.push(line);
+    }
+}
+
+pub fn job_outcome(r: &GenerationJobResult) -> (String, u32, String) {
+    let j = &r.job;
+    let cents = j.actual_cost_cents.unwrap_or(0);
+    match j.status {
+        JobStatus::Completed => {
+            let note = if j.cost_unknown {
+                "charge not reported"
+            } else {
+                ""
+            };
+            ("ok".into(), cents, note.into())
+        }
+        JobStatus::Running => (
+            "still running at provider".into(),
+            j.estimated_cost_cents,
+            String::new(),
+        ),
+        _ => (
+            "FAILED".into(),
+            cents,
+            j.error_message
+                .clone()
+                .unwrap_or_default()
+                .replace('|', "/")
+                .chars()
+                .take(160)
+                .collect(),
+        ),
+    }
+}
+
+/// Copies a job's output into the proof folder so it can be inspected.
+pub fn save_output(store: &StudioStore, r: &GenerationJobResult, dir: &Path, stem: &str) -> String {
+    if let Some(a) = &r.output_asset
+        && let Ok(src) = store.cas().blob_path(&a.blob_sha256)
+    {
+        let ext = Path::new(&a.filename)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("bin");
+        let dst = dir.join(format!("{stem}.{ext}"));
+        if std::fs::copy(&src, &dst).is_ok() {
+            return dst
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+        }
+    }
+    if let Some(t) = &r.job.output_text {
+        let dst = dir.join(format!("{stem}.txt"));
+        let _ = std::fs::write(&dst, t);
+        return dst
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+    }
+    String::new()
+}
+
+pub async fn run(
+    store: &StudioStore,
+    secrets: &SecretStore,
+    req: SubmitJobRequest,
+    extras: JobExtras,
+) -> (Result<GenerationJobResult, String>, f32) {
+    let t = Instant::now();
+    let res = store
+        .run_job_with(secrets, req, extras)
+        .await
+        .map_err(|e| e.to_string());
+    (res, t.elapsed().as_secs_f32())
+}
+
+/// Makes the test film. With `fixed_script`, the screenplay is used as given
+/// instead of drafted, so loop iterations compare the same story.
+pub async fn film(
+    store: &StudioStore,
+    secrets: &SecretStore,
+    outputs: &Path,
+    report: &mut Report,
+    fixed_script: Option<&str>,
+) -> Result<(PathBuf, String), String> {
+    let e = |x: reelmogul_core::CoreError| x.to_string();
+    let proj = store
+        .create_project_with_description(
+            "Harbor Light",
+            "A night-shift radar operator and a retired captain realize the lighthouse beam is answering a ship lost decades ago.",
+        )
+        .map_err(e)?;
+
+    // Cast, location and voices, each with generated reference art, locked.
+    let cast = [
+        (
+            ElementKind::Character,
+            "MARA",
+            "radar operator in her 40s, yellow raincoat, cropped grey hair, steady eyes",
+        ),
+        (
+            ElementKind::Character,
+            "JONAS",
+            "retired sea captain in his 70s, navy wool coat, white beard, weathered hands",
+        ),
+        (
+            ElementKind::Location,
+            "HARBOR OFFICE",
+            "cramped harbor control room at night, green radar screens, rain-streaked windows",
+        ),
+    ];
+    let mut ids = Vec::new();
+    for (kind, name, desc) in cast {
+        let el = store
+            .create_library_element(CreateElementRequest {
+                project_id: Some(proj.id.clone()),
+                kind,
+                name: name.into(),
+                description: desc.into(),
+                prompt_notes: desc.into(),
+                initial_asset_ids: Vec::new(),
+            })
+            .map_err(e)?;
+        let what = if kind == ElementKind::Location {
+            "Location reference"
+        } else {
+            "Character reference sheet"
+        };
+        let mut req = SubmitJobRequest::new(
+            ProductionTask::DesignReference,
+            format!("{what}: {name}, {desc}. Cinematic, natural light, no text."),
+        );
+        req.project_id = Some(proj.id.clone());
+        req.confirm_paid = true;
+        let (res, secs) = run(store, secrets, req, JobExtras::default()).await;
+        let r = res?;
+        let (outcome, cents, note) = job_outcome(&r);
+        report.record(
+            &r.job.provider_id,
+            &format!("reference {name}"),
+            &r.job.model_id,
+            &outcome,
+            cents,
+            secs,
+            &note,
+        );
+        if let Some(a) = &r.output_asset {
+            store
+                .add_element_asset(&el.id, &a.id, "front", true)
+                .map_err(e)?;
+            save_output(
+                store,
+                &r,
+                outputs,
+                &format!("film-ref-{}", name.to_lowercase().replace(' ', "-")),
+            );
+        }
+        store
+            .set_element_lifecycle(&el.id, ElementLifecycle::Locked)
+            .map_err(e)?;
+        ids.push((name, el.id));
+    }
+    for (name, voice_desc, voices) in [
+        (
+            "MARA",
+            "low, warm, slightly hoarse alto; calm under pressure",
+            [
+                ("google", "Kore"),
+                ("venice", "af_bella"),
+                ("openai", "marin"),
+            ],
+        ),
+        (
+            "JONAS",
+            "deep, slow baritone with a gravelly edge",
+            [
+                ("google", "Charon"),
+                ("venice", "am_adam"),
+                ("openai", "cedar"),
+            ],
+        ),
+    ] {
+        let voice = store
+            .create_library_element(CreateElementRequest {
+                project_id: Some(proj.id.clone()),
+                kind: ElementKind::Voice,
+                name: format!("{name} voice"),
+                description: voice_desc.into(),
+                prompt_notes: voice_desc.into(),
+                initial_asset_ids: Vec::new(),
+            })
+            .map_err(e)?;
+        if let Some((_, cid)) = ids.iter().find(|(n, _)| *n == name) {
+            store
+                .cast_character_voice(cid, Some(&voice.id))
+                .map_err(e)?;
+        }
+        for (p, v) in voices {
+            let _ = store.set_voice_casting(&voice.id, p, v);
+        }
+    }
+
+    // Screenplay: fixed (loop iterations) or drafted around the locked cast.
+    let script_text = match fixed_script {
+        Some(text) => text.to_string(),
+        None => {
+            let t = Instant::now();
+            let draft = store
+                .draft_screenplay(
+                    secrets,
+                    &proj.id,
+                    None,
+                    "Exactly two short scenes in the HARBOR OFFICE at night. MARA notices the beam answering a ghost signal; JONAS recognizes the ship's call sign. At most three action paragraphs and three dialogue lines per scene.",
+                    0.75,
+                    true,
+                )
+                .await
+                .map_err(e)?;
+            report.record(
+                &draft.job.job.provider_id,
+                "screenplay",
+                &draft.job.job.model_id,
+                "ok",
+                draft.job.job.actual_cost_cents.unwrap_or(0),
+                t.elapsed().as_secs_f32(),
+                &format!("{} scenes", draft.scene_count),
+            );
+            draft.text
+        }
+    };
+    std::fs::write(outputs.join("film-screenplay.fountain"), &script_text)
+        .map_err(|x| x.to_string())?;
+
+    let video = store
+        .create_video(CreateVideoRequest {
+            project_id: proj.id.clone(),
+            title: "Harbor Light".into(),
+            synopsis: String::new(),
+            script_text: script_text.clone(),
+        })
+        .map_err(e)?;
+    let detail = store
+        .analyze_and_populate_video(&video.id, true)
+        .map_err(e)?
+        .detail;
+    // Shoot every shot (bounded for budget safety); unshot shots would fall
+    // back to placeholder slates in the cut.
+    const MAX_SHOTS: usize = 16;
+    println!(
+        "{} shots parsed; shooting the first {}",
+        detail.shots.len(),
+        detail.shots.len().min(MAX_SHOTS)
+    );
+
+    for shot in detail.shots.iter().take(MAX_SHOTS) {
+        let label = format!("shot {}", shot.shot_number);
+        let t = Instant::now();
+        match store.generate_shot_still(secrets, &shot.id, true).await {
+            Ok(r) => {
+                let (o, c, n) = job_outcome(&r);
+                report.record(
+                    &r.job.provider_id,
+                    &format!("{label} still"),
+                    &r.job.model_id,
+                    &o,
+                    c,
+                    t.elapsed().as_secs_f32(),
+                    &n,
+                );
+            }
+            Err(x) => report.record(
+                "-",
+                &format!("{label} still"),
+                "-",
+                "FAILED",
+                0,
+                t.elapsed().as_secs_f32(),
+                &x.to_string(),
+            ),
+        }
+        let t = Instant::now();
+        let take = store
+            .generate_shot_take(secrets, &shot.id, "video", true)
+            .await;
+        let speaks = match take {
+            Ok(r) => {
+                let (o, c, n) = job_outcome(&r.job_result);
+                let role = r
+                    .take
+                    .as_ref()
+                    .map(|t| t.audio_role.clone())
+                    .unwrap_or_default();
+                report.record(
+                    &r.job_result.job.provider_id,
+                    &format!("{label} take"),
+                    &r.job_result.job.model_id,
+                    &o,
+                    c,
+                    t.elapsed().as_secs_f32(),
+                    &format!("audio: {role} {n}"),
+                );
+                role == "dialogue"
+            }
+            Err(x) => {
+                let msg = x.to_string();
+                // No connected video service is a coverage gap (the cut falls
+                // back to the still), not a failure, as for score and sound.
+                if ai::failure_kind_of(&msg) == Some(ai::ProviderFailureKind::NotConnected) {
+                    println!("{label} take: no connected video service; using the still");
+                } else {
+                    report.record(
+                        "-",
+                        &format!("{label} take"),
+                        "-",
+                        "FAILED",
+                        0,
+                        t.elapsed().as_secs_f32(),
+                        &msg,
+                    );
+                }
+                false
+            }
+        };
+        if !shot.dialogue_line.trim().is_empty() && !speaks {
+            let t = Instant::now();
+            match store
+                .generate_shot_take(secrets, &shot.id, "speech", true)
+                .await
+            {
+                Ok(r) => {
+                    let (o, c, n) = job_outcome(&r.job_result);
+                    report.record(
+                        &r.job_result.job.provider_id,
+                        &format!("{label} dialogue"),
+                        &r.job_result.job.model_id,
+                        &o,
+                        c,
+                        t.elapsed().as_secs_f32(),
+                        &n,
+                    );
+                }
+                Err(x) => report.record(
+                    "-",
+                    &format!("{label} dialogue"),
+                    "-",
+                    "FAILED",
+                    0,
+                    t.elapsed().as_secs_f32(),
+                    &x.to_string(),
+                ),
+            }
+        }
+    }
+
+    for (modality, what) in [("music", "score"), ("sfx", "sound")] {
+        let t = Instant::now();
+        match store
+            .generate_video_audio_track(secrets, &video.id, modality, "", true)
+            .await
+        {
+            Ok((_, r)) => {
+                let (o, c, n) = job_outcome(&r);
+                report.record(
+                    &r.job.provider_id,
+                    what,
+                    &r.job.model_id,
+                    &o,
+                    c,
+                    t.elapsed().as_secs_f32(),
+                    &n,
+                );
+            }
+            Err(x) => {
+                let msg = x.to_string();
+                // Not having a sound-effects service is a coverage gap, not a failure.
+                if ai::failure_kind_of(&msg) == Some(ai::ProviderFailureKind::NotConnected) {
+                    println!("{what}: no connected service ({msg})");
+                } else {
+                    report.record("-", what, "-", "FAILED", 0, t.elapsed().as_secs_f32(), &msg);
+                }
+            }
+        }
+    }
+
+    let (master, _) = store.assemble_video_master(&video.id).map_err(e)?;
+    let src = store.cas().blob_path(&master.blob_sha256).map_err(e)?;
+    let dst = outputs.join("Harbor Light.mp4");
+    std::fs::copy(&src, &dst).map_err(|x| x.to_string())?;
+    Ok((dst, video.id.clone()))
+}

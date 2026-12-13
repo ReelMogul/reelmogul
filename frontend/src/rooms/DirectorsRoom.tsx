@@ -221,7 +221,9 @@ export function DirectorsRoom({
       );
       if (!mountedRef.current || activeProjectIdRef.current !== pid) return;
       setNotice(
-        `Shot #${shot.shot_number}: generated ${modality} Take #${res.take.take_number} and starred as winner.`,
+        res.take
+          ? `Shot #${shot.shot_number}: generated ${modality} Take #${res.take.take_number} and starred as winner.`
+          : `Shot #${shot.shot_number}: the ${modality} take is still rendering at the provider. It will appear here when it finishes, even if you close the studio.`,
       );
       await loadRef.current(selectedVideoIdRef.current);
       await onProjectMutated();
@@ -304,6 +306,42 @@ export function DirectorsRoom({
         await loadRef.current(selectedVideoIdRef.current);
         await onProjectMutated();
       }
+    }
+  };
+
+  const handleSyncChange = async (shot: Shot, strategy: string) => {
+    setError(null);
+    try {
+      await api.updateShot({
+        shotId: shot.id,
+        title: shot.title,
+        description: shot.description,
+        dialogueSpeaker: shot.dialogue_speaker,
+        dialogueLine: shot.dialogue_line,
+        framing: shot.framing,
+        cameraMovement: shot.camera_movement,
+        lensMm: shot.lens_mm,
+        lightingNote: shot.lighting_note,
+        durationMs: shot.duration_ms,
+        linkedElementIds: shot.linked_element_ids,
+        linkedCollectionIds: shot.linked_collection_ids,
+        syncStrategy: strategy,
+      });
+      await loadRef.current(selectedVideoIdRef.current);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleTakeAudio = async (take: Take, useAudio: boolean) => {
+    setError(null);
+    try {
+      await api.setTakeUseAudio(take.id, useAudio);
+      await loadRef.current(selectedVideoIdRef.current);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -658,6 +696,28 @@ export function DirectorsRoom({
                         ? `${shot.dialogue_speaker || "Dialogue"}: "${shot.dialogue_line}"`
                         : shot.description}
                     </p>
+                    {shot.dialogue_line && (
+                      <label className="mt-1.5 flex items-center gap-2 text-[11px]" style={{ color: "var(--rm-text-muted)" }}>
+                        Line is
+                        <select
+                          data-testid={`shot-sync-${shot.shot_number}`}
+                          value={shot.sync_strategy}
+                          disabled={isBusy}
+                          onChange={(e) => void handleSyncChange(shot, e.target.value)}
+                          className="rm-focus rounded-md px-1.5 py-0.5 text-[11px]"
+                          style={{
+                            background: "var(--rm-elevated)",
+                            border: "1px solid var(--rm-hairline-strong)",
+                            color: "var(--rm-text)",
+                          }}
+                          title="Spoken in the take: the video model performs the line with lip sync. Voiced separately: the take has ambience only and the line comes from the character's cast voice."
+                        >
+                          <option value="auto">chosen automatically</option>
+                          <option value="joint">spoken in the take</option>
+                          <option value="split">voiced separately</option>
+                        </select>
+                      </label>
+                    )}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -762,6 +822,23 @@ export function DirectorsRoom({
                             >
                               {(take.duration_ms / 1000).toFixed(1)}s
                             </div>
+                            {take.has_audio && (
+                              <label
+                                className="mt-1 flex items-center gap-1.5 text-[11px]"
+                                style={{ color: "var(--rm-text-secondary)" }}
+                              >
+                                <input
+                                  type="checkbox"
+                                  data-testid={`take-audio-${shot.shot_number}-${take.take_number}`}
+                                  checked={take.use_take_audio}
+                                  disabled={isBusy}
+                                  onChange={(e) => void handleTakeAudio(take, e.target.checked)}
+                                />
+                                {take.audio_role === "dialogue"
+                                  ? "Use its spoken line"
+                                  : "Use its ambience"}
+                              </label>
+                            )}
                           </div>
                           <button
                             type="button"

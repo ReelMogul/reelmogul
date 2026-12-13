@@ -27,8 +27,10 @@ import type {
   ImportProjectResult,
   LibraryElement,
   MediaAsset,
+  ConnectKeyResult,
   Modality,
-  ModalityRoute,
+  OllamaStatus,
+  OnboardingStatus,
   PingInfo,
   ProductionGuide,
   Project,
@@ -36,16 +38,19 @@ import type {
   ProjectBible,
   ProposedChange,
   ProviderConfig,
+  ProductionTask,
   ProviderOverview,
-  ProviderTestResult,
+  ProviderStatus,
+  PullState,
+  ScreenplayDraft,
   ScriptBreakdownResult,
-  SecretStatus,
   ServerConnection,
   Shot,
   StudioSettings,
   StylePreset,
   SubmitJobRequest,
   Take,
+  TaskRoute,
   UpdateAssemblyRequest,
   UpdateElementRequest,
   UpdateShotRequest,
@@ -53,6 +58,7 @@ import type {
   UpsertProjectBibleRequest,
   Video,
   VideoDetail,
+  VoiceCasting,
 } from "./types";
 
 declare global {
@@ -85,7 +91,47 @@ function getConnection(): Promise<ServerConnection> {
   return cachedConnection;
 }
 
+/** Event fired when a call may have started, finished or stopped generation
+ *  jobs. Shared render state (the tally light, the render queue) refreshes. */
+export const JOBS_CHANGED_EVENT = "rm:jobs-changed";
+
+/** Commands that start, retry or stop generation jobs. */
+const JOB_COMMANDS = new Set([
+  "submit_generation_job",
+  "retry_job",
+  "cancel_job",
+  "generate_shot_still",
+  "generate_shot_take",
+  "generate_video_audio_track",
+  "draft_screenplay",
+  "propose_director_changes",
+  "run_onboarding_probe",
+]);
+
+/** `detail.phase` is "start" when a job call goes out and "end" when it settles. */
+export type JobsChangedPhase = "start" | "end";
+
+function announceJobsChanged(phase: JobsChangedPhase) {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent(JOBS_CHANGED_EVENT, { detail: { phase } }));
+}
+
 async function callApi<T>(
+  cmd: string,
+  args: Record<string, unknown> = {},
+): Promise<T> {
+  if (!JOB_COMMANDS.has(cmd)) return callApiRaw<T>(cmd, args);
+  // Long renders keep the request open; announce the start so listeners
+  // pick the new job up while it runs, and again when the call settles.
+  announceJobsChanged("start");
+  try {
+    return await callApiRaw<T>(cmd, args);
+  } finally {
+    announceJobsChanged("end");
+  }
+}
+
+async function callApiRaw<T>(
   cmd: string,
   args: Record<string, unknown> = {},
 ): Promise<T> {
@@ -114,11 +160,22 @@ async function callApi<T>(
     );
   }
   if (!payload || "err" in payload) {
-    throw new Error(
-      payload?.err ?? `API ${cmd} returned an unexpected response`,
-    );
+    const message = payload?.err ?? `API ${cmd} returned an unexpected response`;
+    announceSetupNeed(message);
+    throw new Error(message);
   }
   return payload.ok as T;
+}
+
+/** Event fired when a call fails because no connected service can do it, or
+ *  a provider needs attention (bad key, billing). The app opens inline setup. */
+export const SETUP_NEED_EVENT = "rm:setup-need";
+
+function announceSetupNeed(message: string) {
+  if (typeof window === "undefined") return;
+  if (/\[(not_connected|auth|billing|verification)\]/.test(message)) {
+    window.dispatchEvent(new CustomEvent(SETUP_NEED_EVENT, { detail: message }));
+  }
 }
 
 export const api = {
@@ -151,10 +208,16 @@ export const api = {
     callApi<MediaAsset[]>("list_media_assets", { projectId }),
   getProviderOverview: () =>
     callApi<ProviderOverview>("get_provider_overview"),
-  setProviderSecret: (providerId: string, apiKey: string) =>
-    callApi<SecretStatus>("set_provider_secret", { providerId, apiKey }),
-  deleteProviderSecret: (providerId: string) =>
-    callApi<SecretStatus>("delete_provider_secret", { providerId }),
+  /** Saves a pasted key (provider detected from its prefix unless given) and verifies it. */
+  connectProviderKey: (apiKey: string, providerId?: string | null) =>
+    callApi<ConnectKeyResult>("connect_provider_key", {
+      apiKey,
+      ...(providerId ? { providerId } : {}),
+    }),
+  verifyProvider: (providerId: string) =>
+    callApi<ProviderStatus>("verify_provider", { providerId }),
+  disconnectProvider: (providerId: string) =>
+    callApi<ProviderStatus>("disconnect_provider", { providerId }),
   updateProviderConfig: (
     providerId: string,
     baseUrl: string,
@@ -165,23 +228,48 @@ export const api = {
       baseUrl,
       enabled,
     }),
-  updateModalityRoute: (
-    modality: Modality,
-    providerId: string,
-    modelId: string,
+  updateTaskRoute: (task: ProductionTask, providerId: string, modelId: string) =>
+    callApi<TaskRoute>("update_task_route", { task, providerId, modelId }),
+  getOnboardingStatus: () =>
+    callApi<OnboardingStatus>("get_onboarding_status"),
+  runOnboardingProbe: (task: ProductionTask, confirmPaid = false) =>
+    callApi<OnboardingStatus>("run_onboarding_probe", { task, confirmPaid }),
+  completeOnboarding: () => callApi<OnboardingStatus>("complete_onboarding"),
+  getOllamaStatus: () => callApi<OllamaStatus>("get_ollama_status"),
+  pullOllamaModel: (model: string) =>
+    callApi<PullState>("pull_ollama_model", { model }),
+  draftScreenplay: (
+    projectId: string,
+    videoId: string | null,
+    brief: string,
+    targetMinutes: number,
+    confirmPaid: boolean,
   ) =>
-    callApi<ModalityRoute>("update_modality_route", {
-      modality,
-      providerId,
-      modelId,
+    callApi<ScreenplayDraft>("draft_screenplay", {
+      projectId,
+      ...(videoId ? { videoId } : {}),
+      brief,
+      targetMinutes,
+      confirmPaid,
     }),
-  applyProviderPresetRoutes: (providerId: string) =>
-    callApi<ModalityRoute[]>("apply_provider_preset_routes", { providerId }),
-  testProviderConnection: (providerId: string, baseUrl?: string) =>
-    callApi<ProviderTestResult>("test_provider_connection", {
-      providerId,
-      ...(baseUrl !== undefined ? { baseUrl } : {}),
+  setTakeUseAudio: (takeId: string, useAudio: boolean) =>
+    callApi<Take>("set_take_use_audio", { takeId, useAudio }),
+  castCharacterVoice: (
+    characterElementId: string,
+    voiceElementId: string | null,
+  ) =>
+    callApi<null>("cast_character_voice", {
+      characterElementId,
+      ...(voiceElementId ? { voiceElementId } : {}),
     }),
+  setVoiceCasting: (voiceElementId: string, providerId: string, voiceId: string) =>
+    callApi<VoiceCasting>("set_voice_casting", {
+      voiceElementId,
+      providerId,
+      voiceId,
+    }),
+  getVoiceCasting: (voiceElementId: string) =>
+    callApi<VoiceCasting>("get_voice_casting", { voiceElementId }),
   getBudgetSummary: () => callApi<BudgetSummary>("get_budget_summary"),
   updateBudgetLimit: (limitCents: number) =>
     callApi<BudgetSummary>("update_budget_limit", { limitCents }),
@@ -190,9 +278,11 @@ export const api = {
     itemCount = 1,
     durationSecs = 2.0,
     providerOverride?: string | null,
+    task?: ProductionTask | null,
   ) =>
     callApi<CostEstimate>("estimate_job_cost", {
       modality,
+      ...(task ? { task } : {}),
       itemCount,
       durationSecs,
       ...(providerOverride ? { providerOverride } : {}),

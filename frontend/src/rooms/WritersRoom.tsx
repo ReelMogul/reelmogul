@@ -351,36 +351,25 @@ export function WritersRoom({
     try {
       const spend = await authorizeGenerationSpend("text", 1, 1.0);
       if (!spend.authorized) return;
-      const res = await api.submitGenerationJob({
-        projectId: targetProjectId,
-        targetKind: "script_draft",
-        targetId: selectedVideoId,
-        modality: "text",
-        prompt: `Write a crisp 2-scene Fountain screenplay for "${activeProject.name}" (${activeProject.description || "cinematic short film"}) with INT./EXT. headings and ALL-CAPS character dialogue.`,
-        negativePrompt: null,
-        referenceAssetIds: [],
-        providerOverride: null,
-        modelOverride: null,
-        durationSecs: null,
-        colorHex: null,
-        confirmPaid: spend.confirmPaid,
-      });
+      const draft = await api.draftScreenplay(
+        targetProjectId,
+        selectedVideoId,
+        activeProject.description || "",
+        2,
+        spend.confirmPaid,
+      );
       if (
         !mountedRef.current ||
         activeProjectIdRef.current !== targetProjectId
       ) {
         return;
       }
-      if (res.job.output_text) {
-        setScriptText((prev) =>
-          prev.trim()
-            ? `${prev.trim()}\n\n${res.job.output_text}`
-            : (res.job.output_text ?? ""),
-        );
-        setNotice(`Added AI draft beat (${res.job.model_id}).`);
-      } else {
-        setError(res.job.error_message ?? "Text generation failed");
-      }
+      setScriptText((prev) =>
+        prev.trim() ? `${prev.trim()}\n\n${draft.text}` : draft.text,
+      );
+      setNotice(
+        `Drafted ${draft.scene_count} ${draft.scene_count === 1 ? "scene" : "scenes"} with ${draft.job.job.model_id}. Edit freely, then extract shots.`,
+      );
     } catch (err) {
       if (
         !mountedRef.current ||

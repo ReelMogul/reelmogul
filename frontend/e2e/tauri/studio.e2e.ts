@@ -26,11 +26,10 @@ describe("Tier 3: Real Compiled Tauri 2 Binary E2E", () => {
     );
 
     if (MODE === "verify-persisted") {
-      // Welcome modal should remain dismissed after restart
-      const modals = await $$('[data-testid="welcome-modal"]');
-      assert.equal(modals.length, 0);
-
+      // Settings have loaded once the studio content (project count) shows;
+      // only then is the absence of setup meaningful.
       const countEl = await $('[data-testid="project-count"]');
+      await countEl.waitForDisplayed({ timeout: 15_000 });
       await browser.waitUntil(
         async () => (await countEl.getText()).trim() === "1",
         {
@@ -38,8 +37,15 @@ describe("Tier 3: Real Compiled Tauri 2 Binary E2E", () => {
           timeoutMsg: "Expected persisted project count 1 after restart",
         },
       );
+
+      // First-run setup should stay finished after restart
+      const modals = await $$('[data-testid="setup-screen"]');
+      assert.equal(modals.length, 0);
+
+      // The create run made 2 assets: the setup screen test's frame plus the
+      // demo clip.
       const assetCountEl = await $('[data-testid="asset-count"]');
-      assert.equal((await assetCountEl.getText()).trim(), "1");
+      assert.equal((await assetCountEl.getText()).trim(), "2");
 
       const nameEl = await $('[data-testid="project-name"]');
       assert.equal((await nameEl.getText()).trim(), "Frontier Station");
@@ -72,10 +78,20 @@ describe("Tier 3: Real Compiled Tauri 2 Binary E2E", () => {
       return;
     }
 
-    // Complete first-run Welcome Sheet
-    const welcomeStart = await $('[data-testid="welcome-start-btn"]');
-    await welcomeStart.waitForDisplayed({ timeout: 10_000 });
-    await welcomeStart.click();
+    // First-run setup: run the screen test, then open the studio
+    const writeTest = await $('[data-testid="run-test-screenplay"]');
+    await writeTest.waitForDisplayed({ timeout: 10_000 });
+    await writeTest.click();
+    await (await $('[data-testid="screen-test-logline"]')).waitForDisplayed({ timeout: 15_000 });
+    const frameTest = await $('[data-testid="run-test-storyboard_still"]');
+    await frameTest.waitForEnabled({ timeout: 15_000 });
+    await frameTest.click();
+    await (await $('[data-testid="screen-test-frame"]')).waitForDisplayed({ timeout: 15_000 });
+    await (await $('[data-testid="setup-open-studio"]')).click();
+    await (await $('[data-testid="setup-screen"]')).waitForDisplayed({
+      reverse: true,
+      timeout: 10_000,
+    });
 
     const dataDirEl = await $('[data-testid="data-dir"]');
     await dataDirEl.waitForDisplayed({ timeout: 10_000 });

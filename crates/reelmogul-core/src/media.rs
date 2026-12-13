@@ -134,16 +134,27 @@ struct FfprobeStream {
     width: Option<u32>,
     height: Option<u32>,
     duration: Option<String>,
+    channels: Option<u32>,
+    sample_rate: Option<String>,
     disposition: Option<FfprobeDisposition>,
 }
 
 #[derive(Deserialize)]
 struct FfprobeFormat {
     duration: Option<String>,
+    format_name: Option<String>,
 }
 
-/// Probes `path` via `ffprobe` (with filename extension hint) to determine
-/// media kind, MIME type, resolution, duration, and audio presence.
+/// Probes `path` via `ffprobe` to determine media kind, MIME type,
+/// resolution, duration, and audio presence.
+///
+/// The kind comes from what ffprobe actually decodes, never from the filename
+/// alone: `filename_hint` only disambiguates (e.g. picks `.mov` vs `.mp4`
+/// MIME, or keeps a still-codec track in a video container a video). Files
+/// ffprobe can't decode into a real picture or sound are rejected — note that
+/// ffprobe's `image2` demuxer "succeeds" on arbitrary bytes named `*.png`
+/// (0x0 stream), so dimensions and audio parameters are checked explicitly.
+/// Without ffprobe nothing can be validated, so probing fails.
 pub fn probe_media(path: &Path, filename_hint: &str) -> Result<MediaProbe, CoreError> {
     let inferred = infer_media_type(filename_hint);
 
@@ -170,18 +181,8 @@ pub fn probe_media(path: &Path, filename_hint: &str) -> Result<MediaProbe, CoreE
             )));
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            if let Some((kind, mime)) = inferred {
-                return Ok(MediaProbe {
-                    kind,
-                    mime_type: mime.to_string(),
-                    width: None,
-                    height: None,
-                    duration_ms: None,
-                    has_audio: kind == MediaKind::Audio,
-                });
-            }
             return Err(CoreError::MediaTool(format!(
-                "ffprobe not found on PATH: {err}"
+                "ffprobe not found, so media can't be checked: {err}"
             )));
         }
         Err(err) => {
@@ -192,17 +193,29 @@ pub fn probe_media(path: &Path, filename_hint: &str) -> Result<MediaProbe, CoreE
     };
 
     let parsed: FfprobeOutput = serde_json::from_slice(&output.stdout)?;
+    let format_name = parsed
+        .format
+        .as_ref()
+        .and_then(|f| f.format_name.as_deref())
+        .unwrap_or("");
     let video_stream = parsed.streams.iter().find(|s| {
         s.codec_type.as_deref() == Some("video")
             && s.disposition.as_ref().is_none_or(|d| d.attached_pic == 0)
     });
-    let audio_stream = parsed
-        .streams
-        .iter()
-        .find(|s| s.codec_type.as_deref() == Some("audio"));
+    // Only an audio stream with real parameters counts (a raw-FLAC demuxer
+    // will "find" a 0-channel stream in arbitrary bytes).
+    let audio_stream = parsed.streams.iter().find(|s| {
+        s.codec_type.as_deref() == Some("audio")
+            && s.channels.unwrap_or(0) > 0
+            && s.sample_rate
+                .as_deref()
+                .and_then(|r| r.parse::<u32>().ok())
+                .unwrap_or(0)
+                > 0
+    });
 
-    let width = video_stream.and_then(|s| s.width);
-    let height = video_stream.and_then(|s| s.height);
+    let width = video_stream.and_then(|s| s.width).filter(|w| *w > 0);
+    let height = video_stream.and_then(|s| s.height).filter(|h| *h > 0);
     let duration_secs = parsed
         .format
         .as_ref()
@@ -213,23 +226,39 @@ pub fn probe_media(path: &Path, filename_hint: &str) -> Result<MediaProbe, CoreE
         .filter(|d| d.is_finite() && *d >= 0.0);
     let duration_ms = duration_secs.map(|d| (d * 1000.0).round() as u32);
 
-    let is_still_codec = video_stream
-        .and_then(|s| s.codec_name.as_deref())
-        .is_some_and(|c| matches!(c, "png" | "mjpeg" | "webp" | "bmp" | "gif"));
+    let video_codec = video_stream.and_then(|s| s.codec_name.as_deref());
+    let is_still_codec =
+        video_codec.is_some_and(|c| matches!(c, "png" | "mjpeg" | "webp" | "bmp" | "gif"));
+    // Single-image demuxers (`png_pipe`, `image2`, `gif`, ...) only ever hold a picture.
+    let is_image_format =
+        format_name.ends_with("_pipe") || matches!(format_name, "image2" | "gif" | "webp");
+    let hinted_kind = inferred.map(|(k, _)| k);
 
-    let (kind, mime_type) = if let Some((k, m)) = inferred {
-        (k, m.to_string())
-    } else if video_stream.is_some() && !is_still_codec {
-        (MediaKind::Video, "video/mp4".to_string())
-    } else if video_stream.is_some() {
-        (MediaKind::Image, "image/png".to_string())
+    let kind = if video_stream.is_some() {
+        if is_image_format || (is_still_codec && hinted_kind != Some(MediaKind::Video)) {
+            MediaKind::Image
+        } else {
+            MediaKind::Video
+        }
     } else if audio_stream.is_some() {
-        (MediaKind::Audio, "audio/wav".to_string())
+        MediaKind::Audio
     } else {
         return Err(CoreError::InvalidInput(format!(
-            "unsupported media file: {filename_hint}"
+            "unsupported or undecodable media file: {filename_hint}"
         )));
     };
+    if matches!(kind, MediaKind::Image | MediaKind::Video) && (width.is_none() || height.is_none())
+    {
+        return Err(CoreError::InvalidInput(format!(
+            "media file has no decodable picture: {filename_hint}"
+        )));
+    }
+
+    let mime_type = match inferred {
+        Some((k, m)) if k == kind => m,
+        _ => content_mime(kind, format_name, video_codec),
+    }
+    .to_string();
 
     Ok(MediaProbe {
         kind,
@@ -243,6 +272,34 @@ pub fn probe_media(path: &Path, filename_hint: &str) -> Result<MediaProbe, CoreE
         },
         has_audio: audio_stream.is_some(),
     })
+}
+
+/// MIME type from decoded content, for files whose extension is missing or
+/// doesn't match what they actually contain.
+fn content_mime(kind: MediaKind, format_name: &str, video_codec: Option<&str>) -> &'static str {
+    match kind {
+        MediaKind::Image => match video_codec {
+            Some("mjpeg") => "image/jpeg",
+            Some("webp") => "image/webp",
+            Some("gif") => "image/gif",
+            Some("bmp") => "image/bmp",
+            _ => "image/png",
+        },
+        MediaKind::Video => {
+            if format_name.contains("webm") {
+                "video/webm"
+            } else {
+                "video/mp4"
+            }
+        }
+        MediaKind::Audio => match format_name {
+            "mp3" => "audio/mpeg",
+            "ogg" => "audio/ogg",
+            "flac" => "audio/flac",
+            f if f.contains("mp4") || f == "aac" => "audio/mp4",
+            _ => "audio/wav",
+        },
+    }
 }
 
 /// Extracts a 480px-wide JPEG thumbnail for an image or video file via FFmpeg.
@@ -319,6 +376,62 @@ pub fn generate_demo_video(
     Ok(())
 }
 
+/// Parses `"16:9"` into a width/height ratio.
+pub fn parse_aspect(aspect: &str) -> Option<f64> {
+    let (w, h) = aspect.trim().split_once(':')?;
+    let (w, h) = (w.trim().parse::<f64>().ok()?, h.trim().parse::<f64>().ok()?);
+    (w > 0.0 && h > 0.0).then_some(w / h)
+}
+
+static CROP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Center-crops an image to `aspect` (e.g. `"16:9"`) when it is more than 2%
+/// off, returning PNG bytes; `None` when it already fits or can't be read.
+/// Used to give image-to-video models an opening frame of the shot's shape,
+/// since they follow the frame's aspect.
+pub fn crop_image_to_aspect(bytes: &[u8], aspect: &str) -> Result<Option<Vec<u8>>, CoreError> {
+    let Some(target) = parse_aspect(aspect) else {
+        return Ok(None);
+    };
+    let seq = CROP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir();
+    let src = dir.join(format!("reelmogul-crop-{}-{seq}.img", std::process::id()));
+    let dst = dir.join(format!("reelmogul-crop-{}-{seq}.png", std::process::id()));
+    std::fs::write(&src, bytes)?;
+    let result = (|| -> Result<Option<Vec<u8>>, CoreError> {
+        let probe = probe_media(&src, "frame.png")?;
+        let (Some(w), Some(h)) = (probe.width, probe.height) else {
+            return Ok(None);
+        };
+        let current = f64::from(w) / f64::from(h);
+        if (current / target - 1.0).abs() <= 0.02 {
+            return Ok(None);
+        }
+        let (cw, ch) = if current > target {
+            (((f64::from(h) * target) as u32) & !1, h & !1)
+        } else {
+            (w & !1, ((f64::from(w) / target) as u32) & !1)
+        };
+        let output = Command::new(resolve_ffmpeg())
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&src)
+            .args(["-vf", &format!("crop={cw}:{ch}"), "-frames:v", "1"])
+            .arg(&dst)
+            .output()
+            .map_err(|e| CoreError::MediaTool(format!("failed to run ffmpeg: {e}")))?;
+        if !output.status.success() {
+            return Err(CoreError::MediaTool(format!(
+                "ffmpeg crop failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(Some(std::fs::read(&dst)?))
+    })();
+    let _ = std::fs::remove_file(&src);
+    let _ = std::fs::remove_file(&dst);
+    result
+}
+
 /// Generates a deterministic cinema still PNG via FFmpeg.
 pub fn generate_demo_image(
     dst: &Path,
@@ -389,6 +502,36 @@ fn sanitize_hex_color(input: &str) -> String {
 }
 
 #[cfg(test)]
+mod crop_tests {
+    use super::*;
+
+    #[test]
+    fn crops_opening_frames_to_the_shot_aspect() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let p = dir.path().join("still.png");
+        generate_demo_image(&p, "#0ea5e9", 1536, 1024).unwrap();
+        let bytes = std::fs::read(&p).unwrap();
+        let cropped = crop_image_to_aspect(&bytes, "16:9")
+            .unwrap()
+            .expect("3:2 gets cropped");
+        let out = dir.path().join("out.png");
+        std::fs::write(&out, &cropped).unwrap();
+        let probe = probe_media(&out, "out.png").unwrap();
+        let (w, h) = (probe.width.unwrap(), probe.height.unwrap());
+        assert!(
+            (f64::from(w) / f64::from(h) - 16.0 / 9.0).abs() < 0.01,
+            "{w}x{h}"
+        );
+        assert_eq!(h, 864);
+
+        generate_demo_image(&p, "#0ea5e9", 1280, 720).unwrap();
+        let fits = std::fs::read(&p).unwrap();
+        assert!(crop_image_to_aspect(&fits, "16:9").unwrap().is_none());
+        assert!(crop_image_to_aspect(&fits, "").unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::TempDir;
@@ -446,5 +589,40 @@ mod tests {
         let aud_probe = probe_media(&wav, "line.wav").expect("probe audio");
         assert_eq!(aud_probe.kind, MediaKind::Audio);
         assert!(aud_probe.has_audio);
+    }
+
+    #[test]
+    fn probe_rejects_undecodable_bytes_whatever_the_extension() {
+        let dir = TempDir::new().expect("temp dir");
+        // ffprobe's image2/flac demuxers "succeed" on junk named by extension.
+        for name in [
+            "junk.png",
+            "junk.jpg",
+            "junk.webp",
+            "junk.flac",
+            "junk.wav",
+            "junk.mp4",
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"definitely not a png").unwrap();
+            assert!(probe_media(&path, name).is_err(), "{name} must be rejected");
+        }
+    }
+
+    #[test]
+    fn probe_kind_follows_content_not_extension() {
+        let dir = TempDir::new().expect("temp dir");
+        let wav = dir.path().join("line.wav");
+        generate_demo_audio(&wav, 330, 1.0).expect("demo audio");
+        let p = probe_media(&wav, "mislabeled.png").expect("probe wav named png");
+        assert_eq!(p.kind, MediaKind::Audio);
+        assert_eq!(p.mime_type, "audio/wav");
+
+        let png = dir.path().join("still.png");
+        generate_demo_image(&png, "#1e293b", 128, 96).expect("demo image");
+        let p = probe_media(&png, "mislabeled.mp4").expect("probe png named mp4");
+        assert_eq!(p.kind, MediaKind::Image);
+        assert_eq!(p.mime_type, "image/png");
+        assert_eq!((p.width, p.height), (Some(128), Some(96)));
     }
 }

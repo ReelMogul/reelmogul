@@ -7,10 +7,14 @@
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
+use crate::ai::{
+    AudioIntent, Capability, DialogueLine, ModelSpec, NativeAudio, ProductionTask, SpeechLine,
+};
 use crate::error::CoreError;
-use crate::generation::{GenerationJobResult, SubmitJobRequest};
+use crate::generation::{GenerationJobResult, JobExtras, JobStatus, Modality, SubmitJobRequest};
+use crate::library::CastVoice;
 use crate::media::MediaKind;
-use crate::providers::Modality;
+use crate::production::Shot;
 use crate::secrets::SecretStore;
 use crate::storage::{StudioStore, next_id, unix_millis};
 
@@ -36,6 +40,23 @@ pub struct Take {
     pub trim_out_ms: Option<u32>,
     pub notes: String,
     pub created_at_ms: String,
+    /// The take's file carries an audio stream (video takes from AV models).
+    #[serde(default)]
+    pub has_audio: bool,
+    /// `none`, `ambient` (effects/ambience) or `dialogue` (lip-synced line).
+    #[serde(default = "default_audio_role")]
+    pub audio_role: String,
+    /// Mix the take's own audio into the cut.
+    #[serde(default = "default_true")]
+    pub use_take_audio: bool,
+}
+
+fn default_audio_role() -> String {
+    "none".to_string()
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 /// Timeline assembly & audio mix configuration for a Video.
@@ -77,7 +98,9 @@ pub struct UpdateAssemblyRequest {
 /// Combined result of generating a new Take for a Shot.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, specta::Type)]
 pub struct GeneratedTakeResult {
-    pub take: Take,
+    /// `None` while the job is still running at the provider (it will be
+    /// created when the job finishes, even after a restart).
+    pub take: Option<Take>,
     pub job_result: GenerationJobResult,
 }
 
@@ -117,6 +140,32 @@ impl StudioStore {
         job_id: Option<&str>,
         notes: &str,
         auto_select: bool,
+    ) -> Result<Take, CoreError> {
+        self.create_take_with_audio(
+            shot_id,
+            modality,
+            asset_id,
+            job_id,
+            notes,
+            auto_select,
+            false,
+            "none",
+        )
+    }
+
+    /// [`Self::create_take`] that also records the take's audio in the same
+    /// transaction, so a crash can't leave a speaking take marked silent.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_take_with_audio(
+        &self,
+        shot_id: &str,
+        modality: &str,
+        asset_id: &str,
+        job_id: Option<&str>,
+        notes: &str,
+        auto_select: bool,
+        has_audio: bool,
+        audio_role: &str,
     ) -> Result<Take, CoreError> {
         let expected_kind = expected_media_kind_for_take(modality)?;
         let now_ms = unix_millis();
@@ -183,8 +232,8 @@ impl StudioStore {
             "INSERT INTO takes (
                 id, shot_id, video_id, modality, take_number, asset_id, job_id,
                 is_selected, is_stale, stale_reason, duration_ms, trim_in_ms, trim_out_ms,
-                notes, created_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, NULL, ?9, 0, NULL, ?10, ?11)",
+                notes, created_at_ms, has_audio, audio_role
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, NULL, ?9, 0, NULL, ?10, ?11, ?12, ?13)",
             params![
                 id,
                 shot_id,
@@ -197,6 +246,8 @@ impl StudioStore {
                 duration_ms,
                 notes.trim(),
                 now_str,
+                i64::from(has_audio),
+                audio_role,
             ],
         )?;
 
@@ -485,9 +536,13 @@ impl StudioStore {
         Ok(cfg)
     }
 
-    /// Generates a new `"video"` or `"speech"` Take for a Shot through the durable
-    /// provider + budget guard pipeline, using the shot's storyboard still, locked
-    /// Cast/Location references, and Effective Creative Direction.
+    /// Generates a new `"video"` or `"speech"` Take for a Shot through the
+    /// durable job engine. Video takes open on the shot's storyboard still,
+    /// carry locked cast/location references, and follow the shot's sync
+    /// strategy (joint: the clip speaks the line lip-synced; split: ambience
+    /// only, dialogue comes from a cast-voice speech take). The take is
+    /// created by the job finalizer, so work resumed after a restart lands
+    /// the same way.
     pub async fn generate_shot_take(
         &self,
         secrets: &SecretStore,
@@ -504,93 +559,117 @@ impl StudioStore {
                 )));
             }
         };
-
-        let (shot, project_id, base_prompt, neg_prompt, mut ref_asset_ids) = {
-            let (pid, prompt, neg, refs) = self.build_shot_generation_context(shot_id)?;
-            let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
-            let shot = crate::production::load_shot(&conn, shot_id)?;
-            (shot, pid, prompt, neg, refs)
+        let ctx = self.shot_generation_context(shot_id)?;
+        let shot = &ctx.shot;
+        let mut extras = JobExtras {
+            references: ctx.references.clone(),
+            ..JobExtras::default()
         };
 
-        let (prompt, duration_secs, target_kind) = match gen_modality {
+        let (task, prompt, duration_secs, target_kind) = match gen_modality {
             Modality::Video => {
-                // Anchor video motion generation on the shot's storyboard still first!
-                if let Some(ref still_id) = shot.still_asset_id
-                    && !ref_asset_ids.contains(still_id)
-                {
-                    ref_asset_ids.insert(0, still_id.clone());
-                    ref_asset_ids.truncate(6);
-                }
-                let secs = ((shot.duration_ms as f32) / 1000.0).clamp(1.0, 10.0);
-                (base_prompt, Some(secs), "shot_take_video")
-            }
-            Modality::Speech => {
-                let line = if !shot.dialogue_line.trim().is_empty() {
-                    if shot.dialogue_speaker.trim().is_empty() {
-                        shot.dialogue_line.clone()
-                    } else {
-                        format!(
-                            "Spoken by {}: {}",
-                            shot.dialogue_speaker.trim(),
-                            shot.dialogue_line.trim()
-                        )
+                let spec = self.route_for(secrets, ProductionTask::ShotTake)?;
+                let plan = plan_shot_sync(shot, &spec)?;
+                let voice = if plan.joint {
+                    self.cast_voice_for(&ctx.project_id, &shot.dialogue_speaker, None)?
+                } else {
+                    CastVoice::default()
+                };
+                extras.start_frame_asset_id = shot.still_asset_id.clone();
+                extras.audio = if plan.joint {
+                    AudioIntent::Dialogue {
+                        lines: vec![DialogueLine {
+                            speaker: clean_speaker(&shot.dialogue_speaker),
+                            text: shot.dialogue_line.trim().to_string(),
+                            voice_description: voice.description,
+                            delivery: String::new(),
+                        }],
+                        ambience: ctx.audio_mood.clone(),
+                    }
+                } else if spec.native_audio != NativeAudio::None {
+                    AudioIntent::Ambient {
+                        description: ctx.audio_mood.clone(),
                     }
                 } else {
-                    format!("Narration for {}: {}", shot.title, shot.description)
+                    AudioIntent::Silent
                 };
+                extras.audio_role =
+                    Some(if plan.joint { "dialogue" } else { "ambient" }.to_string());
                 let secs = ((shot.duration_ms as f32) / 1000.0).clamp(1.0, 15.0);
-                ref_asset_ids.clear();
-                (line, Some(secs), "shot_take_speech")
+                (
+                    ProductionTask::ShotTake,
+                    ctx.visual_prompt.clone(),
+                    Some(secs),
+                    "shot_take_video",
+                )
             }
-            _ => unreachable!(),
+            _ => {
+                let speaker = clean_speaker(&shot.dialogue_speaker);
+                let text = if shot.dialogue_line.trim().is_empty() {
+                    format!("{}. {}", shot.title.trim(), shot.description.trim())
+                } else {
+                    shot.dialogue_line.trim().to_string()
+                };
+                let spec = self.route_for(secrets, ProductionTask::Dialogue)?;
+                let voice = self.cast_voice_for(
+                    &ctx.project_id,
+                    &shot.dialogue_speaker,
+                    Some(&spec.provider_id),
+                )?;
+                extras.references.clear();
+                extras.speech_lines = vec![SpeechLine {
+                    speaker,
+                    text: text.clone(),
+                    voice_id: voice.voice_id,
+                    style: voice.description,
+                }];
+                let secs = ((shot.duration_ms as f32) / 1000.0).clamp(1.0, 15.0);
+                (
+                    ProductionTask::Dialogue,
+                    text,
+                    Some(secs),
+                    "shot_take_speech",
+                )
+            }
         };
 
-        let palette = ["#0ea5e9", "#f59e0b", "#8b5cf6", "#10b981", "#ec4899"];
-        let color = palette[(shot.shot_number as usize) % palette.len()].to_string();
-
         let job_result = self
-            .run_generation_job(
+            .run_job_with(
                 secrets,
                 SubmitJobRequest {
-                    project_id: Some(project_id),
+                    project_id: Some(ctx.project_id.clone()),
+                    task: Some(task),
                     target_kind: target_kind.to_string(),
                     target_id: Some(shot.id.clone()),
                     modality: gen_modality,
                     prompt,
-                    negative_prompt: neg_prompt,
-                    reference_asset_ids: ref_asset_ids,
+                    negative_prompt: ctx.negative_prompt.clone(),
+                    reference_asset_ids: Vec::new(),
                     provider_override: None,
                     model_override: None,
                     duration_secs,
-                    color_hex: Some(color),
+                    color_hex: None,
                     confirm_paid,
                 },
+                extras,
             )
             .await?;
 
-        let asset = job_result.output_asset.as_ref().ok_or_else(|| {
-            CoreError::Provider(
+        let take = self.take_for_job(&job_result.job.id)?;
+        if take.is_none() && job_result.job.status != JobStatus::Running {
+            return Err(CoreError::Provider(
                 job_result
                     .job
                     .error_message
                     .clone()
-                    .unwrap_or_else(|| "take generation produced no media asset".to_string()),
-            )
-        })?;
-
-        let take = self.create_take(
-            &shot.id,
-            modality,
-            &asset.id,
-            Some(&job_result.job.id),
-            &format!("Generated via {}", job_result.job.model_id),
-            true,
-        )?;
-
+                    .unwrap_or_else(|| "take generation produced no media".to_string()),
+            ));
+        }
         Ok(GeneratedTakeResult { take, job_result })
     }
 
-    /// Generates a `"music"` or `"sfx"` audio track and attaches it directly to the Video's Assembly.
+    /// Generates a `"music"` or `"sfx"` track and attaches it to the Video's
+    /// Assembly (attachment happens in the job finalizer).
     pub async fn generate_video_audio_track(
         &self,
         secrets: &SecretStore,
@@ -599,9 +678,9 @@ impl StudioStore {
         prompt: &str,
         confirm_paid: bool,
     ) -> Result<(AssemblyConfig, GenerationJobResult), CoreError> {
-        let gen_modality = match modality {
-            "music" => Modality::Music,
-            "sfx" => Modality::Sfx,
+        let (gen_modality, task) = match modality {
+            "music" => (Modality::Music, ProductionTask::Score),
+            "sfx" => (Modality::Sfx, ProductionTask::Sound),
             other => {
                 return Err(CoreError::InvalidInput(format!(
                     "generate_video_audio_track supports 'music' or 'sfx' (got '{other}')"
@@ -612,33 +691,43 @@ impl StudioStore {
         let detail = self.get_video_detail(video_id)?;
         let eff =
             self.get_effective_direction(&detail.video.project_id, Some(video_id), None, None)?;
-
-        let clean_prompt = if prompt.trim().is_empty() {
-            if !eff.audio_mood.is_empty() {
-                format!(
-                    "{} track for '{}': {}",
-                    modality, detail.video.title, eff.audio_mood
-                )
-            } else {
-                format!("Cinematic {} bed for '{}'", modality, detail.video.title)
-            }
-        } else {
-            prompt.trim().to_string()
-        };
-
         let total_ms: u64 = detail
             .shots
             .iter()
             .map(|s| u64::from(s.duration_ms))
             .sum::<u64>()
             .max(2000);
-        let dur_secs = ((total_ms as f32) / 1000.0).clamp(2.0, 20.0);
+        let dur_secs = ((total_ms as f32) / 1000.0).clamp(2.0, 180.0);
+
+        let clean_prompt = if prompt.trim().is_empty() {
+            let mood = if eff.audio_mood.is_empty() {
+                "cinematic, understated".to_string()
+            } else {
+                eff.audio_mood.clone()
+            };
+            if gen_modality == Modality::Music {
+                format!(
+                    "Instrumental film score for \"{}\", about {} seconds. Mood: {mood}. No vocals.",
+                    detail.video.title,
+                    dur_secs.round()
+                )
+            } else {
+                format!(
+                    "Ambient sound bed for \"{}\", about {} seconds: {mood}. No music, no speech.",
+                    detail.video.title,
+                    dur_secs.round()
+                )
+            }
+        } else {
+            prompt.trim().to_string()
+        };
 
         let job_result = self
             .run_generation_job(
                 secrets,
                 SubmitJobRequest {
                     project_id: Some(detail.video.project_id),
+                    task: Some(task),
                     target_kind: format!("assembly_{modality}"),
                     target_id: Some(video_id.to_string()),
                     modality: gen_modality,
@@ -654,57 +743,176 @@ impl StudioStore {
             )
             .await?;
 
-        let asset = job_result.output_asset.as_ref().ok_or_else(|| {
-            CoreError::Provider(
+        if job_result.output_asset.is_none() && job_result.job.status != JobStatus::Running {
+            return Err(CoreError::Provider(
                 job_result
                     .job
                     .error_message
                     .clone()
                     .unwrap_or_else(|| "audio track generation produced no asset".to_string()),
-            )
-        })?;
+            ));
+        }
+        let cfg = self.get_or_create_assembly(video_id)?;
+        Ok((cfg, job_result))
+    }
 
-        // Targeted atomic column update after async job completes so concurrent
-        // mix slider saves or parallel music/SFX generations are never clobbered.
+    /// Generates a storyboard still for a shot (set by the job finalizer).
+    pub async fn generate_shot_still(
+        &self,
+        secrets: &SecretStore,
+        shot_id: &str,
+        confirm_paid: bool,
+    ) -> Result<GenerationJobResult, CoreError> {
+        let ctx = self.shot_generation_context(shot_id)?;
+        let result = self
+            .run_job_with(
+                secrets,
+                SubmitJobRequest {
+                    project_id: Some(ctx.project_id.clone()),
+                    task: Some(ProductionTask::StoryboardStill),
+                    target_kind: "storyboard_still".to_string(),
+                    target_id: Some(shot_id.to_string()),
+                    modality: Modality::Image,
+                    prompt: ctx.prompt.clone(),
+                    negative_prompt: ctx.negative_prompt.clone(),
+                    reference_asset_ids: Vec::new(),
+                    provider_override: None,
+                    model_override: None,
+                    duration_secs: None,
+                    color_hex: None,
+                    confirm_paid,
+                },
+                JobExtras {
+                    references: ctx.references,
+                    ..JobExtras::default()
+                },
+            )
+            .await?;
+        if result.output_asset.is_none() && result.job.status != JobStatus::Running {
+            return Err(CoreError::Provider(
+                result.job.error_message.clone().unwrap_or_else(|| {
+                    "storyboard still generation did not produce an image".to_string()
+                }),
+            ));
+        }
+        Ok(result)
+    }
+
+    /// The take a job created, if any.
+    pub fn take_for_job(&self, job_id: &str) -> Result<Option<Take>, CoreError> {
+        let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM takes WHERE job_id = ?1 ORDER BY rowid DESC LIMIT 1",
+                params![job_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match id {
+            Some(id) => Ok(Some(load_take(&conn, &id)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Toggles whether a take's own audio is mixed into the cut.
+    pub fn set_take_use_audio(&self, take_id: &str, use_audio: bool) -> Result<Take, CoreError> {
+        let now_str = unix_millis().to_string();
+        let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let video_id: String = conn
+            .query_row(
+                "SELECT video_id FROM takes WHERE id = ?1",
+                params![take_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| CoreError::NotFound(format!("take {take_id}")))?;
+        conn.execute(
+            "UPDATE takes SET use_take_audio = ?2 WHERE id = ?1",
+            params![take_id, i64::from(use_audio)],
+        )?;
+        mark_video_assembly_stale(
+            &conn,
+            &video_id,
+            "Take audio changed — re-assemble master cut (free)",
+            &now_str,
+        )?;
+        load_take(&conn, take_id)
+    }
+
+    /// Attaches a generated music or SFX asset to a video's assembly.
+    pub(crate) fn attach_assembly_track(
+        &self,
+        video_id: &str,
+        modality: &str,
+        asset_id: &str,
+    ) -> Result<AssemblyConfig, CoreError> {
         let now_ms = unix_millis();
         let now_str = now_ms.to_string();
-        let updated = {
-            let mut conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let asm_id = next_id(&tx, "asm", now_ms)?;
-            tx.execute(
-                "INSERT OR IGNORE INTO assemblies (id, video_id, updated_at_ms) VALUES (?1, ?2, ?3)",
-                params![asm_id, video_id, now_str],
-            )?;
-            if modality == "music" {
-                tx.execute(
-                    "UPDATE assemblies
-                     SET music_asset_id = ?2,
-                         is_stale = CASE WHEN master_asset_id IS NOT NULL THEN 1 ELSE 0 END,
-                         stale_reason = CASE WHEN master_asset_id IS NOT NULL
-                             THEN 'Music track updated — re-assemble master cut (free)' ELSE NULL END,
-                         updated_at_ms = ?3
-                     WHERE video_id = ?1",
-                    params![video_id, asset.id, now_str],
-                )?;
-            } else {
-                tx.execute(
-                    "UPDATE assemblies
-                     SET sfx_asset_id = ?2,
-                         is_stale = CASE WHEN master_asset_id IS NOT NULL THEN 1 ELSE 0 END,
-                         stale_reason = CASE WHEN master_asset_id IS NOT NULL
-                             THEN 'SFX track updated — re-assemble master cut (free)' ELSE NULL END,
-                         updated_at_ms = ?3
-                     WHERE video_id = ?1",
-                    params![video_id, asset.id, now_str],
-                )?;
-            }
-            let cfg = load_assembly(&tx, video_id)?;
-            tx.commit()?;
-            cfg
+        let mut conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let asm_id = next_id(&tx, "asm", now_ms)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO assemblies (id, video_id, updated_at_ms) VALUES (?1, ?2, ?3)",
+            params![asm_id, video_id, now_str],
+        )?;
+        let (column, label) = if modality == "music" {
+            ("music_asset_id", "Music")
+        } else {
+            ("sfx_asset_id", "SFX")
         };
+        tx.execute(
+            &format!(
+                "UPDATE assemblies
+                 SET {column} = ?2,
+                     is_stale = CASE WHEN master_asset_id IS NOT NULL THEN 1 ELSE 0 END,
+                     stale_reason = CASE WHEN master_asset_id IS NOT NULL
+                         THEN '{label} track updated — re-assemble master cut (free)' ELSE NULL END,
+                     updated_at_ms = ?3
+                 WHERE video_id = ?1"
+            ),
+            params![video_id, asset_id, now_str],
+        )?;
+        let cfg = load_assembly(&tx, video_id)?;
+        tx.commit()?;
+        Ok(cfg)
+    }
+}
 
-        Ok((updated, job_result))
+/// Resolved audio/video sync plan for one shot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyncPlan {
+    /// The video model speaks the line in-picture.
+    pub joint: bool,
+}
+
+/// Whether a speaker tag marks an off-screen line (`V.O.`, `O.S.`, `O.C.`).
+pub fn is_off_screen_speaker(speaker: &str) -> bool {
+    let up = speaker.to_ascii_uppercase().replace(' ', "");
+    ["(V.O.)", "(O.S.)", "(O.C.)", "(VO)", "(OS)", "V.O.", "O.S."]
+        .iter()
+        .any(|t| up.contains(t))
+}
+
+/// Speaker name without screenplay extensions ("MARA (V.O.)" -> "MARA").
+pub fn clean_speaker(speaker: &str) -> String {
+    speaker.split('(').next().unwrap_or("").trim().to_string()
+}
+
+/// Decides joint vs split sync for a shot given the routed video model.
+pub fn plan_shot_sync(shot: &Shot, spec: &ModelSpec) -> Result<SyncPlan, CoreError> {
+    let can_joint = spec.has(Capability::VideoNativeAudio) && spec.has(Capability::VideoLipSync);
+    let has_line = !shot.dialogue_line.trim().is_empty();
+    let on_screen = has_line && !is_off_screen_speaker(&shot.dialogue_speaker);
+    match shot.sync_strategy.as_str() {
+        "joint" if !can_joint => Err(CoreError::InvalidInput(format!(
+            "{} can't speak dialogue in-picture. Switch this shot to split sync or route video to a model with lip-synced audio.",
+            spec.display_name
+        ))),
+        "joint" => Ok(SyncPlan { joint: has_line }),
+        "split" => Ok(SyncPlan { joint: false }),
+        _ => Ok(SyncPlan {
+            joint: on_screen && can_joint,
+        }),
     }
 }
 
@@ -760,6 +968,9 @@ pub(crate) fn load_take(conn: &Connection, take_id: &str) -> Result<Take, CoreEr
         trim_out_ms: Option<i64>,
         notes: String,
         created_at_ms: String,
+        has_audio: i64,
+        audio_role: String,
+        use_take_audio: i64,
     }
 
     let raw = conn
@@ -767,7 +978,8 @@ pub(crate) fn load_take(conn: &Connection, take_id: &str) -> Result<Take, CoreEr
             "SELECT t.id, t.shot_id, t.video_id, t.modality, t.take_number, t.asset_id,
                     m.blob_sha256, m.thumbnail_sha256, m.mime_type, t.job_id,
                     t.is_selected, t.is_stale, t.stale_reason, t.duration_ms,
-                    t.trim_in_ms, t.trim_out_ms, t.notes, t.created_at_ms
+                    t.trim_in_ms, t.trim_out_ms, t.notes, t.created_at_ms,
+                    t.has_audio, t.audio_role, t.use_take_audio
              FROM takes t
              JOIN media_assets m ON m.id = t.asset_id
              WHERE t.id = ?1",
@@ -792,6 +1004,9 @@ pub(crate) fn load_take(conn: &Connection, take_id: &str) -> Result<Take, CoreEr
                     trim_out_ms: r.get(15)?,
                     notes: r.get(16)?,
                     created_at_ms: r.get(17)?,
+                    has_audio: r.get(18)?,
+                    audio_role: r.get(19)?,
+                    use_take_audio: r.get(20)?,
                 })
             },
         )
@@ -817,6 +1032,9 @@ pub(crate) fn load_take(conn: &Connection, take_id: &str) -> Result<Take, CoreEr
         trim_out_ms: raw.trim_out_ms.and_then(|v| u32::try_from(v).ok()),
         notes: raw.notes,
         created_at_ms: raw.created_at_ms,
+        has_audio: raw.has_audio != 0,
+        audio_role: raw.audio_role,
+        use_take_audio: raw.use_take_audio != 0,
     })
 }
 
@@ -911,6 +1129,7 @@ mod tests {
     async fn take_selection_and_selective_staleness_never_invalidate_untouched_shots() {
         let dir = TempDir::new().expect("temp dir");
         let store = StudioStore::open_in_dir(dir.path()).expect("store");
+        store.set_demo_providers(true);
         let proj = store
             .create_project("Selective Staleness")
             .expect("project");
@@ -937,17 +1156,20 @@ mod tests {
             .generate_shot_take(&secrets, &shot1.id, "video", false)
             .await
             .expect("shot1 take 1")
-            .take;
+            .take
+            .expect("take created");
         let t1b = store
             .generate_shot_take(&secrets, &shot1.id, "video", false)
             .await
             .expect("shot1 take 2")
-            .take;
+            .take
+            .expect("take created");
         let t2a = store
             .generate_shot_take(&secrets, &shot2.id, "video", false)
             .await
             .expect("shot2 take 1")
-            .take;
+            .take
+            .expect("take created");
 
         assert_eq!(t1a.take_number, 1);
         assert_eq!(t1b.take_number, 2);
@@ -967,6 +1189,7 @@ mod tests {
         // Now edit ONLY Shot 1's dialogue -> ONLY Shot 1's takes & assembly go stale; Shot 2 stays fresh!
         store
             .update_shot(UpdateShotRequest {
+                sync_strategy: None,
                 shot_id: shot1.id.clone(),
                 title: shot1.title.clone(),
                 description: shot1.description.clone(),

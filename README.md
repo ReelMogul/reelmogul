@@ -37,6 +37,24 @@ python3 scripts/test_all.py
 - **Tier 2 (`npm run test:e2e:browser`):** Playwright Headless Chromium driving the real React UI against the standalone `reelmogul-server` binary (real `reelmogul-core` + SQLite + CAS media + restart survival).
 - **Tier 3 (`npm run test:e2e:tauri`):** WebdriverIO (`@wdio/tauri-service`, embedded provider behind `--features test-webdriver`) driving the real compiled Tauri 2 binary under `xvfb-run` across process restarts.
 
+Automated tiers never reach real AI providers: they use mock provider servers that speak each provider's wire format, and `REELMOGUL_DEMO_PROVIDERS=1` lets the offline demo stand in during first-run setup.
+
+## AI Services
+
+ReelMogul routes each production task (screenplays, storyboard frames, shot takes, dialogue, score, sound…) to a connected model that can actually do it. Supported services: **Anthropic**, **OpenAI**, **Google (Gemini API)**, **Venice**, **Ollama**, and any OpenAI-compatible local server. Connect them in the app: first-run setup opens the studio only after writing and image generation are proven working. See [docs/ai-services.md](docs/ai-services.md) for the capability model, audio/video sync, and durable remote jobs.
+
+### Live proof (spends real money)
+
+After connecting services in the app (keys live in the OS keychain), run the opt-in live suite. It smoke-tests every connected provider and category, then makes a short film end to end, inside a fresh studio with a hard budget cap:
+
+```bash
+REELMOGUL_LIVE=1 cargo run -p reelmogul-core --example live_proof -- --cap-usd 75
+# --smoke / --film to run one part, --providers google,venice to limit,
+# --dry-run to rehearse the whole flow for free on the offline demo.
+```
+
+The run folder (default `~/ReelMogul Live Proof/`) holds `report.md` and every output, including the assembled film.
+
 ## Licensing
 
 Copyright 2026 Bloq Inc.

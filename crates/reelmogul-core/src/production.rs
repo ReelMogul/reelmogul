@@ -11,7 +11,9 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
+use crate::ai::RefRole;
 use crate::error::CoreError;
+use crate::generation::LabeledRef;
 use crate::library::{CreateElementRequest, ElementKind};
 use crate::media::MediaKind;
 use crate::storage::{StudioStore, next_id, unix_millis};
@@ -79,6 +81,38 @@ pub struct Shot {
     pub stale_reason: Option<String>,
     pub created_at_ms: String,
     pub updated_at_ms: String,
+    /// Audio/video sync: `auto`, `joint` (the video model speaks the line
+    /// lip-synced) or `split` (silent/ambient picture + cast-voice TTS).
+    #[serde(default = "default_sync_strategy")]
+    pub sync_strategy: String,
+}
+
+fn default_sync_strategy() -> String {
+    "auto".to_string()
+}
+
+/// Generation inputs for one shot (see `StudioStore::shot_generation_context`).
+#[derive(Debug, Clone)]
+pub struct ShotGenContext {
+    pub project_id: String,
+    pub shot: Shot,
+    /// Full prompt for stills (includes the dialogue line as action).
+    pub prompt: String,
+    /// Picture-only prompt for video takes (dialogue goes via audio intent).
+    pub visual_prompt: String,
+    pub negative_prompt: Option<String>,
+    pub references: Vec<LabeledRef>,
+    pub audio_mood: String,
+}
+
+/// Reference role for a Library element kind.
+pub fn ref_role_for(kind: ElementKind) -> RefRole {
+    match kind {
+        ElementKind::Character | ElementKind::Creature | ElementKind::Costume => RefRole::Character,
+        ElementKind::Location => RefRole::Location,
+        ElementKind::Style => RefRole::Style,
+        _ => RefRole::Object,
+    }
 }
 
 /// Complete scene-and-shot breakdown returned for Writer's Room / Storyboard.
@@ -163,6 +197,9 @@ pub struct UpdateShotRequest {
     pub linked_element_ids: Vec<String>,
     #[serde(default)]
     pub linked_collection_ids: Vec<String>,
+    /// `auto`, `joint` or `split`; omitted = unchanged.
+    #[serde(default)]
+    pub sync_strategy: Option<String>,
 }
 
 fn default_framing() -> String {
@@ -209,6 +246,32 @@ pub struct ParsedShot {
     pub lens_mm: u32,
     pub duration_ms: u32,
     pub character_names: Vec<String>,
+}
+
+/// Appended to every shot prompt: one continuous, clean film frame.
+pub const CLEAN_FRAME: &str = "One continuous cinematic shot filling the whole frame: no on-screen text, captions, subtitles, labels, slates, timecodes, watermarks, split screens or panels";
+
+/// Whether `text` names `name` as a whole word (case-insensitive; matches
+/// possessives like "JONAS'S" and names followed by punctuation).
+pub fn mentions_name(text: &str, name: &str) -> bool {
+    let name = name.trim().to_lowercase();
+    if name.is_empty() {
+        return false;
+    }
+    let hay = text.to_lowercase();
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut from = 0;
+    while let Some(pos) = hay[from..].find(&name) {
+        let start = from + pos;
+        let end = start + name.len();
+        let before_ok = hay[..start].chars().next_back().is_none_or(|c| !is_word(c));
+        let after_ok = hay[end..].chars().next().is_none_or(|c| !is_word(c));
+        if before_ok && after_ok {
+            return true;
+        }
+        from = end;
+    }
+    false
 }
 
 /// Deterministically parses `.txt`, `.md`, or `.fountain` screenplays into
@@ -373,6 +436,8 @@ fn parse_scene_body_into_shots(
     char_set: &mut BTreeSet<String>,
 ) -> Vec<ParsedShot> {
     let mut shots: Vec<ParsedShot> = Vec::new();
+    // Most recent action paragraph: what the camera sees while a line is said.
+    let mut last_action = String::new();
     let mut i = 0;
 
     while i < lines.len() {
@@ -410,10 +475,15 @@ fn parse_scene_body_into_shots(
                 char_set.insert(speaker.clone());
                 let words = dialogue.split_whitespace().count() as u32;
                 let dur = (1500 + words.saturating_mul(320)).clamp(2000, 6000);
-                let desc = if paren_note.is_empty() {
-                    format!("{speaker} delivers line in {location}.")
+                let how = if paren_note.is_empty() {
+                    String::new()
                 } else {
-                    format!("{speaker} ({paren_note}) delivers line in {location}.")
+                    format!(" ({paren_note})")
+                };
+                let desc = if last_action.is_empty() {
+                    format!("{speaker} speaks{how} in {location}.")
+                } else {
+                    format!("{speaker} speaks{how}. {last_action}")
                 };
                 shots.push(ParsedShot {
                     title: format!("{speaker} Close-Up"),
@@ -476,6 +546,7 @@ fn parse_scene_body_into_shots(
             i += 1;
         }
         let action = action_parts.join(" ");
+        last_action = action.clone();
         let is_first = shots.is_empty();
         shots.push(ParsedShot {
             title: if is_first {
@@ -728,7 +799,7 @@ impl StudioStore {
             "INSERT INTO videos (
                 id, project_id, title, episode_number, synopsis, script_text,
                 fps_num, fps_den, width, height, created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 24, 1, 640, 360, ?7, ?7)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 24, 1, 1280, 720, ?7, ?7)",
             params![
                 id,
                 req.project_id,
@@ -927,7 +998,19 @@ impl StudioStore {
                     if let Some(lid) = loc_elem_id {
                         linked_ids.push(lid.clone());
                     }
-                    for ch_name in &sh.character_names {
+                    // Speakers, plus every known character the action text
+                    // names: a shot that shows MARA must carry MARA's
+                    // reference sheet even when she has no line in it.
+                    let mut names: Vec<String> = sh.character_names.clone();
+                    for (kind, key) in elem_by_key.keys() {
+                        if *kind == ElementKind::Character
+                            && mentions_name(&format!("{} {}", sh.title, sh.description), key)
+                            && !names.iter().any(|n| n.eq_ignore_ascii_case(key))
+                        {
+                            names.push(key.clone());
+                        }
+                    }
+                    for ch_name in &names {
                         if let Some(cid) =
                             elem_by_key.get(&(ElementKind::Character, ch_name.to_ascii_lowercase()))
                             && !linked_ids.contains(cid)
@@ -1032,6 +1115,17 @@ impl StudioStore {
         if updated == 0 {
             return Err(CoreError::NotFound(format!("shot {}", req.shot_id)));
         }
+        if let Some(strategy) = req.sync_strategy.as_deref().map(str::trim) {
+            if !matches!(strategy, "auto" | "joint" | "split") {
+                return Err(CoreError::InvalidInput(format!(
+                    "sync strategy must be auto, joint or split (got '{strategy}')"
+                )));
+            }
+            tx.execute(
+                "UPDATE shots SET sync_strategy = ?2 WHERE id = ?1",
+                params![req.shot_id, strategy],
+            )?;
+        }
         let shot = load_shot(&tx, &req.shot_id)?;
         // Selective staleness: editing this shot invalidates ONLY this shot's takes
         // and its parent video's master assembly — untouched shots stay fresh!
@@ -1107,6 +1201,12 @@ impl StudioStore {
     }
 
     /// Assigns an image storyboard still `MediaAsset` to a Shot and clears its stale flag.
+    /// Loads one shot.
+    pub fn get_shot(&self, shot_id: &str) -> Result<Shot, CoreError> {
+        let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        load_shot(&conn, shot_id)
+    }
+
     pub fn set_shot_still(&self, shot_id: &str, asset_id: &str) -> Result<Shot, CoreError> {
         let now_str = unix_millis().to_string();
         let mut conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
@@ -1149,12 +1249,25 @@ impl StudioStore {
         Ok(shot)
     }
 
-    /// Builds the reference-aware multimodal prompt & reference asset IDs for a Shot,
-    /// combining Effective Creative Direction + Linked Locked Cast/Location sheets + Shot specs.
+    /// Builds the reference-aware prompt & reference asset IDs for a Shot
+    /// (kept for callers that only need ids; see [`Self::shot_generation_context`]).
     pub fn build_shot_generation_context(
         &self,
         shot_id: &str,
     ) -> Result<(String, String, Option<String>, Vec<String>), CoreError> {
+        let ctx = self.shot_generation_context(shot_id)?;
+        Ok((
+            ctx.project_id,
+            ctx.prompt,
+            ctx.negative_prompt,
+            ctx.references.into_iter().map(|r| r.asset_id).collect(),
+        ))
+    }
+
+    /// Everything needed to generate media for a Shot: Effective Creative
+    /// Direction, linked locked cast/location references (labeled with their
+    /// role so models know who is who), and the shot specs.
+    pub fn shot_generation_context(&self, shot_id: &str) -> Result<ShotGenContext, CoreError> {
         let (shot, project_id): (Shot, String) = {
             let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
             let shot = load_shot(&conn, shot_id)?;
@@ -1173,10 +1286,20 @@ impl StudioStore {
             Some(&shot.id),
         )?;
 
-        let mut ref_asset_ids: Vec<String> = Vec::new();
+        const MAX_REFS: usize = 6;
+        let mut refs: Vec<LabeledRef> = Vec::new();
+        let push_ref = |refs: &mut Vec<LabeledRef>, asset_id: &str, role: RefRole, label: &str| {
+            if refs.len() < MAX_REFS && !refs.iter().any(|r| r.asset_id == asset_id) {
+                refs.push(LabeledRef {
+                    asset_id: asset_id.to_string(),
+                    role,
+                    label: label.to_string(),
+                });
+            }
+        };
         let mut cast_notes: Vec<String> = Vec::new();
 
-        // Pull image cover assets & prompt notes from linked Library elements (respecting pinned revisions!)
+        // Linked Library elements (respecting pinned revisions).
         let project_elements = self.list_library_elements(Some(&project_id), true, None)?;
         for elem_id in &shot.linked_element_ids {
             if let Some(elem) = project_elements.iter().find(|e| &e.id == elem_id) {
@@ -1185,30 +1308,26 @@ impl StudioStore {
                     desc.push_str(&format!(": {}", elem.prompt_notes));
                 }
                 cast_notes.push(desc);
+                let role = ref_role_for(elem.kind);
                 for ea in elem
                     .assets
                     .iter()
                     .filter(|ea| ea.asset.kind == MediaKind::Image)
                     .take(2)
                 {
-                    if !ref_asset_ids.contains(&ea.asset_id) && ref_asset_ids.len() < 6 {
-                        ref_asset_ids.push(ea.asset_id.clone());
-                    }
+                    push_ref(&mut refs, &ea.asset_id, role, &elem.name);
                 }
             }
         }
 
-        // Also pull image references from any linked Collections on this shot
-        if !shot.linked_collection_ids.is_empty() && ref_asset_ids.len() < 6 {
+        // Linked Collections.
+        if !shot.linked_collection_ids.is_empty() && refs.len() < MAX_REFS {
             let collections = self.list_collections(Some(&project_id), true)?;
             for coll_id in &shot.linked_collection_ids {
                 if let Some(coll) = collections.iter().find(|c| &c.id == coll_id) {
                     for item in &coll.items {
-                        if ref_asset_ids.len() >= 6 {
-                            break;
-                        }
-                        if item.item_type == "asset" && !ref_asset_ids.contains(&item.item_id) {
-                            ref_asset_ids.push(item.item_id.clone());
+                        if item.item_type == "asset" {
+                            push_ref(&mut refs, &item.item_id, RefRole::Object, "");
                         } else if item.item_type == "element"
                             && let Some(elem) =
                                 project_elements.iter().find(|e| e.id == item.item_id)
@@ -1216,46 +1335,73 @@ impl StudioStore {
                                 .assets
                                 .iter()
                                 .find(|ea| ea.asset.kind == MediaKind::Image)
-                            && !ref_asset_ids.contains(&img.asset_id)
                         {
-                            ref_asset_ids.push(img.asset_id.clone());
+                            push_ref(
+                                &mut refs,
+                                &img.asset_id,
+                                ref_role_for(elem.kind),
+                                &elem.name,
+                            );
                         }
                     }
                 }
             }
         }
 
-        let mut sections = Vec::new();
+        let mut visual = Vec::new();
         if !eff.compiled_prompt_prefix.is_empty() {
-            sections.push(eff.compiled_prompt_prefix);
+            visual.push(eff.compiled_prompt_prefix.clone());
         }
-        sections.push(format!(
-            "Shot {}: {} ({} framing, {}mm lens, {} camera)",
-            shot.shot_number, shot.title, shot.framing, shot.lens_mm, shot.camera_movement
-        ));
+        // Describe the picture, then the camera as an instruction. Labels
+        // like "Shot 6: Establishing (24mm lens)" get drawn into the frame
+        // as slates and captions by image/video models (seen in the first
+        // real film review), so no shot numbers or headers go in.
         if !shot.description.is_empty() {
-            sections.push(shot.description.clone());
+            visual.push(shot.description.clone());
+        } else {
+            visual.push(shot.title.clone());
         }
+        visual.push(format!(
+            "Filmed as a {} shot on a {}mm lens, camera {}",
+            shot.framing.to_lowercase(),
+            shot.lens_mm,
+            match shot.camera_movement.to_lowercase().as_str() {
+                "static" => "locked off".to_string(),
+                other => other.to_string(),
+            }
+        ));
         if !shot.lighting_note.is_empty() {
-            sections.push(format!("Lighting note: {}", shot.lighting_note));
-        }
-        if !shot.dialogue_line.is_empty() {
-            sections.push(format!(
-                "Action/Dialogue ({}): \"{}\"",
-                shot.dialogue_speaker, shot.dialogue_line
-            ));
+            visual.push(format!("Lighting note: {}", shot.lighting_note));
         }
         if !cast_notes.is_empty() {
-            sections.push(format!("Continuity references: {}", cast_notes.join("; ")));
+            visual.push(format!("Continuity references: {}", cast_notes.join("; ")));
         }
-
-        let prompt = sections.join(". ");
-        let neg = if eff.negative_prompt.is_empty() {
+        visual.push(CLEAN_FRAME.to_string());
+        let visual_prompt = visual.join(". ");
+        // Stills benefit from knowing the line (expression, gesture); video
+        // takes carry dialogue only through their audio intent.
+        let prompt = if shot.dialogue_line.is_empty() {
+            visual_prompt.clone()
+        } else {
+            format!(
+                "{visual_prompt}. Action/Dialogue ({}): \"{}\"",
+                shot.dialogue_speaker, shot.dialogue_line
+            )
+        };
+        let negative_prompt = if eff.negative_prompt.is_empty() {
             None
         } else {
-            Some(eff.negative_prompt)
+            Some(eff.negative_prompt.clone())
         };
-        Ok((project_id, prompt, neg, ref_asset_ids))
+        Ok(ShotGenContext {
+            project_id,
+            prompt,
+            visual_prompt,
+            negative_prompt,
+            references: refs,
+            audio_mood: eff.audio_mood.clone(),
+            shot,
+        })
     }
 
     /// Computes the live "Next Step" Production Guide for a Project.
@@ -1501,6 +1647,7 @@ pub(crate) fn load_shot(conn: &Connection, shot_id: &str) -> Result<Shot, CoreEr
         stale_reason: Option<String>,
         created_at_ms: String,
         updated_at_ms: String,
+        sync_strategy: String,
     }
 
     let raw = conn
@@ -1509,7 +1656,7 @@ pub(crate) fn load_shot(conn: &Connection, shot_id: &str) -> Result<Shot, CoreEr
                     s.dialogue_speaker, s.dialogue_line, s.framing, s.camera_movement, s.lens_mm,
                     s.lighting_note, s.duration_ms, s.still_asset_id, m.blob_sha256,
                     s.linked_element_ids_json, s.linked_collection_ids_json, s.is_stale,
-                    s.stale_reason, s.created_at_ms, s.updated_at_ms
+                    s.stale_reason, s.created_at_ms, s.updated_at_ms, s.sync_strategy
              FROM shots s
              LEFT JOIN media_assets m ON m.id = s.still_asset_id
              WHERE s.id = ?1",
@@ -1537,6 +1684,7 @@ pub(crate) fn load_shot(conn: &Connection, shot_id: &str) -> Result<Shot, CoreEr
                     stale_reason: r.get(18)?,
                     created_at_ms: r.get(19)?,
                     updated_at_ms: r.get(20)?,
+                    sync_strategy: r.get(21)?,
                 })
             },
         )
@@ -1565,11 +1713,37 @@ pub(crate) fn load_shot(conn: &Connection, shot_id: &str) -> Result<Shot, CoreEr
         stale_reason: raw.stale_reason,
         created_at_ms: raw.created_at_ms,
         updated_at_ms: raw.updated_at_ms,
+        sync_strategy: raw.sync_strategy,
     })
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn names_match_whole_words_and_possessives_only() {
+        assert!(mentions_name(
+            "Green radar light washes over MARA, 40s.",
+            "mara"
+        ));
+        assert!(mentions_name("the beam crosses JONAS'S face", "jonas"));
+        assert!(!mentions_name("A MARATHON of static.", "mara"));
+        assert!(!mentions_name("", "mara"));
+    }
+
+    #[test]
+    fn dialogue_shots_carry_the_action_the_camera_sees() {
+        let p = parse_screenplay(
+            "INT. HARBOR OFFICE - NIGHT\n\nMARA leans close to the radar scope.\n\nMARA\nNothing out there.\n",
+        );
+        let shots = &p.scenes[0].shots;
+        assert_eq!(shots.len(), 2);
+        assert_eq!(
+            shots[1].description,
+            "Mara speaks. MARA leans close to the radar scope."
+        );
+        assert!(!shots[1].description.contains("delivers line"));
+    }
+
     use super::*;
     use tempfile::TempDir;
 
@@ -1621,6 +1795,7 @@ Frost crawls across the circular steel hatch as the beacon pulses amber.
     fn analyzes_two_episodes_and_reuses_cast_and_locations() {
         let dir = TempDir::new().expect("temp dir");
         let store = StudioStore::open_in_dir(dir.path()).expect("store");
+        store.set_demo_providers(true);
         let proj = store.create_project("Frontier Station").expect("project");
 
         // Episode 1 creates Captain Mara, Director Vance, and 2 Locations
