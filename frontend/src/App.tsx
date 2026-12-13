@@ -13,7 +13,8 @@ import type {
 import { DirectorBarModal } from "./components/DirectorBarModal";
 import { ProductionGuideBanner } from "./components/ProductionGuideBanner";
 import { Sidebar } from "./components/Sidebar";
-import { WelcomeModal } from "./components/WelcomeModal";
+import { ConnectDrawer } from "./components/setup/ConnectDrawer";
+import { SetupScreen } from "./components/setup/SetupScreen";
 import { setMediaBaseUrl } from "./lib/mediaUrl";
 import type { RoomId } from "./lib/rooms";
 import { CreativeDirectionRoom } from "./rooms/CreativeDirectionRoom";
@@ -35,11 +36,13 @@ export default function App() {
   const [ping, setPing] = useState<PingInfo | null>(null);
   const [settings, setSettings] = useState<StudioSettings>({
     theme: "dark",
-    ai_mode: "demo",
+    ai_mode: "keys",
     onboarding_completed: true,
   });
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [welcomeOpen, setWelcomeOpen] = useState(false);
+  const [connectSignal, setConnectSignal] = useState(0);
+  const [servicesNonce, setServicesNonce] = useState(0);
 
   const [projects, setProjects] = useState<Project[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
@@ -108,9 +111,8 @@ export default function App() {
       setProjects(projectList);
       setSettings(loadedSettings);
       setSettingsLoaded(true);
-      if (!loadedSettings.onboarding_completed) {
-        setWelcomeOpen(true);
-      }
+      // First-run setup stays up until the server confirms it is finished.
+      setWelcomeOpen(!loadedSettings.onboarding_completed);
       setActiveProjectId((prev) => {
         if (prev && projectList.some((p) => p.id === prev)) return prev;
         return projectList[0]?.id ?? null;
@@ -277,7 +279,7 @@ export default function App() {
         onSelectProject={setActiveProjectId}
         theme={settings.theme === "light" ? "light" : "dark"}
         onToggleTheme={handleToggleTheme}
-        onOpenWelcome={() => setWelcomeOpen(true)}
+        onOpenConnect={() => setConnectSignal((n) => n + 1)}
         ping={ping}
         guide={guide}
       />
@@ -347,6 +349,7 @@ export default function App() {
             />
           ) : (
             <ProductionOfficeRoom
+              key={servicesNonce}
               activeProjectId={activeProjectId}
               onMediaGenerated={refresh}
             />
@@ -366,11 +369,18 @@ export default function App() {
         }}
       />
 
+      <ConnectDrawer
+        openSignal={connectSignal}
+        onChanged={() => setServicesNonce((n) => n + 1)}
+      />
+
       {settingsLoaded && welcomeOpen && ping && (
-        <WelcomeModal
-          settings={settings}
+        <SetupScreen
           dataDir={ping.data_dir}
-          onComplete={handleSaveSettings}
+          onDone={async () => {
+            setWelcomeOpen(false);
+            await refresh();
+          }}
         />
       )}
     </div>

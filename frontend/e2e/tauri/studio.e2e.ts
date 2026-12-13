@@ -26,8 +26,8 @@ describe("Tier 3: Real Compiled Tauri 2 Binary E2E", () => {
     );
 
     if (MODE === "verify-persisted") {
-      // Welcome modal should remain dismissed after restart
-      const modals = await $$('[data-testid="welcome-modal"]');
+      // First-run setup should stay finished after restart
+      const modals = await $$('[data-testid="setup-screen"]');
       assert.equal(modals.length, 0);
 
       const countEl = await $('[data-testid="project-count"]');
@@ -72,10 +72,18 @@ describe("Tier 3: Real Compiled Tauri 2 Binary E2E", () => {
       return;
     }
 
-    // Complete first-run Welcome Sheet
-    const welcomeStart = await $('[data-testid="welcome-start-btn"]');
-    await welcomeStart.waitForDisplayed({ timeout: 10_000 });
-    await welcomeStart.click();
+    // First-run setup: run the screen test, then open the studio
+    const writeTest = await $('[data-testid="run-test-screenplay"]');
+    await writeTest.waitForDisplayed({ timeout: 10_000 });
+    await writeTest.click();
+    await (await $('[data-testid="screen-test-logline"]')).waitForDisplayed({ timeout: 15_000 });
+    await (await $('[data-testid="run-test-storyboard_still"]')).click();
+    await (await $('[data-testid="screen-test-frame"]')).waitForDisplayed({ timeout: 15_000 });
+    await (await $('[data-testid="setup-open-studio"]')).click();
+    await (await $('[data-testid="setup-screen"]')).waitForDisplayed({
+      reverse: true,
+      timeout: 10_000,
+    });
 
     const dataDirEl = await $('[data-testid="data-dir"]');
     await dataDirEl.waitForDisplayed({ timeout: 10_000 });

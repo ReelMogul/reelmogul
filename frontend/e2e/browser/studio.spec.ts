@@ -8,6 +8,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { MOCK_LOGLINE, startMockProviders } from "./mockProviders";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../../..");
 const SERVER_NAME =
@@ -72,6 +73,7 @@ function startServer(
   dataDir: string,
   port: number,
   token: string,
+  extraEnv: Record<string, string> = { REELMOGUL_DEMO_PROVIDERS: "1" },
 ): ChildProcess {
   if (!fs.existsSync(SERVER_BIN)) {
     throw new Error(
@@ -86,6 +88,13 @@ function startServer(
       REELMOGUL_SERVER_PORT: String(port),
       REELMOGUL_SERVER_TOKEN: token,
       REELMOGUL_ALLOWED_ORIGIN: "http://127.0.0.1:1420",
+      // Never reach real providers from tests.
+      REELMOGUL_ANTHROPIC_BASE_URL: "http://127.0.0.1:9",
+      REELMOGUL_OPENAI_BASE_URL: "http://127.0.0.1:9",
+      REELMOGUL_GOOGLE_BASE_URL: "http://127.0.0.1:9",
+      REELMOGUL_VENICE_BASE_URL: "http://127.0.0.1:9",
+      REELMOGUL_OLLAMA_BASE_URL: "http://127.0.0.1:9",
+      ...extraEnv,
     },
     stdio: ["ignore", "ignore", "pipe"],
   });
@@ -93,6 +102,19 @@ function startServer(
     process.stderr.write(`[server stderr] ${chunk}`);
   });
   return child;
+}
+
+/** First-run setup in test mode: the offline demo stands in for real
+ *  services, but the screen test must still run before the studio opens. */
+async function completeSetup(page: import("@playwright/test").Page): Promise<void> {
+  await expect(page.getByTestId("setup-screen")).toBeVisible();
+  await expect(page.getByTestId("setup-open-studio")).toBeDisabled();
+  await page.getByTestId("run-test-screenplay").click();
+  await expect(page.getByTestId("screen-test-logline")).toBeVisible();
+  await page.getByTestId("run-test-storyboard_still").click();
+  await expect(page.getByTestId("screen-test-frame")).toBeVisible();
+  await page.getByTestId("setup-open-studio").click();
+  await expect(page.getByTestId("setup-screen")).toHaveCount(0);
 }
 
 async function stopProcess(child: ChildProcess | null): Promise<void> {
@@ -147,10 +169,7 @@ test("Phase 1 Tier 2: Welcome Sheet, Apple shell, theme, CAS media upload + Rang
     await page.goto("/");
 
     // First-run Welcome Sheet (zero login!)
-    await expect(page.getByTestId("welcome-modal")).toBeVisible();
-    await page.getByTestId("ai-mode-demo").click();
-    await page.getByTestId("welcome-start-btn").click();
-    await expect(page.getByTestId("welcome-modal")).toHaveCount(0);
+    await completeSetup(page);
 
     await expect(page.getByTestId("status-badge")).toContainText("ok");
     await expect(page.getByTestId("data-dir")).toHaveText(dataDir);
@@ -181,7 +200,8 @@ test("Phase 1 Tier 2: Welcome Sheet, Apple shell, theme, CAS media upload + Rang
     await page.getByTestId("generate-demo-clip-btn").click();
     const video = page.getByTestId("theater-video");
     await expect(video).toBeVisible();
-    await expect(page.getByTestId("asset-count")).toHaveText("1");
+    // The setup screen test's frame is the first asset.
+    await expect(page.getByTestId("asset-count")).toHaveText("2");
 
     const seekResult = await page.evaluate(async () => {
       const el = document.querySelector<HTMLVideoElement>(
@@ -231,7 +251,7 @@ test("Phase 1 Tier 2: Welcome Sheet, Apple shell, theme, CAS media upload + Rang
 
     // Upload a real PNG image via file input -> verify it displays in MediaTheater
     await page.getByTestId("media-upload-input").setInputFiles(SAMPLE_PNG);
-    await expect(page.getByTestId("asset-count")).toHaveText("2");
+    await expect(page.getByTestId("asset-count")).toHaveText("3");
     await expect(page.getByTestId("theater-image")).toBeVisible();
 
     // Test Light mode toggle & capture Light screenshot
@@ -258,13 +278,13 @@ test("Phase 1 Tier 2: Welcome Sheet, Apple shell, theme, CAS media upload + Rang
     await waitForHealth(serverUrl, server);
 
     await page.reload();
-    await expect(page.getByTestId("welcome-modal")).toHaveCount(0);
+    await expect(page.getByTestId("setup-screen")).toHaveCount(0);
     await expect(page.getByTestId("studio-shell")).toHaveAttribute(
       "data-theme",
       "light",
     );
     await expect(page.getByTestId("project-count")).toHaveText("1");
-    await expect(page.getByTestId("asset-count")).toHaveText("2");
+    await expect(page.getByTestId("asset-count")).toHaveText("3");
     await expect(page.getByTestId("project-name")).toHaveText(
       "Frontier Station",
     );
@@ -322,34 +342,27 @@ test("Phase 2 Tier 2: Production Office providers, masked secrets, routing, dura
     );
 
     await page.goto("/");
-    await expect(page.getByTestId("welcome-modal")).toBeVisible();
-    await page.getByTestId("welcome-start-btn").click();
-    await expect(page.getByTestId("welcome-modal")).toHaveCount(0);
+    await completeSetup(page);
 
     // Navigate to Production Office
     await page.getByTestId("nav-room-production-office").click();
     await expect(page.getByTestId("production-office-room")).toBeVisible();
 
-    // 1. Save a fake Gemini key into isolated secrets.env -> verify masked preview (never raw key!)
-    await page
-      .getByTestId("secret-input-gemini")
-      .fill("AIzaSyFakeSecretTestKey9876");
-    await page.getByTestId("save-secret-gemini").click();
-    await expect(page.getByTestId("secret-status-gemini")).toContainText(
-      "AIza••••9876",
-    );
-    await expect(page.getByTestId("secret-status-gemini")).not.toContainText(
-      "FakeSecretTestKey",
-    );
+    // 1. Paste a Google-looking key: recognized from its prefix, stored in the
+    //    isolated secrets file, verified (unreachable in tests -> a direction,
+    //    not a raw error), and only ever shown masked.
+    await page.getByTestId("paste-key-input").fill("AIzaSyFakeSecretTestKey9876");
+    await page.getByTestId("paste-key-connect").click();
+    await expect(page.getByTestId("paste-key-result")).toContainText("Google");
+    await expect(page.getByTestId("paste-key-result")).toContainText("couldn't be reached");
+    await expect(page.getByTestId("provider-state-google")).toHaveText("Needs attention");
+    await page.getByTestId("provider-row-google").getByRole("button").first().click();
+    await expect(page.getByTestId("provider-detail-google")).toContainText("AIza••••9876");
+    await expect(page.getByTestId("crew-panel")).not.toContainText("FakeSecretTestKey");
 
-    // 2. Test Built-in Demo provider connection & discover models
-    await page.getByTestId("test-provider-demo").click();
-    await expect(page.getByTestId("test-result-demo")).toContainText(
-      "Built-in offline FFmpeg",
-    );
-    await expect(page.getByTestId("test-result-demo")).toContainText(
-      "demo-image-v1",
-    );
+    // 2. The offline demo is on only because this is a test run.
+    await expect(page.getByTestId("provider-state-demo")).toHaveText("On (test mode)");
+    await expect(page.getByTestId("task-route-select-storyboard_still")).toBeVisible();
 
     // 3. Run Quick Test Bench Image generation -> verify durable job + rendered PNG
     await page.getByTestId("sandbox-modality-image").click();
@@ -383,7 +396,8 @@ test("Phase 2 Tier 2: Production Office providers, masked secrets, routing, dura
 
     // 5. Verify both jobs appear in Jobs Queue tab
     await page.getByTestId("office-tab-jobs").click();
-    await expect(page.getByTestId("job-row")).toHaveCount(2);
+    // 2 screen-test jobs from setup + 2 Quick Test Bench jobs.
+    await expect(page.getByTestId("job-row")).toHaveCount(4);
 
     // 6. Update Monthly Spend Cap in Budget tab
     await page.getByTestId("office-tab-budget").click();
@@ -393,12 +407,11 @@ test("Phase 2 Tier 2: Production Office providers, masked secrets, routing, dura
       "$12.50",
     );
 
-    // Delete stored Gemini key cleanly
+    // Remove the stored Google key cleanly
     await page.getByTestId("office-tab-providers").click();
-    await page.getByTestId("delete-secret-gemini").click();
-    await expect(page.getByTestId("provider-badge-gemini")).toHaveText(
-      "No Key",
-    );
+    await page.getByTestId("provider-row-google").getByRole("button").first().click();
+    await page.getByTestId("disconnect-google").click();
+    await expect(page.getByTestId("provider-state-google")).toHaveText("Add a key");
 
     // Capture Light Mode screenshot of Production Office
     await page.getByTestId("theme-toggle").click();
@@ -415,7 +428,8 @@ test("Phase 2 Tier 2: Production Office providers, masked secrets, routing, dura
     await page.reload();
     await page.getByTestId("nav-room-production-office").click();
     await page.getByTestId("office-tab-jobs").click();
-    await expect(page.getByTestId("job-row")).toHaveCount(2);
+    // 2 screen-test jobs from setup + 2 Quick Test Bench jobs.
+    await expect(page.getByTestId("job-row")).toHaveCount(4);
     await page.getByTestId("office-tab-budget").click();
     await expect(page.getByTestId("budget-cap-display")).toContainText(
       "$12.50",
@@ -425,6 +439,113 @@ test("Phase 2 Tier 2: Production Office providers, masked secrets, routing, dura
     expect(pageErrors, "unexpected uncaught page errors").toEqual([]);
   } finally {
     await stopProcess(server);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("First-run setup: real services by capability, gated on a proven screen test, survives restart", async ({
+  page,
+}) => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "reelmogul-tier2-setup-"));
+  const serverPort = await allocateFreePort();
+  const serverToken = crypto.randomBytes(32).toString("hex");
+  const serverUrl = `http://127.0.0.1:${serverPort}`;
+  const mock = await startMockProviders(SAMPLE_PNG);
+  // No demo: only real (mocked) Anthropic + Google can open the studio.
+  const env = {
+    REELMOGUL_ANTHROPIC_BASE_URL: mock.url,
+    REELMOGUL_GOOGLE_BASE_URL: mock.url,
+  };
+  let server: ChildProcess | null = startServer(dataDir, serverPort, serverToken, env);
+  const consoleErrors: string[] = [];
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+
+  try {
+    await waitForHealth(serverUrl, server);
+    await page.addInitScript(
+      (conn: { base_url: string; token: string; media_base_url: string }) => {
+        (window as unknown as { __REELMOGUL_SERVER__: typeof conn }).__REELMOGUL_SERVER__ = conn;
+      },
+      { base_url: serverUrl, token: serverToken, media_base_url: `${serverUrl}/m/${serverToken}` },
+    );
+    await page.goto("/");
+
+    // Nothing connected: the studio can't open, and the sheet says why.
+    await expect(page.getByTestId("setup-screen")).toBeVisible();
+    await expect(page.getByTestId("setup-open-studio")).toBeDisabled();
+    await expect(page.getByTestId("setup-blocker")).toHaveText("Connect a service that writes.");
+    await expect(page.getByTestId("run-test-screenplay")).toBeDisabled();
+    await expect(page.getByTestId("connect-suggestion")).toContainText("Venice");
+
+    // A refused key gets a direction, not a raw error.
+    await page.getByTestId("paste-key-input").fill("sk-ant-api03-bad");
+    await page.getByTestId("paste-key-connect").click();
+    await expect(page.getByTestId("paste-key-result")).toContainText("The key was refused");
+
+    // Anthropic covers writing only.
+    await page.getByTestId("paste-key-input").fill("sk-ant-api03-good");
+    await page.getByTestId("paste-key-connect").click();
+    await expect(page.getByTestId("paste-key-result")).toHaveText(
+      "Anthropic connected. Now covering writing.",
+    );
+    await expect(page.getByTestId("sheet-row-writing")).toContainText("Claude Opus 5.5");
+    await expect(page.getByTestId("sheet-row-images")).toContainText("No one on this yet.");
+    await expect(page.getByTestId("setup-blocker")).toHaveText("Connect a service that makes images.");
+
+    // An unrecognizable key asks which service it belongs to.
+    await page.getByTestId("paste-key-input").fill("q8Zt3kVbNotAKnownPrefix");
+    await page.getByTestId("paste-key-connect").click();
+    await expect(page.getByTestId("pick-provider")).toBeVisible();
+    await expect(page.getByTestId("paste-key-result")).toHaveText(
+      "This key's format isn't recognized. Choose which service it belongs to.",
+    );
+
+    // Google covers images, video, voices and music; sound stays open.
+    await page.getByTestId("paste-key-input").fill("AIzaSyGoodMockKey1234");
+    await page.getByTestId("paste-key-connect").click();
+    await expect(page.getByTestId("paste-key-result")).toContainText("Google connected.");
+    await expect(page.getByTestId("sheet-row-images")).toContainText("Nano Banana 3");
+    await expect(page.getByTestId("sheet-row-video")).toContainText("Gemini Omni 1.2 Flash");
+    await expect(page.getByTestId("sheet-row-sound")).toContainText("Offered by Venice");
+    await expect(page.getByTestId("connect-suggestion")).toContainText("would add sound");
+
+    // Screen test: a real logline, then a frame painted from it.
+    await expect(page.getByTestId("run-test-storyboard_still")).toBeDisabled();
+    await page.getByTestId("run-test-screenplay").click();
+    await expect(page.getByTestId("screen-test-logline")).toHaveText(MOCK_LOGLINE);
+    await page.getByTestId("run-test-storyboard_still").click();
+    await expect(page.getByTestId("screen-test-frame")).toBeVisible();
+    const framePrompt = mock.requests.find((r) => r.path === "/v1beta/interactions");
+    expect(framePrompt?.body).toContain("lighthouse keeper");
+    expect(framePrompt?.headers["x-goog-api-key"]).toBe("AIzaSyGoodMockKey1234");
+    await expect(page.getByTestId("sheet-status-writing")).toHaveText("✓ tested");
+    await expect(page.getByTestId("sheet-status-images")).toHaveText("✓ tested");
+
+    await page.getByTestId("setup-open-studio").click();
+    await expect(page.getByTestId("setup-screen")).toHaveCount(0);
+
+    // Restart: setup stays finished; keys live outside the database.
+    await stopProcess(server);
+    server = startServer(dataDir, serverPort, serverToken, env);
+    await waitForHealth(serverUrl, server);
+    await page.reload();
+    await expect(page.getByTestId("studio-shell")).toBeVisible();
+    await expect(page.getByTestId("setup-screen")).toHaveCount(0);
+    const dbBytes = fs.readFileSync(path.join(dataDir, "studio.sqlite"));
+    expect(dbBytes.includes(Buffer.from("AIzaSyGoodMockKey1234"))).toBe(false);
+
+    // Inline setup: asking for sound effects opens the drawer in place.
+    await page.getByTestId("open-connect-btn").click();
+    await expect(page.getByTestId("connect-drawer")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(page.getByTestId("connect-drawer")).toHaveCount(0);
+
+    expect(consoleErrors, "unexpected browser console errors").toEqual([]);
+  } finally {
+    await stopProcess(server);
+    await mock.close();
     fs.rmSync(dataDir, { recursive: true, force: true });
   }
 });
@@ -474,8 +595,7 @@ test("Phase 3 Tier 2: Day-0 Library upload/gen, Collections mosaic, multi-angle 
     );
 
     await page.goto("/");
-    await page.getByTestId("welcome-start-btn").click();
-    await expect(page.getByTestId("welcome-modal")).toHaveCount(0);
+    await completeSetup(page);
 
     // 1. Day-0 Global Library BEFORE creating any Project: Upload + Generate Image!
     await page.getByTestId("nav-room-library").click();
@@ -667,7 +787,7 @@ test("Phase 4 Tier 2: Script-First SLOPCANNON Guided Flow, Writer's Room breakdo
     );
 
     await page.goto("/");
-    await page.getByTestId("welcome-start-btn").click();
+    await completeSetup(page);
 
     // 1. Create Project -> Next Step Production Guide appears and points to Writer's Room
     await page.getByTestId("project-name-input").fill("Beacon Nine");
@@ -803,8 +923,7 @@ test("Phase 5 Tier 2: Director's Room takes & selective staleness, Screening Roo
     );
 
     await page.goto("/");
-    await page.getByTestId("welcome-start-btn").click();
-    await expect(page.getByTestId("welcome-modal")).toHaveCount(0);
+    await completeSetup(page);
 
     // 1. Create Project & extract Sample Screenplay in Writer's Room
     await page.getByTestId("project-name-input").fill("Orbital Lighthouse");
@@ -998,8 +1117,7 @@ test("Phase 6 Acceptance: Two-Episode Micro-Drama end-to-end (cast reuse, select
     );
 
     await page.goto("/");
-    await page.getByTestId("welcome-start-btn").click();
-    await expect(page.getByTestId("welcome-modal")).toHaveCount(0);
+    await completeSetup(page);
 
     // 1. Create Project & set 1970s Sci-Fi Analog Creative Direction
     await page
@@ -1258,7 +1376,7 @@ Copy that, Mara. Telemetry looks steady.`;
     );
 
     await pageB.goto(page.url().replace(/\/$/, "") || "http://127.0.0.1:4173/");
-    await pageB.getByTestId("welcome-start-btn").click();
+    await completeSetup(pageB);
     // Day-0 zero-project offline restore directly in Screening Room!
     await pageB.getByTestId("nav-room-screening-room").click();
     await pageB

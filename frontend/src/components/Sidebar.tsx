@@ -26,7 +26,7 @@ interface SidebarProps {
   onSelectProject: (id: string) => void;
   theme: "dark" | "light";
   onToggleTheme: () => void;
-  onOpenWelcome: () => void;
+  onOpenConnect: () => void;
   ping: PingInfo | null;
   guide: ProductionGuide | null;
 }
@@ -50,7 +50,7 @@ export function Sidebar({
   onSelectProject,
   theme,
   onToggleTheme,
-  onOpenWelcome,
+  onOpenConnect,
   ping,
   guide,
 }: SidebarProps) {
@@ -259,18 +259,18 @@ export function Sidebar({
           </button>
           <button
             type="button"
-            data-testid="open-welcome-btn"
-            onClick={onOpenWelcome}
+            data-testid="open-connect-btn"
+            onClick={onOpenConnect}
             className="flex items-center justify-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium"
             style={{
               background: "var(--rm-elevated)",
               border: "1px solid var(--rm-hairline)",
               color: "var(--rm-text-secondary)",
             }}
-            title="Studio Setup & AI Mode"
+            title="Connect AI services"
           >
             <Sparkles className="h-3.5 w-3.5" />
-            Setup
+            Services
           </button>
         </div>
         {ping && (

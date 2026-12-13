@@ -40,6 +40,8 @@ export const config = {
         statusPollTimeout: 10_000,
         env: {
           REELMOGUL_DATA_DIR: DATA_DIR,
+          // Offline demo stands in for real AI services in automated runs.
+          REELMOGUL_DEMO_PROVIDERS: "1",
           WEBKIT_DISABLE_DMABUF_RENDERER: "1",
           WEBKIT_DMABUF_RENDERER_FORCE_SHM: "1",
           WEBKIT_GST_DMABUF_SINK_DISABLED: "1",

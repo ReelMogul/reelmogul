@@ -12,6 +12,7 @@
     "test:e2e:tauri": "wdio run wdio.conf.ts"
   },
   "dependencies": {
+    "@fontsource/courier-prime": "^5.3.1",
     "@tauri-apps/api": "^2.13.0",
     "lucide-react": "^1.86.0",
     "react": "^19.3.1",
