@@ -111,7 +111,15 @@ fn failure(kind: ProviderFailureKind, message: impl Into<String>) -> CoreError {
 pub async fn verify(ctx: &ProviderCtx) -> Result<VerifyResult, CoreError> {
     let key = match ctx.require_key(NAME) {
         Ok(k) => k.to_string(),
-        Err(e) => return Ok(not_ok(ctx, &e.to_string())),
+        Err(_) => {
+            // No key at all is a setup step, not a rejected key.
+            return Ok(VerifyResult {
+                ok: false,
+                message: "Paste an Anthropic API key to connect.".to_string(),
+                models: Vec::new(),
+                failure: Some(ProviderFailureKind::Auth),
+            });
+        }
     };
     let mut listed: Vec<Value> = Vec::new();
     let mut after: Option<String> = None;

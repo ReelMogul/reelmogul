@@ -659,21 +659,29 @@ fn listing_type_of(spec: &ModelSpec) -> &'static str {
     }
 }
 
-fn balance_note(v: &Value) -> String {
-    let b = &v["balances"];
+/// Summarizes `/api_keys/rate_limits` `data` (works with ordinary inference
+/// keys; `/billing/balance` needs an admin key, verified live 2026-12).
+fn balance_note(d: &Value) -> String {
+    let b = &d["balances"];
     let mut parts = Vec::new();
-    if let Some(usd) = b["usd"].as_f64() {
+    if let Some(usd) = b["USD"].as_f64() {
         parts.push(format!("${usd:.2}"));
     }
-    if let Some(diem) = b["diem"].as_f64() {
+    if let Some(diem) = b["DIEM"].as_f64().filter(|v| *v != 0.0) {
         parts.push(format!("{diem:.2} DIEM"));
+    }
+    if let Some(credits) = b["BUNDLED_CREDITS"].as_f64().filter(|v| *v != 0.0) {
+        parts.push(format!("{credits:.2} bundled credits"));
     }
     let mut out = String::new();
     if !parts.is_empty() {
-        out.push_str(&format!(" Balance: {}.", parts.join(" and ")));
+        out.push_str(&format!(" Balance: {}.", parts.join(", ")));
     }
-    if v["canConsume"].as_bool() == Some(false) {
-        out.push_str(" Add credit or stake DIEM before generating.");
+    let usd = b["USD"].as_f64().unwrap_or(0.0);
+    let diem = b["DIEM"].as_f64().unwrap_or(0.0);
+    if d["accessPermitted"].as_bool() == Some(false) || (b.is_object() && usd <= 0.0 && diem <= 0.0)
+    {
+        out.push_str(" Add credit or stake DIEM before generating paid media.");
     }
     out
 }
@@ -685,8 +693,14 @@ pub async fn verify(ctx: &ProviderCtx) -> Result<VerifyResult, CoreError> {
             Some(ProviderFailureKind::Auth),
         ));
     }
-    // `/models` is public, so the balance call is what proves the key works.
-    let balance = match send_json(ctx, authed(ctx, ctx.http.get(ctx.url("billing/balance")))?).await
+    // `/models` is public, so an authenticated call must prove the key.
+    // `/api_keys/rate_limits` accepts ordinary inference keys (the billing
+    // endpoints require admin keys) and reports access and balances.
+    let limits = match send_json(
+        ctx,
+        authed(ctx, ctx.http.get(ctx.url("api_keys/rate_limits")))?,
+    )
+    .await
     {
         Ok(v) => Some(v),
         Err(e) => match failure_of(&e) {
@@ -699,9 +713,10 @@ pub async fn verify(ctx: &ProviderCtx) -> Result<VerifyResult, CoreError> {
                     Some(ProviderFailureKind::Auth),
                 ));
             }
-            _ => None, // best-effort
+            _ => None, // best-effort; the listing below still has to work
         },
     };
+    let balance = limits.as_ref().map(|v| v["data"].clone());
 
     let mut entries = Vec::new();
     let mut failed_types = Vec::new();
@@ -1717,10 +1732,10 @@ mod tests {
         let mock = MockProvider::start(vec![
             MockRoute::json(
                 "GET",
-                "/api/v1/billing/balance",
+                "/api/v1/api_keys/rate_limits",
                 200,
-                json!({"canConsume": true, "consumptionCurrency": "USD",
-                       "balances": {"usd": 25.0, "diem": 90.5}}),
+                json!({"data": {"accessPermitted": true, "apiTier": {"id": "paid", "isCharged": true},
+                       "balances": {"USD": 25.0, "DIEM": 90.5, "BUNDLED_CREDITS": 0}}}),
             ),
             listing(json!([
                 {"id": "grok-4-7", "type": "text", "model_spec": {"name": "Grok 4.7",
@@ -1806,7 +1821,7 @@ mod tests {
     async fn verify_reports_bad_key_missing_key_and_outage_without_erroring() {
         let mock = MockProvider::start(vec![MockRoute::json(
             "GET",
-            "/api/v1/billing/balance",
+            "/api/v1/api_keys/rate_limits",
             401,
             json!({"error": format!("Authentication failed for {KEY}")}),
         )])
