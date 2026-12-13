@@ -1,0 +1,91 @@
+# AI services: categories, capabilities, routing and sync
+
+Status: accepted (2026-12). Supersedes the single `execute_generation` match in
+`providers.rs` and the per-modality `modality_routes` table.
+
+## Why
+
+Real-world AI providers sell **services in categories**, and no single provider
+covers a film. As of 2026-12:
+
+| Category | Anthropic | OpenAI | Google (Gemini API) | Venice |
+|---|---|---|---|---|
+| Text (write, structured JSON, vision) | yes | yes | yes | yes |
+| Image (generate, reference-conditioned) | — | yes | yes | yes |
+| Video (t2v, i2v, first/last, refs) | — | — (Sora API shut down 2026-09-24) | yes (Omni, Interactions API) | yes (many models) |
+| Joint audio+video (sound generated in sync with picture) | — | — | yes (always on) | yes (per model, optional) |
+| Speech (TTS) | — | sunsetting 2027-01-06 | yes (multi-speaker) | yes |
+| Music | — | — | yes (Lyria) | yes |
+| SFX | — | — | — | yes |
+
+Providers also churn quickly (Veo `predictLongRunning`, Imagen, Sora and OpenAI
+TTS were all retired within months). So the studio routes **production tasks**
+to **models by capability**, never "pick a vendor", and every model carries a
+lifecycle so retiring models are flagged before they fail.
+
+## Vocabulary
+
+- **Provider**: a credential + transport (`demo`, `openai_compat` = local /
+  self-hosted, `anthropic`, `openai`, `google`, `venice`).
+- **Capability**: one atomic thing a model can do (`text_structured`,
+  `image_reference`, `video_image` (start frame), `video_native_audio`, `sfx`…).
+- **ModelSpec**: one model's capabilities, constraints (durations, aspect
+  ratios, max references, voices), price and lifecycle. Seeded from a researched
+  catalog per provider, refreshed by live discovery.
+- **ProductionTask**: what the studio is trying to do (`screenplay`,
+  `director_notes`, `continuity_review`, `design_reference`, `storyboard_still`,
+  `shot_take`, `dialogue`, `score`, `sound`). Each task declares *required*
+  capabilities (all-of groups of any-of) and *preferred* capabilities.
+- **Route**: task → (provider, model). Only qualifying models can be routed.
+
+## Audio/video sync
+
+A shot with dialogue can be produced two ways:
+
+- **Joint** — a video model with native audio generates picture *and* the spoken
+  line (lip-synced) plus ambience in one generation. The take's embedded audio
+  is the shot's dialogue; no separate TTS take is mixed.
+- **Split** — the video is generated silent or ambience-only, and the line is
+  produced by TTS in the character's cast voice and mixed at the shot start.
+
+`shots.sync_strategy` is `auto | joint | split`. `auto` resolves to joint when
+the shot has an on-screen line (speaker not marked `V.O.`/`O.S.`) and the routed
+video model has `video_native_audio` + `video_lip_sync`; otherwise split.
+Takes record `has_audio` and `audio_role` (`none | ambient | dialogue`), and the
+master assembler mixes embedded take audio on the dialogue bus (joint) or
+ambience bus (split) instead of discarding it.
+
+## Durable remote jobs
+
+Long operations (video, queued audio) return `Submission::Pending(RemoteJob)`.
+The job row persists `remote_id` + adapter-private `remote_state_json`; a
+background poller resumes them after restart. Completion side-effects (set
+storyboard still, create take, attach music) run in one `finalize_job` keyed by
+`target_kind`, so a job finished after a restart lands exactly like one that
+finished in the foreground. A paid submit that crashed *before* a remote id was
+stored is marked failed with cost `unknown`, never blindly resubmitted.
+
+## Adapter contract (Rust)
+
+Each provider module in `crates/reelmogul-core/src/ai/providers/` exposes:
+
+```rust
+pub fn catalog() -> Vec<ModelSpec>;
+pub async fn verify(ctx: &ProviderCtx) -> Result<VerifyResult, CoreError>;
+// Only the categories the provider sells; the dispatcher reports the rest as
+// "provider X does not offer Y".
+pub async fn text(ctx, model: &ModelSpec, req: &TextRequest) -> Result<TextOutput, CoreError>;
+pub async fn image(ctx, model, req: &ImageRequest) -> Result<MediaOutput, CoreError>;
+pub async fn video(ctx, model, req: &VideoRequest) -> Result<Submission, CoreError>;
+pub async fn speech(ctx, model, req: &SpeechRequest) -> Result<Submission, CoreError>;
+pub async fn music(ctx, model, req: &MusicRequest) -> Result<Submission, CoreError>;
+pub async fn sfx(ctx, model, req: &SfxRequest) -> Result<Submission, CoreError>;
+pub async fn poll(ctx, job: &RemoteJob) -> Result<PollResult, CoreError>;
+pub async fn quote(ctx, model, req: &VideoRequest) -> Result<Option<f64>, CoreError>; // exact USD if offered
+```
+
+`ProviderCtx.base_url` is always honored so tests point adapters at a local mock
+server. Keys travel only in headers, never URLs or logs; failures are mapped to
+`ProviderFailureKind` (`auth`, `billing`, `verification`, `rate_limit`,
+`model_unavailable`, `safety`, `bad_request`, `upstream`, `network`) so the UI
+can give directions instead of raw HTTP errors.

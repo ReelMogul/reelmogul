@@ -7,6 +7,7 @@
 //! framework so it can back the Tauri desktop app, future CLIs, headless
 //! servers, or agent interfaces.
 
+pub mod ai;
 pub mod assembly;
 pub mod cas;
 pub mod direction;
