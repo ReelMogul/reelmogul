@@ -804,14 +804,17 @@ test("Phase 3 Tier 2: Day-0 Library upload/gen, Collections mosaic, multi-angle 
     await page.getByTestId("nav-room-library").click();
     await expect(page.getByTestId("library-room")).toBeVisible();
 
+    // Setup's screen test already generated one still into the Global
+    // Library. Wait for it first, so each count below can only be met by
+    // the upload and then the generated image (counting from zero let the
+    // setup still satisfy "1" and the upload satisfy "2", and CI failed
+    // whenever both landed in one refresh).
+    const mediaCards = page.getByTestId("library-media-card");
+    await expect(mediaCards).toHaveCount(1, { timeout: 10_000 });
     await page.getByTestId("library-upload-input").setInputFiles(SAMPLE_PNG);
-    await expect(page.getByTestId("library-media-card")).toHaveCount(1, {
-      timeout: 10_000,
-    });
+    await expect(mediaCards).toHaveCount(2, { timeout: 10_000 });
     await page.getByTestId("library-gen-image-btn").click();
-    await expect(page.getByTestId("library-media-card")).toHaveCount(2, {
-      timeout: 15_000,
-    });
+    await expect(mediaCards).toHaveCount(3, { timeout: 15_000 });
 
     // 2. Create Day-0 Collection and populate mosaic
     await page.getByTestId("library-tab-collections").click();
