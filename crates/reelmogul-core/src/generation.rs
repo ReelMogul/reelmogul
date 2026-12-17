@@ -442,6 +442,9 @@ pub struct JobExtras {
     /// clip speaks the line, `ambient` otherwise). Stored with the job so a
     /// take finalized after a restart gets the same role.
     pub audio_role: Option<String>,
+    /// Plain-English note recorded on the job (e.g. why a different model
+    /// was chosen). A provider-fallback note takes precedence.
+    pub note: Option<String>,
 }
 
 /// A reference asset with its role in the shot.
@@ -1726,7 +1729,9 @@ impl StudioStore {
             req.model_override.as_deref(),
             exclude,
         )?;
-        let note = fell_back.map(|(from, kind)| fallback_note(from, *kind, &spec));
+        let note = fell_back
+            .map(|(from, kind)| fallback_note(from, *kind, &spec))
+            .or_else(|| extras.note.clone());
         let ctx = self.provider_ctx(&spec.provider_id, secrets)?;
         let op = self.build_operation(&req, &extras, &prompt, &spec)?;
 
