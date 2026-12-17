@@ -384,13 +384,28 @@ impl ProviderFailure {
     /// Classifies an HTTP error status + provider message.
     pub fn from_http(status: u16, provider_message: &str) -> Self {
         let lower = provider_message.to_ascii_lowercase();
-        // Server-side and rate-limit statuses are classified by status alone:
-        // a 5xx saying "insufficient capacity" is an outage, not billing.
-        let kind = if matches!(status, 408 | 429 | 500..=599) {
-            if status == 429 {
-                ProviderFailureKind::RateLimit
+        // Server-side statuses are classified by status alone: a 5xx saying
+        // "insufficient capacity" is an outage, not billing.
+        // A 429 is a rate limit unless it says the account is out of money
+        // (OpenAI returns 429 for no credits / insufficient_quota). A bare
+        // "quota" is not enough: Google's per-minute 429 says "Quota exceeded".
+        let kind = if matches!(status, 408 | 500..=599) {
+            ProviderFailureKind::Upstream
+        } else if status == 429 {
+            let out_of_money = [
+                "credit",
+                "insufficient_quota",
+                "exceeded your current quota",
+                "billing",
+                "balance",
+                "payment",
+            ]
+            .iter()
+            .any(|w| lower.contains(w));
+            if out_of_money {
+                ProviderFailureKind::Billing
             } else {
-                ProviderFailureKind::Upstream
+                ProviderFailureKind::RateLimit
             }
         } else if lower.contains("verif") && lower.contains("organization") {
             ProviderFailureKind::Verification
@@ -413,8 +428,6 @@ impl ProviderFailure {
                 401 | 403 => ProviderFailureKind::Auth,
                 402 => ProviderFailureKind::Billing,
                 404 | 410 => ProviderFailureKind::ModelUnavailable,
-                408 | 500..=599 => ProviderFailureKind::Upstream,
-                429 => ProviderFailureKind::RateLimit,
                 _ => ProviderFailureKind::BadRequest,
             }
         };
@@ -559,6 +572,48 @@ mod tests {
         assert_eq!(
             ProviderFailure::from_http(400, "bad field").kind,
             K::BadRequest
+        );
+    }
+
+    #[test]
+    fn out_of_credits_429_is_billing_not_rate_limit() {
+        use ProviderFailureKind as K;
+        // OpenAI signals an empty account with 429, not 402. Retrying never
+        // helps, so it must not be classified as a rate limit.
+        assert_eq!(
+            ProviderFailure::from_http(
+                429,
+                "You have no credits remaining. Add credits to continue using the API at https://platform.openai.com/settings/organization/billing/."
+            )
+            .kind,
+            K::Billing
+        );
+        assert_eq!(
+            ProviderFailure::from_http(
+                429,
+                "You exceeded your current quota, please check your plan and billing details. (insufficient_quota)"
+            )
+            .kind,
+            K::Billing
+        );
+        assert!(!K::Billing.retryable());
+        // Per-minute quotas are still rate limits (Google's 429 wording).
+        assert_eq!(
+            ProviderFailure::from_http(
+                429,
+                "RESOURCE_EXHAUSTED: Quota exceeded for quota metric 'Generate requests per minute'"
+            )
+            .kind,
+            K::RateLimit
+        );
+        assert_eq!(
+            ProviderFailure::from_http(429, "Rate limit reached for requests per min").kind,
+            K::RateLimit
+        );
+        // Outages stay outages even when they mention capacity.
+        assert_eq!(
+            ProviderFailure::from_http(503, "insufficient capacity").kind,
+            K::Upstream
         );
     }
 

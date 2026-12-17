@@ -18,7 +18,7 @@ use crate::project::{MediaAsset, PingInfo, Project, StudioSettings};
 /// Environment variable overriding the studio storage root directory.
 pub const DATA_DIR_ENV: &str = "REELMOGUL_DATA_DIR";
 
-const SCHEMA_VERSION: i32 = 7;
+const SCHEMA_VERSION: i32 = 8;
 
 /// Thread-safe native studio metadata store backed by SQLite (WAL + FULL sync)
 /// and a SHA-256 content-addressable blob store.
@@ -36,6 +36,8 @@ pub struct StudioStore {
     pub(crate) foreground_wait_ms: std::sync::atomic::AtomicU64,
     /// Remote jobs currently being polled by this process.
     pub(crate) active_polls: Mutex<std::collections::HashSet<String>>,
+    /// Render batches with a live runner (one runner per batch).
+    pub(crate) active_batches: Mutex<std::collections::HashSet<String>>,
     /// Opt-in replay cache for identical generation requests (film test
     /// loop only; never enabled by the app).
     pub(crate) generation_cache: Mutex<Option<PathBuf>>,
@@ -117,6 +119,7 @@ impl StudioStore {
                 crate::generation::DEFAULT_FOREGROUND_WAIT_MS,
             ),
             active_polls: Mutex::new(std::collections::HashSet::new()),
+            active_batches: Mutex::new(std::collections::HashSet::new()),
             generation_cache: Mutex::new(None),
         })
     }
@@ -1014,6 +1017,44 @@ fn migrate(conn: &mut Connection) -> Result<(), CoreError> {
              UPDATE studio_settings SET value = 'false' WHERE key = 'onboarding_completed';
 
              PRAGMA user_version = 7;",
+        )?;
+    }
+
+    if current < 8 {
+        // v8: render batches that hold when a provider can't be paid, provider
+        // alerts (out of credits, key revoked) and job notes (fallbacks).
+        tx.execute_batch(
+            "CREATE TABLE render_batches (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                video_id TEXT NOT NULL,
+                task TEXT NOT NULL,
+                status TEXT NOT NULL,
+                shot_ids_json TEXT NOT NULL,
+                done_ids_json TEXT NOT NULL DEFAULT '[]',
+                current_shot_id TEXT,
+                provider_id TEXT,
+                model_id TEXT,
+                confirm_paid INTEGER NOT NULL DEFAULT 0,
+                hold_json TEXT,
+                note TEXT,
+                error_message TEXT,
+                created_at_ms TEXT NOT NULL,
+                updated_at_ms TEXT NOT NULL
+             );
+             CREATE INDEX render_batches_status ON render_batches(status);
+             CREATE TABLE provider_alerts (
+                provider_id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                message TEXT NOT NULL,
+                at_ms TEXT NOT NULL
+             );
+             CREATE TABLE project_switch_policy (
+                project_id TEXT PRIMARY KEY,
+                auto_switch INTEGER NOT NULL DEFAULT 0
+             );
+             ALTER TABLE generation_jobs ADD COLUMN note TEXT;
+             PRAGMA user_version = 8;",
         )?;
     }
 

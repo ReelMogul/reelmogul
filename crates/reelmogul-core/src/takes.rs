@@ -550,6 +550,20 @@ impl StudioStore {
         modality: &str,
         confirm_paid: bool,
     ) -> Result<GeneratedTakeResult, CoreError> {
+        self.generate_shot_take_on(secrets, shot_id, modality, confirm_paid, None)
+            .await
+    }
+
+    /// [`Self::generate_shot_take`] on a pinned `(provider, model)` (render
+    /// batches keep one model for the whole batch).
+    pub async fn generate_shot_take_on(
+        &self,
+        secrets: &SecretStore,
+        shot_id: &str,
+        modality: &str,
+        confirm_paid: bool,
+        pinned: Option<(&str, &str)>,
+    ) -> Result<GeneratedTakeResult, CoreError> {
         let gen_modality = match modality {
             "video" => Modality::Video,
             "speech" => Modality::Speech,
@@ -566,9 +580,12 @@ impl StudioStore {
             ..JobExtras::default()
         };
 
+        // Speech only: a model chosen because the routed one lacks the cast
+        // voice; generated on as if pinned.
+        let mut switched: Option<(String, String)> = None;
         let (task, prompt, duration_secs, target_kind) = match gen_modality {
             Modality::Video => {
-                let spec = self.route_for(secrets, ProductionTask::ShotTake)?;
+                let spec = self.route_pinned(secrets, ProductionTask::ShotTake, pinned)?;
                 let plan = plan_shot_sync(shot, &spec)?;
                 let voice = if plan.joint {
                     self.cast_voice_for(&ctx.project_id, &shot.dialogue_speaker, None)?
@@ -610,12 +627,31 @@ impl StudioStore {
                 } else {
                     shot.dialogue_line.trim().to_string()
                 };
-                let spec = self.route_for(secrets, ProductionTask::Dialogue)?;
-                let voice = self.cast_voice_for(
+                let spec = self.route_pinned(secrets, ProductionTask::Dialogue, pinned)?;
+                let mut voice = self.cast_voice_for(
                     &ctx.project_id,
                     &shot.dialogue_speaker,
                     Some(&spec.provider_id),
                 )?;
+                if pinned.is_none()
+                    && let Some((alt, alt_voice)) = self.model_offering_cast_voice(
+                        secrets,
+                        &ctx.project_id,
+                        &shot.dialogue_speaker,
+                        &spec,
+                        &voice,
+                    )?
+                {
+                    extras.note = Some(format!(
+                        "Spoke with {} because {} doesn't offer {}'s cast voice {}.",
+                        alt.display_name,
+                        spec.display_name,
+                        speaker,
+                        alt_voice.voice_id.as_deref().unwrap_or_default()
+                    ));
+                    switched = Some((alt.provider_id, alt.model_id));
+                    voice = alt_voice;
+                }
                 extras.references.clear();
                 extras.speech_lines = vec![SpeechLine {
                     speaker,
@@ -645,8 +681,12 @@ impl StudioStore {
                     prompt,
                     negative_prompt: ctx.negative_prompt.clone(),
                     reference_asset_ids: Vec::new(),
-                    provider_override: None,
-                    model_override: None,
+                    provider_override: pinned
+                        .map(|(p, _)| p.to_string())
+                        .or_else(|| switched.as_ref().map(|(p, _)| p.clone())),
+                    model_override: pinned
+                        .map(|(_, m)| m.to_string())
+                        .or_else(|| switched.as_ref().map(|(_, m)| m.clone())),
                     duration_secs,
                     color_hex: None,
                     confirm_paid,
@@ -666,6 +706,44 @@ impl StudioStore {
             ));
         }
         Ok(GeneratedTakeResult { take, job_result })
+    }
+
+    /// When `routed` lists its voices and none is `voice`'s cast id, the best
+    /// connected Dialogue model that explicitly offers the speaker's cast
+    /// voice (for its own provider), preferring `routed`'s provider. Returns
+    /// the model and the speaker's voice for it; `None` keeps `routed`.
+    fn model_offering_cast_voice(
+        &self,
+        secrets: &SecretStore,
+        project_id: &str,
+        speaker: &str,
+        routed: &ModelSpec,
+        voice: &CastVoice,
+    ) -> Result<Option<(ModelSpec, CastVoice)>, CoreError> {
+        let offers =
+            |spec: &ModelSpec, id: &str| spec.constraints.voices.iter().any(|v| v.id == id);
+        let Some(cast_id) = voice.voice_id.as_deref() else {
+            return Ok(None);
+        };
+        if routed.constraints.voices.is_empty() || offers(routed, cast_id) {
+            return Ok(None);
+        }
+        let mut best: Option<((bool, u32), ModelSpec, CastVoice)> = None;
+        for spec in self.connected_models(secrets)? {
+            let fit = crate::ai::evaluate_fit(&spec, ProductionTask::Dialogue);
+            if !fit.qualifies {
+                continue;
+            }
+            let cast = self.cast_voice_for(project_id, speaker, Some(&spec.provider_id))?;
+            if !cast.voice_id.as_deref().is_some_and(|id| offers(&spec, id)) {
+                continue;
+            }
+            let rank = (spec.provider_id == routed.provider_id, fit.score);
+            if best.as_ref().is_none_or(|(r, _, _)| rank > *r) {
+                best = Some((rank, spec, cast));
+            }
+        }
+        Ok(best.map(|(_, spec, cast)| (spec, cast)))
     }
 
     /// Generates a `"music"` or `"sfx"` track and attaches it to the Video's
@@ -763,6 +841,18 @@ impl StudioStore {
         shot_id: &str,
         confirm_paid: bool,
     ) -> Result<GenerationJobResult, CoreError> {
+        self.generate_shot_still_on(secrets, shot_id, confirm_paid, None)
+            .await
+    }
+
+    /// [`Self::generate_shot_still`] on a pinned `(provider, model)`.
+    pub async fn generate_shot_still_on(
+        &self,
+        secrets: &SecretStore,
+        shot_id: &str,
+        confirm_paid: bool,
+        pinned: Option<(&str, &str)>,
+    ) -> Result<GenerationJobResult, CoreError> {
         let ctx = self.shot_generation_context(shot_id)?;
         let result = self
             .run_job_with(
@@ -776,8 +866,8 @@ impl StudioStore {
                     prompt: ctx.prompt.clone(),
                     negative_prompt: ctx.negative_prompt.clone(),
                     reference_asset_ids: Vec::new(),
-                    provider_override: None,
-                    model_override: None,
+                    provider_override: pinned.map(|(p, _)| p.to_string()),
+                    model_override: pinned.map(|(_, m)| m.to_string()),
                     duration_secs: None,
                     color_hex: None,
                     confirm_paid,
@@ -1124,6 +1214,208 @@ mod tests {
     use super::*;
     use crate::production::{CreateVideoRequest, UpdateShotRequest};
     use tempfile::TempDir;
+
+    /// Venice lists two speech models with disjoint voices: Qwen3 (Aiden,
+    /// Vivian) and Kokoro (af_bella, am_adam).
+    async fn venice_with_two_tts_models(wav: Vec<u8>) -> crate::ai::mock::MockProvider {
+        use crate::ai::mock::MockRoute;
+        use serde_json::json;
+        let listing = |models: serde_json::Value| {
+            MockRoute::json("GET", "/api/v1/models", 200, json!({ "data": models })).times(1)
+        };
+        // One listing per type, in the order `verify` asks for them.
+        crate::ai::mock::MockProvider::start(vec![
+            MockRoute::json(
+                "GET",
+                "/api/v1/api_keys/rate_limits",
+                200,
+                json!({"data": {"accessPermitted": true}}),
+            ),
+            listing(json!([{"id": "qwen-3-8-27b", "type": "text",
+                "model_spec": {"name": "Qwen 3.8", "capabilities": {"supportsResponseSchema": true}}}])),
+            listing(json!([])),
+            listing(json!([])),
+            listing(json!([])),
+            listing(json!([
+                {"id": "tts-qwen3-1-7b", "type": "tts", "model_spec": {"name": "Qwen 3 TTS 1.7B",
+                    "voices": ["Aiden", "Vivian"]}},
+                {"id": "tts-kokoro", "type": "tts", "model_spec": {"name": "Kokoro Text to Speech",
+                    "voices": ["af_bella", "am_adam"]}}
+            ])),
+            listing(json!([])),
+            listing(json!([])),
+            MockRoute::bytes("POST", "/api/v1/audio/speech", "audio/wav", wav),
+        ])
+        .await
+    }
+
+    /// Film-loop regression (iter-001): MARA was cast as Venice `af_bella`
+    /// (a Kokoro voice) but dialogue was routed to Qwen3 TTS, which has no
+    /// such voice, so the adapter fell back to its first voice and every
+    /// character spoke as "Aiden". A speech take must use a model that
+    /// offers the speaker's cast voice.
+    #[tokio::test]
+    async fn speech_take_uses_a_model_that_offers_the_cast_voice() {
+        use crate::library::{CreateElementRequest, ElementKind};
+        let dir = TempDir::new().expect("temp dir");
+        let wav_path = dir.path().join("line.wav");
+        crate::media::generate_demo_audio(&wav_path, 330, 1.0).expect("demo audio");
+        let venice = venice_with_two_tts_models(std::fs::read(&wav_path).unwrap()).await;
+
+        let store = StudioStore::open_in_dir(dir.path().join("studio")).expect("store");
+        let secrets = SecretStore::isolated_file(dir.path().join("secrets.env"));
+        store
+            .set_base_url_override("venice", &format!("{}/api/v1", venice.base_url))
+            .unwrap();
+        store
+            .connect_key(&secrets, "venice-test-key", Some("venice"))
+            .await
+            .expect("venice connects");
+        // The route the film loop ended up with.
+        store
+            .update_task_route(
+                &secrets,
+                ProductionTask::Dialogue,
+                "venice",
+                "tts-qwen3-1-7b",
+            )
+            .expect("route dialogue to Qwen3");
+
+        let proj = store.create_project("Harbor Light").unwrap();
+        let element = |kind, name: &str| {
+            store
+                .create_library_element(CreateElementRequest {
+                    project_id: Some(proj.id.clone()),
+                    kind,
+                    name: name.into(),
+                    description: String::new(),
+                    prompt_notes: String::new(),
+                    initial_asset_ids: Vec::new(),
+                })
+                .unwrap()
+        };
+        let mara = element(ElementKind::Character, "MARA");
+        let voice = element(ElementKind::Voice, "MARA voice");
+        store
+            .cast_character_voice(&mara.id, Some(&voice.id))
+            .unwrap();
+        store
+            .set_voice_casting(&voice.id, "venice", "af_bella")
+            .unwrap();
+
+        let video = store
+            .create_video(CreateVideoRequest {
+                project_id: proj.id.clone(),
+                title: "Harbor Light".into(),
+                synopsis: String::new(),
+                script_text: "INT. HARBOR OFFICE - NIGHT\n\nMARA\nNothing out there, Jonas.\n"
+                    .into(),
+            })
+            .unwrap();
+        let detail = store
+            .analyze_and_populate_video(&video.id, false)
+            .unwrap()
+            .detail;
+        let shot = detail
+            .shots
+            .iter()
+            .find(|s| !s.dialogue_line.is_empty())
+            .expect("dialogue shot");
+
+        let out = store
+            .generate_shot_take(&secrets, &shot.id, "speech", true)
+            .await
+            .expect("speech take");
+        assert!(out.take.is_some(), "a speech take is created");
+
+        let sent = venice.requests_to("/api/v1/audio/speech");
+        assert_eq!(sent.len(), 1);
+        let body = sent[0].json();
+        assert_eq!(
+            body["voice"], "af_bella",
+            "MARA speaks in her cast voice: {body}"
+        );
+        assert_eq!(body["model"], "tts-kokoro", "{body}");
+        assert_eq!(out.job_result.job.model_id, "tts-kokoro");
+        let note = out.job_result.job.note.clone().unwrap_or_default();
+        assert!(note.contains("af_bella"), "the switch is explained: {note}");
+    }
+
+    /// An explicitly pinned speech model is never swapped for one that
+    /// offers the cast voice.
+    #[tokio::test]
+    async fn pinned_speech_take_keeps_its_model() {
+        use crate::library::{CreateElementRequest, ElementKind};
+        let dir = TempDir::new().expect("temp dir");
+        let wav_path = dir.path().join("line.wav");
+        crate::media::generate_demo_audio(&wav_path, 330, 1.0).expect("demo audio");
+        let venice = venice_with_two_tts_models(std::fs::read(&wav_path).unwrap()).await;
+        let store = StudioStore::open_in_dir(dir.path().join("studio")).expect("store");
+        let secrets = SecretStore::isolated_file(dir.path().join("secrets.env"));
+        store
+            .set_base_url_override("venice", &format!("{}/api/v1", venice.base_url))
+            .unwrap();
+        store
+            .connect_key(&secrets, "venice-test-key", Some("venice"))
+            .await
+            .expect("venice connects");
+
+        let proj = store.create_project("Harbor Light").unwrap();
+        let element = |kind, name: &str| {
+            store
+                .create_library_element(CreateElementRequest {
+                    project_id: Some(proj.id.clone()),
+                    kind,
+                    name: name.into(),
+                    description: String::new(),
+                    prompt_notes: String::new(),
+                    initial_asset_ids: Vec::new(),
+                })
+                .unwrap()
+        };
+        let mara = element(ElementKind::Character, "MARA");
+        let voice = element(ElementKind::Voice, "MARA voice");
+        store
+            .cast_character_voice(&mara.id, Some(&voice.id))
+            .unwrap();
+        store
+            .set_voice_casting(&voice.id, "venice", "af_bella")
+            .unwrap();
+        let video = store
+            .create_video(CreateVideoRequest {
+                project_id: proj.id.clone(),
+                title: "Harbor Light".into(),
+                synopsis: String::new(),
+                script_text: "INT. HARBOR OFFICE - NIGHT\n\nMARA\nNothing out there, Jonas.\n"
+                    .into(),
+            })
+            .unwrap();
+        let detail = store
+            .analyze_and_populate_video(&video.id, false)
+            .unwrap()
+            .detail;
+        let shot = detail
+            .shots
+            .iter()
+            .find(|s| !s.dialogue_line.is_empty())
+            .expect("dialogue shot");
+
+        let out = store
+            .generate_shot_take_on(
+                &secrets,
+                &shot.id,
+                "speech",
+                true,
+                Some(("venice", "tts-qwen3-1-7b")),
+            )
+            .await
+            .expect("speech take");
+        let sent = venice.requests_to("/api/v1/audio/speech");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].json()["model"], "tts-qwen3-1-7b");
+        assert_eq!(out.job_result.job.model_id, "tts-qwen3-1-7b");
+        assert!(out.job_result.job.note.is_none());
+    }
 
     #[tokio::test]
     async fn take_selection_and_selective_staleness_never_invalidate_untouched_shots() {

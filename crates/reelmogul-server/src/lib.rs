@@ -21,9 +21,9 @@ use base64::Engine as _;
 use reelmogul_core::ai::ProductionTask;
 use reelmogul_core::ai::providers::ollama::{self, PullProgress, RecommendedModel};
 use reelmogul_core::{
-    AssemblyConfig, BlobSlice, CoreError, CreateElementRequest, CreateVideoRequest, DirectionScope,
-    ElementKind, ElementLifecycle, GenerationJobResult, MediaAsset, Modality, ParsedRange,
-    ProposedChange, SecretStore, StudioSettings, StudioStore, SubmitJobRequest,
+    AssemblyConfig, BatchAction, BlobSlice, CoreError, CreateElementRequest, CreateVideoRequest,
+    DirectionScope, ElementKind, ElementLifecycle, GenerationJobResult, MediaAsset, Modality,
+    ParsedRange, ProposedChange, SecretStore, StudioSettings, StudioStore, SubmitJobRequest,
     UpdateAssemblyRequest, UpdateElementRequest, UpdateShotRequest, UpsertCreativeDirectionRequest,
     UpsertProjectBibleRequest, parse_byte_range_rfc9110, read_blob_range, style_presets,
 };
@@ -512,6 +512,35 @@ struct UpdateTakeTrimArgs {
     trim_out_ms: Option<u32>,
     #[serde(default)]
     notes: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+struct StartRenderBatchArgs {
+    video_id: String,
+    task: ProductionTask,
+    shot_ids: Vec<String>,
+    #[serde(default)]
+    confirm_paid: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+struct ListRenderBatchesArgs {
+    #[serde(default)]
+    active_only: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+struct ResolveRenderBatchArgs {
+    batch_id: String,
+    action: BatchAction,
+    #[serde(default)]
+    remember: bool,
 }
 
 #[derive(Deserialize)]
@@ -1361,6 +1390,39 @@ async fn dispatch_api(
             }
             Err(err) => bad_args(err),
         },
+        "start_render_batch" => match serde_json::from_value::<StartRenderBatchArgs>(args) {
+            Ok(a) => {
+                let res = store.start_render_batch(
+                    &state.secrets,
+                    &a.video_id,
+                    a.task,
+                    &a.shot_ids,
+                    a.confirm_paid,
+                );
+                if let Ok(batch) = &res {
+                    spawn_batch_runner(&state, batch.id.clone());
+                }
+                api_result(res)
+            }
+            Err(err) => bad_args(err),
+        },
+        "list_render_batches" => match serde_json::from_value::<ListRenderBatchesArgs>(args) {
+            Ok(a) => run_blocking(move || store.list_render_batches(a.active_only)).await,
+            Err(err) => bad_args(err),
+        },
+        "resolve_render_batch" => match serde_json::from_value::<ResolveRenderBatchArgs>(args) {
+            Ok(a) => {
+                let res =
+                    store.resolve_render_batch(&state.secrets, &a.batch_id, a.action, a.remember);
+                if let Ok(batch) = &res
+                    && batch.status == reelmogul_core::BatchStatus::Running
+                {
+                    spawn_batch_runner(&state, batch.id.clone());
+                }
+                api_result(res)
+            }
+            Err(err) => bad_args(err),
+        },
         "render_video_animatic" => match serde_json::from_value::<VideoIdOnlyArgs>(args) {
             Ok(parsed) => run_blocking(move || store.render_video_animatic(&parsed.video_id)).await,
             Err(err) => bad_args(err),
@@ -1743,10 +1805,31 @@ const REMOTE_JOB_SWEEP: std::time::Duration = std::time::Duration::from_secs(60)
 /// Keeps provider-side jobs moving: on start (jobs left by a previous
 /// session) and then periodically (jobs that outlived a foreground wait).
 /// The engine lets only one poller own a job, so sweeps never double-poll.
+/// Runs a render batch in the background (no-op if it already has a runner).
+fn spawn_batch_runner(state: &AppServerState, batch_id: String) {
+    let (store, secrets) = (Arc::clone(&state.store), Arc::clone(&state.secrets));
+    tokio::spawn(async move {
+        if let Err(err) = store.run_render_batch(&secrets, &batch_id).await {
+            eprintln!("reelmogul: render batch {batch_id} stopped: {err}");
+        }
+    });
+}
+
 fn start_remote_job_sweep(state: &AppServerState) {
     let (store, secrets) = (Arc::clone(&state.store), Arc::clone(&state.secrets));
     tokio::spawn(async move {
         loop {
+            // Batches left running by a restart pick up where they stopped.
+            if let Ok(ids) = store.list_orphaned_render_batches() {
+                for id in ids {
+                    let (store, secrets) = (Arc::clone(&store), Arc::clone(&secrets));
+                    tokio::spawn(async move {
+                        if let Err(err) = store.run_render_batch(&secrets, &id).await {
+                            eprintln!("reelmogul: render batch {id} stopped: {err}");
+                        }
+                    });
+                }
+            }
             if let Ok(ids) = store.list_resumable_jobs() {
                 for id in ids {
                     let (store, secrets) = (Arc::clone(&store), Arc::clone(&secrets));
@@ -1847,13 +1930,14 @@ mod tests {
         TaskFit, VoiceOption,
     };
     use reelmogul_core::{
-        ApplyDirectorProposalResult, BudgetSummary, Collection, CollectionItem, ConnectKeyResult,
-        ConnectionCheck, CostEstimate, CreativeDirection, DirectorProposal, EffectiveDirection,
-        ElementAsset, ElementRevision, GateItem, GeneratedTakeResult, GenerationJob,
-        GenerationJobResult, GuideStep, ImportLibraryResult, ImportProjectResult, JobStatus,
-        LibraryElement, MediaAsset, MediaKind, OnboardingStatus, PingInfo, ProductionGuide,
-        Project, ProjectAttachment, ProjectBible, ProviderConfig, ProviderOverview, ProviderStatus,
-        ProviderVoice, RouteOption, Scene, ScreenplayDraft, ScriptBreakdownResult, SecretStatus,
+        ApplyDirectorProposalResult, BatchAction, BatchFallback, BatchHold, BatchStatus,
+        BudgetSummary, Collection, CollectionItem, ConnectKeyResult, ConnectionCheck, CostEstimate,
+        CreativeDirection, DirectorProposal, EffectiveDirection, ElementAsset, ElementRevision,
+        GateItem, GeneratedTakeResult, GenerationJob, GenerationJobResult, GuideStep,
+        ImportLibraryResult, ImportProjectResult, JobStatus, LibraryElement, MediaAsset, MediaKind,
+        OnboardingStatus, PingInfo, ProductionGuide, Project, ProjectAttachment, ProjectBible,
+        ProviderAlert, ProviderConfig, ProviderOverview, ProviderStatus, ProviderVoice,
+        RenderBatch, RouteOption, Scene, ScreenplayDraft, ScriptBreakdownResult, SecretStatus,
         Shot, StudioSettings, StylePreset, Take, TaskRoute, Video, VideoDetail, VoiceCasting,
     };
     use specta::Types;
@@ -2045,6 +2129,12 @@ mod tests {
             .register::<GenerationJob>()
             .register::<SubmitJobRequest>()
             .register::<GenerationJobResult>()
+            .register::<ProviderAlert>()
+            .register::<BatchStatus>()
+            .register::<BatchAction>()
+            .register::<BatchFallback>()
+            .register::<BatchHold>()
+            .register::<RenderBatch>()
             .register::<ElementKind>()
             .register::<ElementLifecycle>()
             .register::<ElementRevision>()

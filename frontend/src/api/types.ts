@@ -42,6 +42,50 @@ export type AssemblyTrackResult = {
 	job_result: GenerationJobResult,
 };
 
+/**  What the user chose for a held batch. */
+export type BatchAction = 
+/**  Try the same model again (after adding credits or fixing the key). */
+"resume" | 
+/**  Finish the shots that are left with the offered fallback model. */
+"switch_remaining" | 
+/**  Redo every shot with the fallback model, for one consistent look. */
+"switch_all" | "stop";
+
+/**  Another connected model that can finish the batch. */
+export type BatchFallback = {
+	provider_id: string,
+	provider_name: string,
+	model_id: string,
+	model_name: string,
+	/**  Estimated cost of the shots that are left. */
+	remaining_estimate_cents: number,
+	/**  Estimated cost of redoing every shot in the batch. */
+	all_estimate_cents: number,
+};
+
+/**  Why a batch is held, and the ways forward. */
+export type BatchHold = {
+	kind: ProviderFailureKind,
+	provider_id: string,
+	provider_name: string,
+	model_id: string,
+	model_name: string,
+	/**  The provider's own words (redacted). */
+	message: string,
+	/**  Where to add credit / fix billing; empty when unknown. */
+	billing_url: string,
+	done_count: number,
+	remaining_count: number,
+	/**  Remaining shots on the held model. */
+	remaining_estimate_cents: number,
+	fallback: BatchFallback | null,
+	held_at_ms: string,
+};
+
+export type BatchStatus = "running" | 
+/**  Waiting on the user: the provider's account can't be used. */
+"held" | "completed" | "stopped" | "failed";
+
 /**  Studio spend & budget ledger summary. */
 export type BudgetSummary = {
 	limit_cents: number,
@@ -308,6 +352,11 @@ export type GenerationJob = {
 	error_message: string | null,
 	/**  Parsed from `error_message` for UI directions. */
 	failure_kind: ProviderFailureKind | null,
+	/**
+	 *  Why the engine routed this job where it did, when that differs from
+	 *  the user's route (e.g. a fallback after a provider ran out of credits).
+	 */
+	note: string | null,
 	created_at_ms: string,
 	started_at_ms: string | null,
 	completed_at_ms: string | null,
@@ -613,6 +662,16 @@ export type ProposedChange = {
 	invalidates_takes: boolean,
 };
 
+/**
+ *  A provider account problem found by real work, not by a connection test
+ *  (e.g. OpenAI's key lists models fine but has no credits left).
+ */
+export type ProviderAlert = {
+	kind: ProviderFailureKind,
+	message: string,
+	at_ms: string,
+};
+
 /**  Persisted configuration for a provider backend (non-secret fields only). */
 export type ProviderConfig = {
 	provider_id: string,
@@ -660,6 +719,8 @@ export type ProviderInfo = {
 	setup_steps: string[],
 	/**  Caveat worth knowing before connecting (billing, verification…). */
 	caveat: string,
+	/**  Where the user adds credit or fixes billing (empty = not billed). */
+	billing_url: string,
 };
 
 /**  How a provider is reached and paid for. */
@@ -695,6 +756,11 @@ export type ProviderStatus = {
 	offers: StudioNeed[],
 	/**  Models usable now (discovered, or catalog until first verified). */
 	models: ModelSpec[],
+	/**
+	 *  Set when real work failed because the account can't be used (out of
+	 *  credits, key revoked); cleared by the next paid success.
+	 */
+	alert: ProviderAlert | null,
 };
 
 export type ProviderVoice = {
@@ -732,6 +798,29 @@ export type RecommendedModel = {
 	min_ram_gb: number,
 	/**  What the studio uses it for, in plain words. */
 	purpose: string,
+};
+
+export type RenderBatch = {
+	id: string,
+	project_id: string,
+	video_id: string,
+	video_title: string,
+	task: ProductionTask,
+	/**  "Storyboard stills" / "Shot takes". */
+	label: string,
+	status: BatchStatus,
+	shot_ids: string[],
+	done_shot_ids: string[],
+	current_shot_id: string | null,
+	/**  The model every shot uses (pinned at start, changed only by a switch). */
+	provider_id: string | null,
+	model_id: string | null,
+	hold: BatchHold | null,
+	/**  What changed along the way (e.g. switched provider). */
+	note: string | null,
+	error_message: string | null,
+	created_at_ms: string,
+	updated_at_ms: string,
 };
 
 /**  A qualifying model for a task. */
