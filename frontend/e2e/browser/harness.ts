@@ -147,6 +147,13 @@ export interface Studio {
  * Runs `body` against a fresh studio on the offline demo services, with the
  * page pointed at its server. Fails the test on any browser console error.
  */
+/** What a browser logs for a request made while the server is being restarted. */
+const SERVER_DOWN_ERRORS = [
+  "net::ERR_CONNECTION_REFUSED",
+  "net::ERR_CONNECTION_RESET",
+  "net::ERR_EMPTY_RESPONSE",
+];
+
 export async function withStudio(
   page: Page,
   label: string,
@@ -164,8 +171,9 @@ export async function withStudio(
   page.on("console", (msg) => {
     if (msg.type() !== "error") return;
     // While the harness has the server stopped for a restart, a page that is
-    // polling is refused. That is the harness's doing, not the app's.
-    if (serverDown && msg.text().includes("net::ERR_CONNECTION_REFUSED")) return;
+    // polling is refused, or cut off mid-request. That is the harness's
+    // doing, not the app's.
+    if (serverDown && SERVER_DOWN_ERRORS.some((e) => msg.text().includes(e))) return;
     consoleErrors.push(msg.text());
   });
   page.on("pageerror", (err) => pageErrors.push(err.message));
@@ -187,7 +195,7 @@ export async function withStudio(
         server = startServer(dataDir, port, token);
         await waitForHealth(url, server);
         // Console messages arrive a beat after the request that caused them.
-        await page.waitForTimeout(100);
+        await page.waitForTimeout(300);
         serverDown = false;
       },
     });
