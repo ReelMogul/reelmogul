@@ -446,6 +446,11 @@ pub struct JobExtras {
     /// A longer answer than the default allows, for a text job that needs
     /// the room (a scene plan grows with its shots). `None`: the default.
     pub max_output_tokens: Option<u32>,
+    /// What the answer is likely to take, when `max_output_tokens` is
+    /// headroom (for a model that thinks before it writes) and not what is
+    /// expected to be spent. The job is priced on this. `None`: priced on
+    /// the whole allowance.
+    pub likely_output_tokens: Option<u32>,
     pub aspect_ratio: Option<String>,
     /// For video takes: what the embedded audio is for (`dialogue` when the
     /// clip speaks the line, `ambient` otherwise). Stored with the job so a
@@ -1840,7 +1845,9 @@ impl StudioStore {
                     req.modality,
                     &prompt,
                     op.duration(),
-                    op.max_output_tokens(),
+                    extras
+                        .likely_output_tokens
+                        .unwrap_or_else(|| op.max_output_tokens()),
                 ),
             )
         });

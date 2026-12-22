@@ -457,6 +457,32 @@ pub fn planned_links(
     links
 }
 
+/// What makes two scenes the same room: the place's name and whether it is
+/// seen from inside or out. The quay outside the harbor office shares its
+/// name and none of its furniture. A heading that names no place (the
+/// parser calls it "Main Set") is no place in particular, and two of those
+/// are not known to be one room.
+fn place_key(heading: &str, location_name: &str) -> Option<String> {
+    let name = location_name.trim().to_lowercase();
+    if name.is_empty() || name == "main set" {
+        return None;
+    }
+    let heading = heading.trim().to_uppercase();
+    let side = if ["INT./EXT", "INT/EXT", "I/E"]
+        .iter()
+        .any(|both| heading.starts_with(both))
+    {
+        "both"
+    } else if heading.starts_with("INT") {
+        "int"
+    } else if heading.starts_with("EXT") {
+        "ext"
+    } else {
+        ""
+    };
+    Some(format!("{side}|{name}"))
+}
+
 /// Whether a plan's job failed because the answer ran into its output limit.
 ///
 /// A failed job carries no kind for this: a cut-off answer is an `upstream`
@@ -538,8 +564,8 @@ impl StudioStore {
         // How each place has been laid out so far, by the scenes before.
         let mut laid_out: HashMap<String, String> = HashMap::new();
         'scenes: for scene in &detail.scenes {
-            let place = scene.location_name.trim().to_lowercase();
-            if !scene.staging.trim().is_empty() {
+            let place = place_key(&scene.heading, &scene.location_name);
+            if let (Some(place), false) = (&place, scene.staging.trim().is_empty()) {
                 // A set somebody wrote stands for the scenes after it too.
                 laid_out
                     .entry(place.clone())
@@ -565,7 +591,10 @@ impl StudioStore {
                 &shots,
                 &cast,
                 location,
-                laid_out.get(&place).map(String::as_str),
+                place
+                    .as_ref()
+                    .and_then(|p| laid_out.get(p))
+                    .map(String::as_str),
             );
             // Room to answer: a set and five decisions a shot do not fit
             // the default for structured text, and a model that thinks
@@ -589,12 +618,28 @@ impl StudioStore {
                             system: Some(PLAN_SYSTEM.to_string()),
                             json_schema: Some(scene_plan_schema(&cast_names)),
                             max_output_tokens: Some(room),
+                            // What a plan has taken is about half its
+                            // room (4,000 to 10,000 tokens for five or six
+                            // shots, live 2026-12-22). Priced at the whole
+                            // of it, a long scene's plan waited for a yes
+                            // nobody is asked for after a breakdown.
+                            likely_output_tokens: Some(room / 2),
                             ..JobExtras::default()
                         },
                     )
                     .await;
                 let job = match job {
                     Ok(r) => r.job,
+                    Err(e) if asked_again => {
+                        // The second, larger ask was turned down (its price
+                        // waits for a yes, or the budget is short). That is
+                        // this scene's trouble, not the next one's.
+                        result.notes.push(format!(
+                            "scene {}: the plan was cut off at its output limit, and asking again was not possible ({e}); its shots keep the script parser's cast",
+                            scene.scene_number
+                        ));
+                        continue 'scenes;
+                    }
                     Err(e) => {
                         // The same reason would stop every later scene too.
                         result.notes.push(format!(
@@ -604,7 +649,9 @@ impl StudioStore {
                         break 'scenes;
                     }
                 };
-                // Every try is a job, and is paid for.
+                // Every try is a job. A try that failed records no cost, so
+                // the sum can fall short of what the provider billed for a
+                // cut-off answer.
                 result.job_ids.push(job.id.clone());
                 result.cents += job.actual_cost_cents.unwrap_or(0);
                 if job.provider_id == "demo" {
@@ -647,7 +694,9 @@ impl StudioStore {
                 continue;
             };
             result.scenes_planned += 1;
-            if !planned.set.is_empty() {
+            if !planned.set.is_empty()
+                && let Some(place) = place
+            {
                 laid_out.entry(place).or_insert_with(|| planned.set.clone());
             }
             result.shots_changed +=
@@ -996,7 +1045,7 @@ mod tests {
         assert_eq!(sent.len(), 2);
         let room = |i: usize| sent[i].json()["max_tokens"].as_u64().unwrap_or(0);
         assert!(room(1) >= 2 * room(0), "{} then {}", room(0), room(1));
-        // Both tries are jobs, and both are paid for.
+        // Both tries are jobs.
         assert_eq!(plan.job_ids.len(), 2);
     }
 
@@ -1048,6 +1097,73 @@ mod tests {
         assert!(asked(1).contains(&set), "{}", asked(1));
         // Another place starts from nothing.
         assert!(!asked(2).contains("an earlier scene"), "{}", asked(2));
+    }
+
+    /// An interior and the ground outside it share a name and not a room:
+    /// the quay outside the office has no console under its window. And a
+    /// heading that names no place names no place twice.
+    #[tokio::test]
+    async fn a_set_is_passed_on_only_to_the_same_room() {
+        let script = format!(
+            "{SCRIPT}\nEXT. HARBOR OFFICE - NIGHT\n\nJONAS waits under the eaves.\n\n\
+             INT. HARBOR OFFICE - LATER\n\nMARA folds the tide table.\n"
+        );
+        let (_dir, store, secrets, video_id, writer) =
+            planned_store_of(&blocked_answer(), &script).await;
+        store
+            .plan_scenes(&secrets, &video_id, true)
+            .await
+            .expect("plan");
+        let sent = writer.requests_to("/v1/messages");
+        assert_eq!(sent.len(), 3);
+        let asked = |i: usize| sent[i].json()["messages"].to_string();
+        assert!(!asked(1).contains("an earlier scene"), "{}", asked(1));
+        assert!(asked(2).contains("an earlier scene"), "{}", asked(2));
+        assert_eq!(
+            place_key("INT. HARBOR OFFICE - NIGHT", "Harbor Office"),
+            place_key("INT HARBOR OFFICE - DAY", " harbor office ")
+        );
+        assert_ne!(
+            place_key("INT. HARBOR OFFICE - NIGHT", "Harbor Office"),
+            place_key("EXT. HARBOR OFFICE - NIGHT", "Harbor Office")
+        );
+        assert_eq!(place_key("INT. - NIGHT", "Main Set"), None);
+        assert_eq!(place_key("", ""), None);
+    }
+
+    /// The room a plan asks for is headroom for a model that thinks first,
+    /// not what a plan costs. Priced as if all of it were spent, a long
+    /// scene's plan crossed the line where a paid job waits for a yes; the
+    /// Writer's Room does not ask, so the scene went unplanned and nothing
+    /// said so.
+    #[tokio::test]
+    async fn a_long_scenes_plan_is_priced_at_what_a_plan_takes() {
+        let mut script = String::from(
+            "INT. HARBOR OFFICE - NIGHT\n\nMARA pencils four letters on a tide table.\n",
+        );
+        for line in 0..6 {
+            script.push_str(&format!(
+                "\nJONAS\nLine {line} of the log.\n\nMARA\nAnswer {line}.\n"
+            ));
+        }
+        let (_dir, store, secrets, video_id, writer) =
+            planned_store_of(&blocked_answer(), &script).await;
+        let shots = store
+            .get_video_detail(&video_id)
+            .expect("detail")
+            .shots
+            .len();
+        assert!(shots >= 12, "{shots} shots");
+        let plan = store
+            .plan_scenes(&secrets, &video_id, false)
+            .await
+            .expect("plan");
+        assert_eq!(
+            writer.requests_to("/v1/messages").len(),
+            1,
+            "{:?}",
+            plan.notes
+        );
     }
 
     fn linked_names(store: &StudioStore, shot: &Shot) -> Vec<String> {

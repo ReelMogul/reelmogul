@@ -789,6 +789,32 @@ export function WritersRoom({
             </div>
           )}
 
+          {/* The scene plan says who is in each shot, where they stand and
+              what they look at. When it did not run for a scene, say so:
+              those shots are drawn from the script's words alone. */}
+          {breakdown?.scene_plan && breakdown.scene_plan.notes.length > 0 && (
+            <div
+              data-testid="scene-plan-notes"
+              className="rounded-xl p-3 text-xs"
+              style={{
+                background: "var(--rm-elevated)",
+                border: "1px solid var(--rm-hairline)",
+              }}
+            >
+              <div
+                className="text-[10px] uppercase"
+                style={{ color: "var(--rm-text-muted)" }}
+              >
+                Not every scene was planned
+              </div>
+              <ul className="mt-1 space-y-1">
+                {breakdown.scene_plan.notes.map((note) => (
+                  <li key={note}>{note}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+
           {detail && detail.scenes.length > 0 ? (
             <div
               data-testid="extracted-scenes-list"
