@@ -11,6 +11,7 @@ pub mod ai;
 pub mod assembly;
 pub mod batches;
 pub mod cas;
+pub mod decide;
 pub mod direction;
 pub mod director;
 pub mod error;
@@ -35,6 +36,7 @@ pub use cas::{
     BlobSlice, CasStore, ParsedRange, StoredBlob, parse_byte_range, parse_byte_range_rfc9110,
     read_blob_range, validate_sha256,
 };
+pub use decide::{DecideRequest, Decision};
 pub use direction::{
     CreativeDirection, DirectionScope, EffectiveDirection, ProjectBible, StylePreset,
     UpsertCreativeDirectionRequest, UpsertProjectBibleRequest, compute_stale_targets,

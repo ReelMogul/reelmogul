@@ -34,8 +34,14 @@ lifecycle so retiring models are flagged before they fail.
   catalog per provider, refreshed by live discovery.
 - **ProductionTask**: what the studio is trying to do (`screenplay`,
   `director_notes`, `continuity_review`, `design_reference`, `storyboard_still`,
-  `shot_take`, `dialogue`, `score`, `sound`). Each task declares *required*
-  capabilities (all-of groups of any-of) and *preferred* capabilities.
+  `shot_take`, `dialogue`, `score`, `sound`, `decide`). Each task declares
+  *required* capabilities (all-of groups of any-of) and *preferred*
+  capabilities.
+- **Decide**: a judgement call with a closed set of answers (yes/no, A-D,
+  shot numbers) and a one-sentence reason, optionally over images
+  (`StudioStore::decide`). Decisions never define the film's look, so they may
+  fall back to another connected service. An answer outside the listed choices
+  is an error, never a guess.
 - **Route**: task → (provider, model). Only qualifying models can be routed.
 
 ## Audio/video sync

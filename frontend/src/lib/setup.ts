@@ -13,12 +13,13 @@ import type {
 
 /** Needs in call-sheet order with the words the studio uses for them. */
 export const NEEDS: { need: StudioNeed; label: string; does: string }[] = [
-  { need: "writing", label: "Writing", does: "Screenplays, director notes, continuity" },
+  { need: "writing", label: "Writing", does: "Screenplays and director notes" },
   { need: "images", label: "Images", does: "Character sheets, locations, storyboard frames" },
   { need: "video", label: "Video", does: "Moving takes, with sound when the model makes it" },
   { need: "voices", label: "Voices", does: "Each character's lines in their cast voice" },
   { need: "music", label: "Music", does: "Score under the cut" },
   { need: "sound", label: "Sound", does: "Effects and ambience" },
+  { need: "judging", label: "Judging", does: "Checks takes against the script and the cast" },
 ];
 
 export const NEED_LABEL: Record<StudioNeed, string> = Object.fromEntries(
@@ -35,6 +36,7 @@ export const TASK_LABEL: Record<ProductionTask, string> = {
   dialogue: "Dialogue",
   score: "Score",
   sound: "Sound effects",
+  decide: "Judgement calls",
 };
 
 /** One unit of each task, for a single render or job. */
@@ -48,6 +50,7 @@ export const TASK_ONE: Record<ProductionTask, string> = {
   dialogue: "Dialogue line",
   score: "Score",
   sound: "Sound effects",
+  decide: "Judgement call",
 };
 
 /** What to do about a provider failure, in the interface's voice. */

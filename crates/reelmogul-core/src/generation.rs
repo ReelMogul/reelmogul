@@ -115,7 +115,8 @@ impl Modality {
         match task {
             ProductionTask::Screenplay
             | ProductionTask::DirectorNotes
-            | ProductionTask::ContinuityReview => Self::Text,
+            | ProductionTask::ContinuityReview
+            | ProductionTask::Decide => Self::Text,
             ProductionTask::DesignReference | ProductionTask::StoryboardStill => Self::Image,
             ProductionTask::ShotTake => Self::Video,
             ProductionTask::Dialogue => Self::Speech,
@@ -551,7 +552,8 @@ fn provider_rank(task: ProductionTask, provider_id: &str) -> usize {
     let order: &[&str] = match task {
         ProductionTask::Screenplay
         | ProductionTask::DirectorNotes
-        | ProductionTask::ContinuityReview => &[
+        | ProductionTask::ContinuityReview
+        | ProductionTask::Decide => &[
             "anthropic",
             "google",
             "openai",
@@ -2854,6 +2856,7 @@ pub const fn need_words(need: StudioNeed) -> &'static str {
         StudioNeed::Voices => "voices",
         StudioNeed::Music => "music",
         StudioNeed::Sound => "sound effects",
+        StudioNeed::Judging => "judging",
     }
 }
 
@@ -3312,7 +3315,10 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(a.provider_id, "anthropic");
-        assert_eq!(a.newly_covered, vec![StudioNeed::Writing]);
+        assert_eq!(
+            a.newly_covered,
+            vec![StudioNeed::Writing, StudioNeed::Judging]
+        );
         assert_eq!(
             anthropic.requests_to("/v1/models")[0].header("x-api-key"),
             Some("sk-ant-api03-test-key")

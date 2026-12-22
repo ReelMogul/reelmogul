@@ -36,10 +36,13 @@ pub enum ProductionTask {
     Score,
     /// Effects / ambience bed.
     Sound,
+    /// A judgement call: one of a few listed choices, with a reason
+    /// (is this the same person? which take is best?).
+    Decide,
 }
 
 impl ProductionTask {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Screenplay,
         Self::DirectorNotes,
         Self::ContinuityReview,
@@ -49,6 +52,7 @@ impl ProductionTask {
         Self::Dialogue,
         Self::Score,
         Self::Sound,
+        Self::Decide,
     ];
 
     /// Tasks that must be proven working before first-run setup can finish.
@@ -65,6 +69,7 @@ impl ProductionTask {
             Self::Dialogue => "dialogue",
             Self::Score => "score",
             Self::Sound => "sound",
+            Self::Decide => "decide",
         }
     }
 
@@ -78,7 +83,8 @@ impl ProductionTask {
     /// The studio need a task belongs to, in user words (setup board rows).
     pub const fn need(self) -> StudioNeed {
         match self {
-            Self::Screenplay | Self::DirectorNotes | Self::ContinuityReview => StudioNeed::Writing,
+            Self::Screenplay | Self::DirectorNotes => StudioNeed::Writing,
+            Self::ContinuityReview | Self::Decide => StudioNeed::Judging,
             Self::DesignReference | Self::StoryboardStill => StudioNeed::Images,
             Self::ShotTake => StudioNeed::Video,
             Self::Dialogue => StudioNeed::Voices,
@@ -106,7 +112,7 @@ impl ProductionTask {
         match self {
             Self::Screenplay => &[&[C::TextWrite]],
             Self::DirectorNotes => &[&[C::TextStructured]],
-            Self::ContinuityReview => &[&[C::VisionImage], &[C::TextStructured]],
+            Self::ContinuityReview | Self::Decide => &[&[C::VisionImage], &[C::TextStructured]],
             Self::DesignReference => &[&[C::ImageGenerate]],
             Self::StoryboardStill => &[&[C::ImageGenerate, C::ImageReference]],
             Self::ShotTake => &[&[C::VideoText, C::VideoImage]],
@@ -121,7 +127,11 @@ impl ProductionTask {
         use Capability as C;
         match self {
             Self::Screenplay => &[C::TextStructured],
-            Self::DirectorNotes | Self::ContinuityReview | Self::Score | Self::Sound => &[],
+            Self::DirectorNotes
+            | Self::ContinuityReview
+            | Self::Score
+            | Self::Sound
+            | Self::Decide => &[],
             Self::DesignReference => &[C::ImageReference],
             Self::StoryboardStill => &[C::ImageReference],
             Self::ShotTake => &[
@@ -147,16 +157,19 @@ pub enum StudioNeed {
     Voices,
     Music,
     Sound,
+    /// Checking the work: continuity review and judgement calls.
+    Judging,
 }
 
 impl StudioNeed {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Writing,
         Self::Images,
         Self::Video,
         Self::Voices,
         Self::Music,
         Self::Sound,
+        Self::Judging,
     ];
 
     /// Needs that block first-run setup.
@@ -173,6 +186,7 @@ impl StudioNeed {
             Self::Voices => ProductionTask::Dialogue,
             Self::Music => ProductionTask::Score,
             Self::Sound => ProductionTask::Sound,
+            Self::Judging => ProductionTask::Decide,
         }
     }
 }

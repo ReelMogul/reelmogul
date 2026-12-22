@@ -600,7 +600,12 @@ export type ProductionTask =
 /**  Score bed under the cut. */
 "score" | 
 /**  Effects / ambience bed. */
-"sound";
+"sound" | 
+/**
+ *  A judgement call: one of a few listed choices, with a reason
+ *  (is this the same person? which take is best?).
+ */
+"decide";
 
 /**  Summary of a persisted ReelMogul project. */
 export type Project = {
@@ -918,7 +923,9 @@ export type Shot = {
 };
 
 /**  User-facing grouping of tasks (rows on the setup board). */
-export type StudioNeed = "writing" | "images" | "video" | "voices" | "music" | "sound";
+export type StudioNeed = "writing" | "images" | "video" | "voices" | "music" | "sound" | 
+/**  Checking the work: continuity review and judgement calls. */
+"judging";
 
 /**  User-facing studio preferences persisted in SQLite. */
 export type StudioSettings = {
