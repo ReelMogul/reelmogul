@@ -233,12 +233,45 @@ pub struct VisionScores {
     pub artifacts: f32,
 }
 
+/// `who` of a person the script calls for who is not in the cast (a
+/// passer-by, a crowd).
+pub const PERSON_EXTRA: &str = "extra";
+/// `who` of a person neither in the cast nor called for by the shot.
+pub const PERSON_UNKNOWN: &str = "unknown";
+
+/// Whether a person on screen looks like the cast member they were named as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum RefMatch {
+    Yes,
+    No,
+    /// Nothing to compare against (no reference image or description).
+    NoReference,
+}
+
+/// One person the critic saw in a shot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct PersonSeen {
+    /// A cast member's name, [`PERSON_EXTRA`] or [`PERSON_UNKNOWN`].
+    pub who: String,
+    pub description: String,
+    pub matches_reference: RefMatch,
+}
+
 /// Result of the vision critique for one shot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 pub struct VisionCritique {
     pub scores: VisionScores,
     /// Weighted composite (see [`VISION_WEIGHTS`]).
     pub composite: f32,
+    /// Every person on screen, each accounted for as a cast member, a
+    /// scripted extra or unknown.
+    #[serde(default)]
+    pub people: Vec<PersonSeen>,
+    /// People on screen the shot does not call for.
+    #[serde(default)]
+    pub unexpected_people: u32,
+    /// `people` in words ("MARA: woman in a grey coat").
     pub people_seen: Vec<String>,
     pub summary: String,
     pub provider: String,
@@ -910,16 +943,23 @@ call out wrong faces, hair, age, build or wardrobe versus the character referenc
 weak composition, generation artifacts (extra fingers, melted faces, warped objects, flicker) and any rendered text, subtitles or watermarks. \
 Do not praise. Do not invent problems you cannot see. Score every dimension 0-10 where 10 is perfect (for artifacts, 10 means none). \
 If the shot should show no particular person, score identity and wardrobe 10 unless an unexpected or inconsistent person appears. \
+Account for every person visible in the frames, one entry each in `people`. Decide who each person is by comparing their face, hair, age and build with the cast reference images and written descriptions, never from the shot description alone: \
+`who` is the cast member's name only when the person looks like that cast member; `extra` when the description calls for someone who is not in the cast (a passer-by, a crowd); `unknown` for anyone else, including someone standing where a cast member should be who does not look like them. \
+`matches_reference` is `yes` or `no` against that cast member's reference image, or `no_reference` when you have nothing to compare. A person who is only similar (same age and hair colour, different face) is `no`. \
 Answer with JSON only, matching the schema.";
 
 /// Strict JSON schema for the critic (objects closed, every property
-/// required).
-pub fn critic_schema() -> Value {
+/// required). `cast` is the film's whole cast: each person on screen must be
+/// named as one of them, as an extra or as unknown.
+pub fn critic_schema(cast: &[String]) -> Value {
     let score = |desc: &str| json!({"type": "integer", "description": desc});
+    let mut who: Vec<&str> = cast.iter().map(String::as_str).collect();
+    who.push(PERSON_EXTRA);
+    who.push(PERSON_UNKNOWN);
     json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["scores", "people_seen", "issues", "summary"],
+        "required": ["scores", "people", "issues", "summary"],
         "properties": {
             "scores": {
                 "type": "object",
@@ -934,9 +974,19 @@ pub fn critic_schema() -> Value {
                     "artifacts": score("0-10: 10 = no generation artifacts")
                 }
             },
-            "people_seen": {
+            "people": {
                 "type": "array",
-                "items": {"type": "string", "description": "short description of each person on screen, named if recognizable"}
+                "description": "every person visible in the frames, one entry each",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["who", "description", "matches_reference"],
+                    "properties": {
+                        "who": {"type": "string", "enum": who},
+                        "description": {"type": "string", "description": "what this person looks like: apparent age, hair, build, clothing"},
+                        "matches_reference": {"type": "string", "enum": ["yes", "no", "no_reference"]}
+                    }
+                }
             },
             "issues": {
                 "type": "array",
@@ -963,6 +1013,9 @@ pub type CriticIssue = (IssueCategory, Severity, String);
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedCritique {
     pub scores: VisionScores,
+    /// People accounted for (empty for output in the older `people_seen`
+    /// shape, which named nobody).
+    pub people: Vec<PersonSeen>,
     pub people_seen: Vec<String>,
     pub issues: Vec<CriticIssue>,
     pub summary: String,
@@ -987,7 +1040,8 @@ fn parse_severity(raw: &str) -> Severity {
 
 /// Parses critic output, tolerating code fences and prose around the JSON
 /// object. `None` when no object with all six numeric scores is present.
-pub fn parse_critic_json(raw: &str) -> Option<ParsedCritique> {
+/// A `who` outside `cast` (and not an extra) counts as unknown.
+pub fn parse_critic_json(raw: &str, cast: &[String]) -> Option<ParsedCritique> {
     let start = raw.find('{')?;
     let end = raw.rfind('}')?;
     if end <= start {
@@ -1004,17 +1058,73 @@ pub fn parse_critic_json(raw: &str) -> Option<ParsedCritique> {
         composition: get("composition")?,
         artifacts: get("artifacts")?,
     };
-    let people_seen = v
-        .get("people_seen")
+    let people: Vec<PersonSeen> = v
+        .get("people")
         .and_then(Value::as_array)
         .map(|a| {
             a.iter()
-                .filter_map(Value::as_str)
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
+                .map(|p| {
+                    let raw_who = p.get("who").and_then(Value::as_str).unwrap_or("").trim();
+                    let who = cast
+                        .iter()
+                        .find(|c| c.trim().eq_ignore_ascii_case(raw_who))
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            if raw_who.eq_ignore_ascii_case(PERSON_EXTRA) {
+                                PERSON_EXTRA.to_string()
+                            } else {
+                                PERSON_UNKNOWN.to_string()
+                            }
+                        });
+                    let matches_reference = match p
+                        .get("matches_reference")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase()
+                        .as_str()
+                    {
+                        "yes" => RefMatch::Yes,
+                        "no" => RefMatch::No,
+                        _ => RefMatch::NoReference,
+                    };
+                    PersonSeen {
+                        who,
+                        description: p
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_string(),
+                        matches_reference,
+                    }
+                })
                 .collect()
         })
         .unwrap_or_default();
+    let people_seen: Vec<String> = if people.is_empty() {
+        v.get("people_seen")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        people
+            .iter()
+            .map(|p| {
+                if p.description.is_empty() {
+                    p.who.clone()
+                } else {
+                    format!("{}: {}", p.who, p.description)
+                }
+            })
+            .collect()
+    };
     let issues = v
         .get("issues")
         .and_then(Value::as_array)
@@ -1048,10 +1158,125 @@ pub fn parse_critic_json(raw: &str) -> Option<ParsedCritique> {
         .to_string();
     Some(ParsedCritique {
         scores,
+        people,
         people_seen,
         issues,
         summary,
     })
+}
+
+/// Identity can score no higher than this when the wrong person, or a person
+/// nobody asked for, is on screen.
+pub const WRONG_PERSON_IDENTITY_CAP: f32 = 4.0;
+/// Identity can score no higher than this when a character the shot calls
+/// for is not on screen.
+pub const MISSING_PERSON_IDENTITY_CAP: f32 = 6.0;
+
+/// A character a shot calls for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedPerson {
+    pub name: String,
+    /// They speak the shot's line on screen.
+    pub speaks: bool,
+}
+
+/// What the people on screen add up to against who the shot calls for.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PeopleAccount {
+    pub issues: Vec<CriticIssue>,
+    /// People on screen the shot does not call for.
+    pub unexpected: u32,
+    /// Upper bound on the identity score, when someone is wrong or missing.
+    pub identity_cap: Option<f32>,
+}
+
+/// Checks the critic's list of people against who the shot calls for.
+///
+/// The critic used to hand back one identity number, and scored a different
+/// woman 9.8 as the lead. Here every person must be someone: an unknown
+/// person, a cast member who does not match their reference and a cast
+/// member the shot did not ask for are each named as an issue, and identity
+/// is capped whatever number the critic gave.
+pub fn account_for_people(expected: &[ExpectedPerson], people: &[PersonSeen]) -> PeopleAccount {
+    let mut acct = PeopleAccount::default();
+    let cap = |acct: &mut PeopleAccount, to: f32| {
+        acct.identity_cap = Some(acct.identity_cap.map_or(to, |c: f32| c.min(to)));
+    };
+    let seen = |name: &str| people.iter().any(|p| p.who.eq_ignore_ascii_case(name));
+    let missing: Vec<&ExpectedPerson> = expected.iter().filter(|e| !seen(&e.name)).collect();
+    let missing_names = missing
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let unknown: Vec<&PersonSeen> = people.iter().filter(|p| p.who == PERSON_UNKNOWN).collect();
+    let looks = |p: &PersonSeen| {
+        if p.description.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", p.description)
+        }
+    };
+
+    for p in &unknown {
+        acct.unexpected += 1;
+        let detail = if missing.is_empty() {
+            format!("a person nobody called for is on screen{}", looks(p))
+        } else {
+            format!(
+                "an unrecognised person is on screen where {missing_names} should be{}",
+                looks(p)
+            )
+        };
+        acct.issues
+            .push((IssueCategory::Identity, Severity::High, detail));
+        cap(&mut acct, WRONG_PERSON_IDENTITY_CAP);
+    }
+    for p in people {
+        if p.who == PERSON_UNKNOWN || p.who == PERSON_EXTRA {
+            continue;
+        }
+        let called_for = expected.iter().any(|e| e.name.eq_ignore_ascii_case(&p.who));
+        if !called_for {
+            acct.unexpected += 1;
+            acct.issues.push((
+                IssueCategory::Identity,
+                Severity::Medium,
+                format!(
+                    "{} is on screen but this shot does not call for them",
+                    p.who
+                ),
+            ));
+        } else if p.matches_reference == RefMatch::No {
+            acct.issues.push((
+                IssueCategory::Identity,
+                Severity::High,
+                format!("{} does not match their reference{}", p.who, looks(p)),
+            ));
+            cap(&mut acct, WRONG_PERSON_IDENTITY_CAP);
+        }
+    }
+    // Someone unrecognised standing in for a missing character is already
+    // reported above; otherwise the character is simply absent.
+    if unknown.is_empty() {
+        for e in &missing {
+            acct.issues.push((
+                IssueCategory::Adherence,
+                if e.speaks {
+                    Severity::High
+                } else {
+                    Severity::Medium
+                },
+                if e.speaks {
+                    format!("{} speaks in this shot but is not on screen", e.name)
+                } else {
+                    format!("{} should be on screen and is not", e.name)
+                },
+            ));
+            cap(&mut acct, MISSING_PERSON_IDENTITY_CAP);
+        }
+    }
+    acct
 }
 
 /// Whole-word, case-insensitive mention of `name` in `hay_lower`.
@@ -1600,6 +1825,18 @@ impl StudioStore {
             .collect();
         let element_by_id: HashMap<&str, &LibraryElement> =
             elements.iter().map(|e| (e.id.as_str(), e)).collect();
+        // This film's cast: every character a shot links or names. The
+        // critic is shown all of them for every shot, so it can tell a cast
+        // member in the wrong shot from a stranger.
+        let film_cast: Vec<&LibraryElement> = characters
+            .iter()
+            .filter(|c| {
+                detail.shots.iter().any(|s| {
+                    s.linked_element_ids.contains(&c.id)
+                        || named_characters(s, std::slice::from_ref(*c)).len() == 1
+                })
+            })
+            .collect();
 
         // Segment attribution.
         let mut work: Vec<ShotWork> = (0..windows.len())
@@ -1747,6 +1984,7 @@ impl StudioStore {
                                 &media.frames[i],
                                 max_images,
                                 &element_by_id,
+                                &film_cast,
                                 opts.confirm_paid,
                             )
                             .await
@@ -2281,15 +2519,77 @@ impl StudioStore {
         frames: &[(f64, PathBuf)],
         max_images: usize,
         element_by_id: &HashMap<&str, &LibraryElement>,
+        film_cast: &[&LibraryElement],
         confirm_paid: bool,
     ) -> Result<CritiqueOutcome, CoreError> {
         let shot = facts.shot;
-        let frames = &frames[..frames.len().min(max_images.max(1))];
+        let max_images = max_images.max(1);
+        let frames = &frames[..frames.len().min(max_images)];
+
+        // Who the shot calls for: characters it names plus those linked.
+        let mut should: Vec<String> = facts.named.iter().map(|e| e.name.clone()).collect();
+        let mut location: Vec<String> = Vec::new();
+        for id in &shot.linked_element_ids {
+            if let Some(e) = element_by_id.get(id.as_str()) {
+                match e.kind {
+                    ElementKind::Character | ElementKind::Creature => {
+                        if !should.contains(&e.name) {
+                            should.push(e.name.clone());
+                        }
+                    }
+                    ElementKind::Location => location.push(e.name.clone()),
+                    _ => {}
+                }
+            }
+        }
+        let called_for =
+            |e: &LibraryElement| should.iter().any(|n| n.eq_ignore_ascii_case(&e.name));
+
+        // References, most useful first: the faces this shot calls for, the
+        // shot's other references (location, props), then the rest of the
+        // cast, so a cast member in the wrong shot is told from a stranger.
+        let face = |e: &LibraryElement| {
+            e.assets
+                .iter()
+                .find(|a| a.asset.kind == MediaKind::Image)
+                .map(|a| LabeledRef {
+                    asset_id: a.asset.id.clone(),
+                    role: RefRole::Character,
+                    label: e.name.clone(),
+                })
+        };
+        let ctx = self.shot_generation_context(&shot.id)?;
+        let mut wanted: Vec<LabeledRef> = film_cast
+            .iter()
+            .filter(|e| called_for(e))
+            .filter_map(|e| face(e))
+            .collect();
+        wanted.extend(
+            ctx.references
+                .into_iter()
+                .filter(|r| r.role != RefRole::Character),
+        );
+        wanted.extend(
+            film_cast
+                .iter()
+                .filter(|e| !called_for(e))
+                .filter_map(|e| face(e)),
+        );
+        wanted.dedup_by(|a, b| a.asset_id == b.asset_id);
+
+        // Frames go in separately while everything fits. When references
+        // would be cut to make room, the frames share one contact sheet
+        // instead: losing a face to compare against costs more than detail.
+        let as_sheet = frames.len() > 1 && frames.len() + wanted.len() > max_images;
         let mut refs: Vec<LabeledRef> = Vec::new();
-        for (k, (_, path)) in frames.iter().enumerate() {
+        if as_sheet {
+            let paths: Vec<PathBuf> = frames.iter().map(|(_, p)| p.clone()).collect();
+            let sheet =
+                paths[0].with_file_name(format!("shot-{:03}-critic-sheet.jpg", shot.shot_number));
+            contact_sheet(&paths, &sheet)?;
             let asset = self.import_media_file_as(
-                path,
-                &format!("review-shot{:03}-f{}.jpg", shot.shot_number, k + 1),
+                &sheet,
+                &format!("review-shot{:03}-sheet.jpg", shot.shot_number),
                 Some(project_id),
                 "review_frame",
                 &json!({"kind": "review_frame", "shot_id": shot.id}).to_string(),
@@ -2297,13 +2597,27 @@ impl StudioStore {
             refs.push(LabeledRef {
                 asset_id: asset.id,
                 role: RefRole::Object,
-                label: format!("frame {}", k + 1),
+                label: "frames".into(),
             });
+        } else {
+            for (k, (_, path)) in frames.iter().enumerate() {
+                let asset = self.import_media_file_as(
+                    path,
+                    &format!("review-shot{:03}-f{}.jpg", shot.shot_number, k + 1),
+                    Some(project_id),
+                    "review_frame",
+                    &json!({"kind": "review_frame", "shot_id": shot.id}).to_string(),
+                )?;
+                refs.push(LabeledRef {
+                    asset_id: asset.id,
+                    role: RefRole::Object,
+                    label: format!("frame {}", k + 1),
+                });
+            }
         }
-        let ctx = self.shot_generation_context(&shot.id)?;
         let budget = max_images.saturating_sub(refs.len());
-        let refs_dropped = ctx.references.len() > budget;
-        let shot_refs: Vec<LabeledRef> = ctx.references.into_iter().take(budget).collect();
+        let refs_dropped = wanted.len() > budget;
+        let shot_refs: Vec<LabeledRef> = wanted.into_iter().take(budget).collect();
 
         // Prompt.
         let mut p = format!(
@@ -2334,21 +2648,6 @@ impl StudioStore {
                 }
             ));
         }
-        let mut should: Vec<String> = facts.named.iter().map(|e| e.name.clone()).collect();
-        let mut location: Vec<String> = Vec::new();
-        for id in &shot.linked_element_ids {
-            if let Some(e) = element_by_id.get(id.as_str()) {
-                match e.kind {
-                    ElementKind::Character | ElementKind::Creature => {
-                        if !should.contains(&e.name) {
-                            should.push(e.name.clone());
-                        }
-                    }
-                    ElementKind::Location => location.push(e.name.clone()),
-                    _ => {}
-                }
-            }
-        }
         p.push_str(&format!(
             "Who should be on screen: {}.\n",
             if should.is_empty() {
@@ -2361,14 +2660,20 @@ impl StudioStore {
         // character even when no reference image reached this shot (the
         // first review scored a dark-haired stranger 8/10 as "MARA" because
         // it had nothing to compare against).
-        let described: Vec<String> = should
+        // The whole cast is described, not only who this shot calls for.
+        let mut cast_members: Vec<&LibraryElement> = film_cast.to_vec();
+        for name in &should {
+            if let Some(e) = element_by_id.values().find(|e| {
+                matches!(e.kind, ElementKind::Character | ElementKind::Creature)
+                    && e.name.eq_ignore_ascii_case(name)
+            }) && !cast_members.iter().any(|c| c.id == e.id)
+            {
+                cast_members.push(e);
+            }
+        }
+        let cast_names: Vec<String> = cast_members.iter().map(|e| e.name.clone()).collect();
+        let described: Vec<String> = cast_members
             .iter()
-            .filter_map(|name| {
-                element_by_id.values().find(|e| {
-                    matches!(e.kind, ElementKind::Character | ElementKind::Creature)
-                        && e.name.eq_ignore_ascii_case(name)
-                })
-            })
             .filter_map(|e| {
                 let d = if e.description.trim().is_empty() {
                     e.prompt_notes.trim()
@@ -2380,25 +2685,40 @@ impl StudioStore {
             .collect();
         if !described.is_empty() {
             p.push_str(&format!(
-                "Cast as written: {}. Judge identity and wardrobe against these descriptions even without a reference image: a person whose age, hair or clothing contradicts them is the wrong person (identity 4 or lower).\n",
+                "The film's cast as written: {}. Judge identity and wardrobe against these descriptions even without a reference image: a person whose age, hair or clothing contradicts them is the wrong person (identity 4 or lower).\n",
                 described.join("; ")
+            ));
+        }
+        if !cast_names.is_empty() {
+            p.push_str(&format!(
+                "In `people`, name each person as one of: {}, extra, unknown.\n",
+                cast_names.join(", ")
             ));
         }
         if !location.is_empty() {
             p.push_str(&format!("Location: {}.\n", location.join(", ")));
         }
         let (cs, ce) = win.clean();
-        p.push_str(&format!(
-            "Images 1-{}: frames sampled from the cut at {} (shot runs {:.2}-{:.2}s).\n",
-            refs.len(),
-            frames
-                .iter()
-                .map(|(t, _)| format!("{t:.2}s"))
-                .collect::<Vec<_>>()
-                .join(", "),
-            ms_to_secs(cs),
-            ms_to_secs(ce)
-        ));
+        let times = frames
+            .iter()
+            .map(|(t, _)| format!("{t:.2}s"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if as_sheet {
+            p.push_str(&format!(
+                "Image 1: {} frames sampled from the cut at {times}, side by side in time order (shot runs {:.2}-{:.2}s).\n",
+                frames.len(),
+                ms_to_secs(cs),
+                ms_to_secs(ce)
+            ));
+        } else {
+            p.push_str(&format!(
+                "Images 1-{}: frames sampled from the cut at {times} (shot runs {:.2}-{:.2}s).\n",
+                refs.len(),
+                ms_to_secs(cs),
+                ms_to_secs(ce)
+            ));
+        }
         if shot_refs.is_empty() {
             p.push_str("No reference images are linked to this shot.\n");
         } else {
@@ -2420,7 +2740,7 @@ impl StudioStore {
                 ));
             }
         }
-        p.push_str("Review the frames: who appears versus who should, wardrobe, location, whether the action matches the description, composition and artifacts.");
+        p.push_str("Review the frames: account for every person on screen, then who appears versus who should, wardrobe, location, whether the action matches the description, composition and artifacts.");
         refs.extend(shot_refs);
 
         let req = SubmitJobRequest {
@@ -2438,7 +2758,7 @@ impl StudioStore {
                 JobExtras {
                     references: refs,
                     system: Some(CRITIC_SYSTEM.to_string()),
-                    json_schema: Some(critic_schema()),
+                    json_schema: Some(critic_schema(&cast_names)),
                     ..JobExtras::default()
                 },
             )
@@ -2452,21 +2772,52 @@ impl StudioStore {
                     .unwrap_or("job did not complete")
             ))
         } else {
-            match job.output_text.as_deref().and_then(parse_critic_json) {
+            match job
+                .output_text
+                .as_deref()
+                .and_then(|raw| parse_critic_json(raw, &cast_names))
+            {
                 None => Err("critic returned invalid JSON".to_string()),
-                Some(parsed) => Ok((
-                    VisionCritique {
-                        composite: vision_composite(&parsed.scores),
-                        scores: parsed.scores,
-                        people_seen: parsed.people_seen,
-                        summary: parsed.summary,
-                        provider: job.provider_id.clone(),
-                        model: job.model_id.clone(),
-                        job_id: job.id.clone(),
-                        placeholder: job.provider_id == "demo",
-                    },
-                    parsed.issues,
-                )),
+                Some(mut parsed) => {
+                    let placeholder = job.provider_id == "demo";
+                    // Every person must be someone. A placeholder answer
+                    // saw nothing, so there is nobody to account for.
+                    let account = if placeholder {
+                        PeopleAccount::default()
+                    } else {
+                        let expected: Vec<ExpectedPerson> = should
+                            .iter()
+                            .map(|name| ExpectedPerson {
+                                name: name.clone(),
+                                speaks: !shot.dialogue_line.trim().is_empty()
+                                    && !is_off_screen_speaker(&shot.dialogue_speaker)
+                                    && clean_speaker(&shot.dialogue_speaker)
+                                        .eq_ignore_ascii_case(name),
+                            })
+                            .collect();
+                        account_for_people(&expected, &parsed.people)
+                    };
+                    if let Some(cap) = account.identity_cap {
+                        parsed.scores.identity = parsed.scores.identity.min(cap);
+                    }
+                    let mut issues = account.issues;
+                    issues.extend(parsed.issues);
+                    Ok((
+                        VisionCritique {
+                            composite: vision_composite(&parsed.scores),
+                            scores: parsed.scores,
+                            people: parsed.people,
+                            unexpected_people: account.unexpected,
+                            people_seen: parsed.people_seen,
+                            summary: parsed.summary,
+                            provider: job.provider_id.clone(),
+                            model: job.model_id.clone(),
+                            job_id: job.id.clone(),
+                            placeholder,
+                        },
+                        issues,
+                    ))
+                }
             }
         };
         Ok(CritiqueOutcome {
@@ -3118,7 +3469,8 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
     #[test]
     fn critic_json_parsing() {
         let raw = "```json\n{\"scores\":{\"identity\":3,\"wardrobe\":\"7\",\"location\":12,\"adherence\":6.5,\"composition\":8,\"artifacts\":9},\"people_seen\":[\"older man, grey beard\"],\"issues\":[{\"category\":\"identity\",\"severity\":\"high\",\"detail\":\"Man shown instead of MARA\"},{\"category\":\"weird\",\"severity\":\"?\",\"detail\":\"x\"}],\"summary\":\"Wrong actor.\"}\n```";
-        let p = parse_critic_json(raw).expect("parsed");
+        let p = parse_critic_json(raw, &[]).expect("parsed");
+        assert!(p.people.is_empty(), "the older shape names nobody");
         assert_eq!(p.scores.identity, 3.0);
         assert_eq!(p.scores.wardrobe, 7.0);
         assert_eq!(p.scores.location, 10.0);
@@ -3133,8 +3485,117 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
         );
         assert_eq!(p.issues[1].0, IssueCategory::Other);
         assert_eq!(p.issues[1].1, Severity::Medium);
-        assert!(parse_critic_json("not json").is_none());
-        assert!(parse_critic_json("{\"scores\":{\"identity\":1}}").is_none());
+        assert!(parse_critic_json("not json", &[]).is_none());
+        assert!(parse_critic_json("{\"scores\":{\"identity\":1}}", &[]).is_none());
+
+        // People are accounted for by name; anything off the list is unknown.
+        let cast = vec!["MARA".to_string(), "JONAS".to_string()];
+        let raw = json!({
+            "scores": {"identity": 9, "wardrobe": 9, "location": 9, "adherence": 9,
+                       "composition": 9, "artifacts": 9},
+            "people": [
+                {"who": "mara", "description": "woman, 40s, grey coat", "matches_reference": "yes"},
+                {"who": "Extra", "description": "dock worker", "matches_reference": "no_reference"},
+                {"who": "the janitor", "description": "man with a mop", "matches_reference": "?"}
+            ],
+            "issues": [], "summary": ""
+        })
+        .to_string();
+        let p = parse_critic_json(&raw, &cast).expect("parsed");
+        let who: Vec<&str> = p.people.iter().map(|x| x.who.as_str()).collect();
+        assert_eq!(who, vec!["MARA", PERSON_EXTRA, PERSON_UNKNOWN]);
+        assert_eq!(p.people[0].matches_reference, RefMatch::Yes);
+        assert_eq!(p.people[2].matches_reference, RefMatch::NoReference);
+        assert_eq!(p.people_seen[0], "MARA: woman, 40s, grey coat");
+    }
+
+    fn seen(who: &str, description: &str, m: RefMatch) -> PersonSeen {
+        PersonSeen {
+            who: who.into(),
+            description: description.into(),
+            matches_reference: m,
+        }
+    }
+
+    fn expects(name: &str, speaks: bool) -> ExpectedPerson {
+        ExpectedPerson {
+            name: name.into(),
+            speaks,
+        }
+    }
+
+    /// Modelled on shots 7 and 8 of the 2026-12-17 render: MARA's close-ups
+    /// showed a different woman, and the critic scored identity 9.8.
+    #[test]
+    fn a_stranger_in_the_leads_place_is_a_high_issue_whatever_the_score() {
+        let acct = account_for_people(
+            &[expects("MARA", true)],
+            &[seen(
+                PERSON_UNKNOWN,
+                "woman, 20s, blonde bob",
+                RefMatch::NoReference,
+            )],
+        );
+        assert_eq!(acct.unexpected, 1);
+        assert_eq!(acct.identity_cap, Some(WRONG_PERSON_IDENTITY_CAP));
+        assert_eq!(acct.issues.len(), 1, "{:?}", acct.issues);
+        let (cat, sev, detail) = &acct.issues[0];
+        assert_eq!((*cat, *sev), (IssueCategory::Identity, Severity::High));
+        assert!(
+            detail.contains("MARA") && detail.contains("blonde bob"),
+            "{detail}"
+        );
+
+        // Named as the lead, but not matching her reference: just as wrong.
+        let acct = account_for_people(
+            &[expects("MARA", true)],
+            &[seen("MARA", "woman, 20s, blonde bob", RefMatch::No)],
+        );
+        assert_eq!(acct.unexpected, 0);
+        assert_eq!(acct.identity_cap, Some(WRONG_PERSON_IDENTITY_CAP));
+        assert_eq!(acct.issues[0].1, Severity::High);
+        assert!(acct.issues[0].2.contains("does not match"));
+    }
+
+    #[test]
+    fn people_accounting_rules() {
+        // The right people, and a scripted extra: nothing to report.
+        let ok = account_for_people(
+            &[expects("MARA", true), expects("JONAS", false)],
+            &[
+                seen("MARA", "", RefMatch::Yes),
+                seen("jonas", "", RefMatch::NoReference),
+                seen(PERSON_EXTRA, "dock worker", RefMatch::NoReference),
+            ],
+        );
+        assert_eq!(ok, PeopleAccount::default());
+
+        // A cast member the shot did not ask for.
+        let extra_cast = account_for_people(
+            &[expects("MARA", false)],
+            &[
+                seen("MARA", "", RefMatch::Yes),
+                seen("JONAS", "", RefMatch::Yes),
+            ],
+        );
+        assert_eq!(extra_cast.unexpected, 1);
+        assert_eq!(extra_cast.identity_cap, None);
+        assert_eq!(extra_cast.issues[0].1, Severity::Medium);
+        assert!(extra_cast.issues[0].2.contains("JONAS"));
+
+        // A stranger in an empty establishing shot.
+        let stranger = account_for_people(&[], &[seen(PERSON_UNKNOWN, "", RefMatch::NoReference)]);
+        assert_eq!(stranger.unexpected, 1);
+        assert_eq!(stranger.issues[0].1, Severity::High);
+        assert!(stranger.issues[0].2.contains("nobody called for"));
+
+        // Nobody on screen at all: the speaker missing is worse than a
+        // bystander missing.
+        let empty = account_for_people(&[expects("MARA", true), expects("JONAS", false)], &[]);
+        assert_eq!(empty.identity_cap, Some(MISSING_PERSON_IDENTITY_CAP));
+        let sev: Vec<Severity> = empty.issues.iter().map(|i| i.1).collect();
+        assert_eq!(sev, vec![Severity::High, Severity::Medium]);
+        assert!(empty.issues.iter().all(|i| i.0 == IssueCategory::Adherence));
     }
 
     #[test]
@@ -3158,7 +3619,12 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
                 check(items);
             }
         }
-        check(&critic_schema());
+        let schema = critic_schema(&["MARA".to_string(), "JONAS".to_string()]);
+        check(&schema);
+        assert_eq!(
+            schema["properties"]["people"]["items"]["properties"]["who"]["enum"],
+            json!(["MARA", "JONAS", "extra", "unknown"])
+        );
     }
 
     #[test]
@@ -3167,6 +3633,138 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
         assert!(mentions("we see mara.", "Mara"));
         assert!(!mentions("tamara walks in", "Mara"));
         assert!(mentions("tamara and mara", "Mara"));
+    }
+
+    /// The critic is shown the whole cast, must name every person, and a
+    /// stranger in the lead's close-up is a High issue even when the critic
+    /// itself scores identity 10 (as it did for the 2026-12-17 render).
+    #[tokio::test]
+    async fn a_generous_critic_cannot_pass_a_stranger_as_the_lead() {
+        use crate::production::CreateVideoRequest;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = StudioStore::open_in_dir(dir.path().join("studio")).expect("store");
+        store.set_demo_providers(true);
+        let secrets = SecretStore::isolated_file(dir.path().join("secrets.env"));
+        let answer = json!({
+            "scores": {"identity": 10, "wardrobe": 9, "location": 9, "adherence": 9,
+                       "composition": 8, "artifacts": 9},
+            "people": [{"who": "unknown", "description": "woman, 20s, blonde bob",
+                        "matches_reference": "no_reference"}],
+            "issues": [],
+            "summary": "Clean close-up."
+        })
+        .to_string();
+        let critic = crate::generation::tests::anthropic_mock(&answer).await;
+        store
+            .set_base_url_override("anthropic", &critic.base_url)
+            .unwrap();
+        store
+            .connect_key(&secrets, "sk-ant-api03-test-key", None)
+            .await
+            .expect("critic connects");
+
+        let proj = store.create_project("Harbor Light").expect("project");
+        let video = store
+            .create_video(CreateVideoRequest {
+                project_id: proj.id.clone(),
+                title: "Harbor Light".to_string(),
+                synopsis: String::new(),
+                script_text: "INT. HARBOR OFFICE - NIGHT\n\nRain on the glass.\n\nMARA\nNothing out there.\n\nJONAS\nLook again.\n\nILYA\nShe is right.\n\nTOMAS\nQuiet.\n"
+                    .to_string(),
+            })
+            .expect("video");
+        let detail = store
+            .analyze_and_populate_video(&video.id, true)
+            .expect("analyze")
+            .detail;
+        // Every cast member has a face on file.
+        let png = dir.path().join("face.png");
+        for (i, e) in store
+            .list_library_elements(Some(&proj.id), true, None)
+            .unwrap()
+            .iter()
+            .filter(|e| e.kind == ElementKind::Character)
+            .enumerate()
+        {
+            media::generate_demo_image(
+                &png,
+                ["#aa3311", "#11aa33", "#3311aa", "#aaaa11"][i % 4],
+                320,
+                320,
+            )
+            .expect("face");
+            let asset = store
+                .import_media_file(&png, Some(&proj.id), "test", "{}")
+                .expect("import");
+            store
+                .add_element_asset(&e.id, &asset.id, "Headshot", true)
+                .expect("attach");
+        }
+
+        let review = store
+            .review_video(
+                &secrets,
+                &video.id,
+                ReviewOptions {
+                    out_dir: Some(dir.path().join("out")),
+                    ..ReviewOptions::default()
+                },
+            )
+            .await
+            .expect("review");
+
+        let mara_shot = detail
+            .shots
+            .iter()
+            .position(|s| s.dialogue_speaker == "Mara")
+            .expect("MARA's close-up");
+        let v = review.shots[mara_shot].vision.as_ref().expect("critique");
+        assert!(!v.placeholder);
+        assert!(
+            v.scores.identity <= WRONG_PERSON_IDENTITY_CAP,
+            "the critic said 10, the account says otherwise: {}",
+            v.scores.identity
+        );
+        assert_eq!(v.unexpected_people, 1);
+        assert_eq!(v.people[0].who, PERSON_UNKNOWN);
+        let n = detail.shots[mara_shot].shot_number;
+        assert!(
+            review.issues.iter().any(|i| i.shot_number == Some(n)
+                && i.category == IssueCategory::Identity
+                && i.severity == Severity::High
+                && i.detail.contains("Mara")
+                && i.detail.contains("blonde bob")),
+            "{:#?}",
+            review.issues
+        );
+
+        // What the critic was sent for that shot.
+        let sent = critic
+            .requests_to("/v1/messages")
+            .into_iter()
+            .map(|r| r.json())
+            .find(|b| b.to_string().contains("Mara Close-Up"))
+            .expect("MARA's critique");
+        let body = sent.to_string();
+        // The whole cast is named and offered, not only who the shot calls for.
+        for name in ["Mara", "Jonas", "Ilya", "Tomas"] {
+            assert!(
+                body.contains(&format!("reference for character {name}.")),
+                "{name}: {body}"
+            );
+        }
+        assert!(body.contains("name each person as one of:"), "{body}");
+        let who = &sent["output_config"]["format"]["schema"]["properties"]["people"]["items"]["properties"]
+            ["who"]["enum"];
+        assert_eq!(who.as_array().map(Vec::len), Some(6), "{who}");
+        // Three frames and four faces do not fit in six images: the frames
+        // share one sheet so that no face is dropped.
+        assert_eq!(body.matches("\"type\":\"image\"").count(), 5, "{body}");
+        assert!(body.contains("side by side in time order"), "{body}");
+        assert!(
+            body.contains("Image 2: reference for character Mara."),
+            "{body}"
+        );
     }
 
     #[tokio::test]
