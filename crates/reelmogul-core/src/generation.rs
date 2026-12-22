@@ -3925,6 +3925,17 @@ pub(crate) mod tests {
                 .expect("dialogue shot")
                 .clone();
 
+            // Joint sync is opt-in per shot.
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE shots SET sync_strategy = 'joint' WHERE id = ?1",
+                    rusqlite::params![shot.id],
+                )
+                .unwrap();
+
             // Cast MARA with a voice so the video model is directed to it.
             let elements = store
                 .list_library_elements(Some(&proj.id), true, None)
@@ -4207,7 +4218,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn sync_plan_follows_model_capability_and_screen_presence() {
+    fn sync_plan_keeps_the_cast_voice_unless_the_shot_asks_for_joint() {
         use crate::takes::plan_shot_sync;
         let mut omni = ModelSpec::new("google", "omni", "Omni");
         omni.capabilities = vec![
@@ -4241,17 +4252,19 @@ pub(crate) mod tests {
             updated_at_ms: String::new(),
             sync_strategy: "auto".into(),
         };
-        assert!(plan_shot_sync(&shot, &omni).unwrap().joint);
+        // Auto never lets the video model pick the voice, even when it could.
+        assert!(!plan_shot_sync(&shot, &omni).unwrap().joint);
         assert!(!plan_shot_sync(&shot, &silent).unwrap().joint);
-        shot.dialogue_speaker = "MARA (V.O.)".into();
-        assert!(
-            !plan_shot_sync(&shot, &omni).unwrap().joint,
-            "voice-over is never lip-synced"
-        );
-        shot.dialogue_speaker = "MARA".into();
         shot.sync_strategy = "split".into();
         assert!(!plan_shot_sync(&shot, &omni).unwrap().joint);
         shot.sync_strategy = "joint".into();
+        assert!(plan_shot_sync(&shot, &omni).unwrap().joint);
+        shot.dialogue_line = String::new();
+        assert!(
+            !plan_shot_sync(&shot, &omni).unwrap().joint,
+            "nothing to speak"
+        );
+        shot.dialogue_line = "We're late.".into();
         assert!(
             plan_shot_sync(&shot, &silent).is_err(),
             "can't force joint on a silent model"

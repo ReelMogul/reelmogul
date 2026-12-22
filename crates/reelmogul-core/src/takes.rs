@@ -1007,20 +1007,21 @@ pub fn clean_speaker(speaker: &str) -> String {
 }
 
 /// Decides joint vs split sync for a shot given the routed video model.
+///
+/// `auto` is split: the line comes from the character's cast voice, so the
+/// character sounds the same in every shot. A video model that speaks
+/// in-picture picks its own voice each take, so joint is used only when the
+/// shot asks for it.
 pub fn plan_shot_sync(shot: &Shot, spec: &ModelSpec) -> Result<SyncPlan, CoreError> {
     let can_joint = spec.has(Capability::VideoNativeAudio) && spec.has(Capability::VideoLipSync);
     let has_line = !shot.dialogue_line.trim().is_empty();
-    let on_screen = has_line && !is_off_screen_speaker(&shot.dialogue_speaker);
     match shot.sync_strategy.as_str() {
         "joint" if !can_joint => Err(CoreError::InvalidInput(format!(
             "{} can't speak dialogue in-picture. Switch this shot to split sync or route video to a model with lip-synced audio.",
             spec.display_name
         ))),
         "joint" => Ok(SyncPlan { joint: has_line }),
-        "split" => Ok(SyncPlan { joint: false }),
-        _ => Ok(SyncPlan {
-            joint: on_screen && can_joint,
-        }),
+        _ => Ok(SyncPlan { joint: false }),
     }
 }
 

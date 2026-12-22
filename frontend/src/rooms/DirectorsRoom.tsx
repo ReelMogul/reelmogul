@@ -701,7 +701,7 @@ export function DirectorsRoom({
                         Line is
                         <select
                           data-testid={`shot-sync-${shot.shot_number}`}
-                          value={shot.sync_strategy}
+                          value={shot.sync_strategy === "joint" ? "joint" : "split"}
                           disabled={isBusy}
                           onChange={(e) => void handleSyncChange(shot, e.target.value)}
                           className="rm-focus rounded-md px-1.5 py-0.5 text-[11px]"
@@ -710,11 +710,10 @@ export function DirectorsRoom({
                             border: "1px solid var(--rm-hairline-strong)",
                             color: "var(--rm-text)",
                           }}
-                          title="Spoken in the take: the video model performs the line with lip sync. Voiced separately: the take has ambience only and the line comes from the character's cast voice."
+                          title="In the cast voice: the line comes from the character's cast voice, the same in every shot, and the take carries ambience only. By the video model: the model performs the line with lip sync, in a voice it picks for that take."
                         >
-                          <option value="auto">chosen automatically</option>
-                          <option value="joint">spoken in the take</option>
-                          <option value="split">voiced separately</option>
+                          <option value="split">in the cast voice</option>
+                          <option value="joint">spoken by the video model</option>
                         </select>
                       </label>
                     )}

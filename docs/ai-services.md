@@ -68,9 +68,11 @@ studio speaks the line on a connected model that does and says so on the job;
 when none does, the take is refused. A line is never spoken in a voice nobody
 picked. Lines by uncast speakers use the model's default voice.
 
-`shots.sync_strategy` is `auto | joint | split`. `auto` resolves to joint when
-the shot has an on-screen line (speaker not marked `V.O.`/`O.S.`) and the routed
-video model has `video_native_audio` + `video_lip_sync`; otherwise split.
+`shots.sync_strategy` is `auto | joint | split`. `auto` resolves to split: a
+video model that speaks in-picture picks its own voice on every take, so a
+character would sound different shot to shot. Joint is used only when the shot
+is set to it, and needs a routed video model with `video_native_audio` +
+`video_lip_sync`.
 Takes record `has_audio` and `audio_role` (`none | ambient | dialogue`), and the
 master assembler mixes embedded take audio on the dialogue bus (joint) or
 ambience bus (split) instead of discarding it.
