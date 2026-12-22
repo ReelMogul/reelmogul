@@ -526,6 +526,10 @@ pub struct TranscriptInfo {
     pub text: String,
     pub word_count: u32,
     pub has_word_timings: bool,
+    /// How many stretches of the film were heard separately: each shot
+    /// with a line, and each stretch between (see [`transcript_spans`]).
+    #[serde(default)]
+    pub pieces: u32,
 }
 
 /// Spend on the review itself.
@@ -828,6 +832,109 @@ const LINE_OK: f32 = 0.8;
 const LINE_FOUND_ELSEWHERE: f32 = 0.7;
 /// Similarity at or above which a partly-heard line is garbled, not missing.
 const LINE_GARBLED: f32 = 0.4;
+
+/// The stretches a film's audio is transcribed in, in seconds: each shot
+/// with a line on its own (with [`DIALOGUE_PAD_MS`] either side), and each
+/// run of shots without one together.
+///
+/// A line is then "heard in its shot" because it was heard in that shot's
+/// audio, whatever the transcriber says about when. Live render 2026-12-22:
+/// asked for one transcript of the whole film, a speech model's word timings
+/// slid early across the music between lines, and three correctly placed
+/// lines were reported misplaced or missing.
+///
+/// `shots` is each shot's window and whether it has a line.
+pub fn transcript_spans(shots: &[(f64, f64, bool)], duration_s: f64) -> Vec<(f64, f64)> {
+    let pad = DIALOGUE_PAD_MS as f64 / 1000.0;
+    let mut spans: Vec<(f64, f64)> = Vec::new();
+    let mut quiet: Option<(f64, f64)> = None;
+    for &(start, end, speaks) in shots {
+        if speaks {
+            spans.extend(quiet.take());
+            spans.push(((start - pad).max(0.0), (end + pad).min(duration_s)));
+        } else {
+            quiet = Some((quiet.map_or(start, |q| q.0), end.min(duration_s)));
+        }
+    }
+    spans.extend(quiet);
+    // Too short to hold a word (or to send at all).
+    spans.retain(|s| s.1 - s.0 >= 0.25);
+    if spans.is_empty() && duration_s > 0.0 {
+        spans.push((0.0, duration_s));
+    }
+    spans
+}
+
+/// Cuts `[start_s, end_s)` out of PCM WAV bytes, as a WAV of its own.
+/// `None` for anything that is not plain PCM WAV.
+fn wav_span(wav: &[u8], start_s: f64, end_s: f64) -> Option<Vec<u8>> {
+    if wav.get(0..4)? != b"RIFF" || wav.get(8..12)? != b"WAVE" {
+        return None;
+    }
+    let u32_at = |at: usize| -> Option<usize> {
+        Some(u32::from_le_bytes(wav.get(at..at + 4)?.try_into().ok()?) as usize)
+    };
+    let (mut at, mut fmt, mut data) = (12, None, None);
+    while at + 8 <= wav.len() && (fmt.is_none() || data.is_none()) {
+        let size = u32_at(at + 4)?;
+        let body = at + 8;
+        // A streamed file may claim more than it holds.
+        let end = body.saturating_add(size).min(wav.len());
+        match wav.get(at..at + 4)? {
+            b"fmt " => fmt = Some(wav.get(body..end)?),
+            b"data" => data = Some(wav.get(body..end)?),
+            _ => {}
+        }
+        at = end + (size & 1);
+    }
+    let (fmt, data) = (fmt?.get(0..16)?, data?);
+    let pcm = u16::from_le_bytes([fmt[0], fmt[1]]) == 1;
+    let rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]) as f64;
+    let frame = u16::from_le_bytes([fmt[12], fmt[13]]) as usize;
+    if !pcm || frame == 0 || rate <= 0.0 {
+        return None;
+    }
+    let frames = data.len() / frame;
+    let at_frame = |s: f64| ((s.max(0.0) * rate).round() as usize).min(frames);
+    let cut = data.get(at_frame(start_s) * frame..at_frame(end_s) * frame)?;
+    let mut out = Vec::with_capacity(44 + cut.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&((36 + cut.len()) as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(fmt);
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(cut.len() as u32).to_le_bytes());
+    out.extend_from_slice(cut);
+    Some(out)
+}
+
+/// Puts what was heard in one stretch on the film's clock. Timed words keep
+/// their place within the stretch and never leave it; with no timings, the
+/// words are spread evenly across it.
+fn place_words(span: (f64, f64), text: &str, words: Vec<TranscriptWord>) -> Vec<TranscriptWord> {
+    let (lo, hi) = (span.0 as f32, span.1 as f32);
+    if !words.is_empty() {
+        return words
+            .into_iter()
+            .map(|w| TranscriptWord {
+                start_s: (lo + w.start_s).clamp(lo, hi),
+                end_s: (lo + w.end_s).clamp(lo, hi),
+                word: w.word,
+            })
+            .collect();
+    }
+    let said: Vec<&str> = text.split_whitespace().collect();
+    let each = (hi - lo) / said.len().max(1) as f32;
+    said.iter()
+        .enumerate()
+        .map(|(i, w)| TranscriptWord {
+            word: (*w).to_string(),
+            start_s: lo + each * i as f32,
+            end_s: lo + each * (i + 1) as f32,
+        })
+        .collect()
+}
 
 /// Checks one scripted line against the transcript. With word timings, only
 /// words whose midpoint lies inside the shot window ± [`DIALOGUE_PAD_MS`]
@@ -2561,6 +2668,21 @@ impl StudioStore {
                         video_id,
                         wav,
                         duration_s,
+                        &transcript_spans(
+                            &detail
+                                .shots
+                                .iter()
+                                .zip(&windows)
+                                .map(|(shot, w)| {
+                                    (
+                                        ms_to_secs(w.start_ms),
+                                        ms_to_secs(w.end_ms),
+                                        !shot.dialogue_line.trim().is_empty(),
+                                    )
+                                })
+                                .collect::<Vec<_>>(),
+                            duration_s,
+                        ),
                         opts.confirm_paid,
                     )
                     .await
@@ -3649,8 +3771,12 @@ impl StudioStore {
         })
     }
 
-    /// Transcribes the film's audio as a job on the ledger
-    /// ([`ProductionTask::Transcribe`], `target_kind` `review_transcript`).
+    /// Transcribes the film's audio stretch by stretch (see
+    /// [`transcript_spans`]), each a job on the ledger
+    /// ([`ProductionTask::Transcribe`], `target_kind` `review_transcript`),
+    /// all with the first model that answers. The words come back on the
+    /// film's clock.
+    #[allow(clippy::too_many_arguments)]
     async fn transcribe_master(
         &self,
         secrets: &SecretStore,
@@ -3658,8 +3784,86 @@ impl StudioStore {
         video_id: &str,
         wav: &[u8],
         duration_s: f64,
+        spans: &[(f64, f64)],
         confirm_paid: bool,
-    ) -> Result<(TranscriptInfo, Vec<TranscriptWord>, u32, bool), CoreError> {
+    ) -> Result<Heard, CoreError> {
+        // Audio that cannot be cut up is heard whole, as one stretch.
+        let cut: Option<Vec<Stretch>> = spans
+            .iter()
+            .map(|s| wav_span(wav, s.0, s.1).map(|piece| (*s, piece)))
+            .collect();
+        let pieces = match cut {
+            Some(pieces) if !pieces.is_empty() => pieces,
+            _ => vec![((0.0, duration_s), wav.to_vec())],
+        };
+        let mut model: Option<ModelSpec> = None;
+        let mut info: Option<TranscriptInfo> = None;
+        let mut words: Vec<TranscriptWord> = Vec::new();
+        let (mut cents, mut unknown) = (0, false);
+        for (span, piece) in &pieces {
+            let seconds = span.1 - span.0;
+            let (heard, said, c, u) = match &model {
+                Some(spec) => {
+                    self.transcribe_with(
+                        secrets,
+                        spec,
+                        (project_id, video_id),
+                        piece,
+                        seconds,
+                        confirm_paid,
+                    )
+                    .await?
+                }
+                None => {
+                    let (spec, done) = self
+                        .transcribe_first(
+                            secrets,
+                            project_id,
+                            video_id,
+                            piece,
+                            seconds,
+                            confirm_paid,
+                        )
+                        .await?;
+                    model = Some(spec);
+                    done
+                }
+            };
+            cents += c;
+            unknown |= u;
+            words.extend(place_words(*span, &heard.text, said));
+            info = Some(match info.take() {
+                None => heard,
+                Some(mut all) => {
+                    if !heard.text.is_empty() {
+                        if !all.text.is_empty() {
+                            all.text.push(' ');
+                        }
+                        all.text.push_str(&heard.text);
+                    }
+                    all.has_word_timings |= heard.has_word_timings;
+                    all
+                }
+            });
+        }
+        let mut info =
+            info.ok_or_else(|| CoreError::NotFound("the film has no audio to hear".into()))?;
+        info.word_count = words.len() as u32;
+        info.pieces = pieces.len() as u32;
+        Ok((info, words, cents, unknown))
+    }
+
+    /// Transcribes one stretch with the best transcriber that will take it,
+    /// and says which that was.
+    async fn transcribe_first(
+        &self,
+        secrets: &SecretStore,
+        project_id: &str,
+        video_id: &str,
+        wav: &[u8],
+        duration_s: f64,
+        confirm_paid: bool,
+    ) -> Result<(ModelSpec, Heard), CoreError> {
         let models = self.connected_models(secrets)?;
         let routed = self
             .stored_route(ProductionTask::Transcribe)?
@@ -3691,7 +3895,7 @@ impl StudioStore {
                 )
                 .await
             {
-                Ok(done) => return Ok(done),
+                Ok(done) => return Ok((spec, done)),
                 Err(err) => {
                     let msg = err.to_string();
                     match ai::failure_kind_of(&msg)
@@ -3718,7 +3922,7 @@ impl StudioStore {
         wav: &[u8],
         duration_s: f64,
         confirm_paid: bool,
-    ) -> Result<(TranscriptInfo, Vec<TranscriptWord>, u32, bool), CoreError> {
+    ) -> Result<Heard, CoreError> {
         if wav.len() > MAX_TRANSCRIBE_BYTES {
             return Err(CoreError::InvalidInput(format!(
                 "film audio is {} MB, over the transcription upload limit",
@@ -3782,10 +3986,18 @@ impl StudioStore {
             text: out.text.trim().to_string(),
             word_count: out.words.len() as u32,
             has_word_timings: !out.words.is_empty(),
+            pieces: 1,
         };
         Ok((info, out.words, cents, unknown))
     }
 }
+
+/// A transcript, its words, what it cost in cents, and whether that cost is
+/// an estimate.
+type Heard = (TranscriptInfo, Vec<TranscriptWord>, u32, bool);
+
+/// A stretch of the film, in seconds, and its audio as a WAV of its own.
+type Stretch = ((f64, f64), Vec<u8>);
 
 struct CritiqueOutcome {
     job_id: String,
@@ -4023,13 +4235,18 @@ pub fn render_markdown(r: &FilmReview) -> String {
     }
     if let Some(t) = &r.transcript {
         s.push_str(&format!(
-            "\n## Transcript ({} {}, {})\n\n> {}\n",
+            "\n## Transcript ({} {}, {}, heard in {})\n\n> {}\n",
             t.provider,
             t.model,
             if t.has_word_timings {
                 "word timings"
             } else {
                 "no word timings"
+            },
+            if t.pieces == 1 {
+                "one piece".to_string()
+            } else {
+                format!("{} pieces", t.pieces)
             },
             md_cell(&t.text)
         ));
@@ -4579,6 +4796,7 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
                 "video_1",
                 b"RIFF-not-really",
                 100.0,
+                &[(0.0, 100.0)],
                 false,
             )
             .await
@@ -4615,6 +4833,7 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
                 "video_1",
                 b"RIFF-not-really",
                 100.0,
+                &[(0.0, 100.0)],
                 false,
             )
             .await
@@ -4622,6 +4841,202 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
         assert!(matches!(err, CoreError::BudgetExceeded(_)), "{err}");
         assert_eq!(openai.requests_to("/v1/audio/transcriptions").len(), 1);
         assert_eq!(store.list_jobs(Some(&proj.id), 10).expect("jobs").len(), 1);
+    }
+
+    /// One second of silence per second asked for, as 16 kHz mono PCM.
+    fn silent_wav(seconds: usize) -> Vec<u8> {
+        let data = vec![0u8; seconds * 16_000 * 2];
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&((36 + data.len()) as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&16_000u32.to_le_bytes());
+        wav.extend_from_slice(&32_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+        wav
+    }
+
+    #[test]
+    fn the_film_is_heard_shot_by_shot() {
+        // Harbor Light's first six shots: lines in the third and the fifth.
+        let shots = [
+            (0.0, 2.5, false),
+            (2.5, 4.5, false),
+            (4.5, 6.5, true),
+            (6.5, 8.5, false),
+            (8.5, 12.0, true),
+            (12.0, 14.5, false),
+        ];
+        let spans = transcript_spans(&shots, 14.5);
+        let want = [
+            (0.0, 4.5),
+            (4.2, 6.8),
+            (6.5, 8.5),
+            (8.2, 12.3),
+            (12.0, 14.5),
+        ];
+        assert_eq!(spans.len(), want.len(), "{spans:?}");
+        for (got, want) in spans.iter().zip(want) {
+            assert!(
+                (got.0 - want.0).abs() < 1e-6 && (got.1 - want.1).abs() < 1e-6,
+                "{spans:?}"
+            );
+        }
+        // Lines back to back keep a stretch each; nothing spills past the film.
+        let talk = transcript_spans(&[(0.0, 2.0, true), (2.0, 4.0, true)], 4.0);
+        assert_eq!(talk.len(), 2);
+        assert_eq!((talk[0].0, talk[1].1), (0.0, 4.0));
+        // A film with no shots at all is heard whole.
+        assert_eq!(transcript_spans(&[], 9.0), [(0.0, 9.0)]);
+
+        // A stretch is cut out as a WAV of its own, of the right length.
+        let wav = silent_wav(10);
+        let piece = wav_span(&wav, 4.2, 6.8).expect("a piece");
+        assert_eq!(&piece[0..4], b"RIFF");
+        assert_eq!(piece.len(), 44 + (2.6f64 * 32_000.0).round() as usize);
+        assert_eq!(
+            wav_span(&piece, 0.0, 99.0).expect("whole").len(),
+            piece.len()
+        );
+        assert!(wav_span(b"RIFF-not-really", 0.0, 1.0).is_none());
+
+        // Words keep their place inside the stretch and cannot leave it,
+        // however far off the transcriber's clock is.
+        let said = |w: &str, a: f32, b: f32| TranscriptWord {
+            word: w.into(),
+            start_s: a,
+            end_s: b,
+        };
+        let placed = place_words(
+            (8.2, 12.3),
+            "That's a K.",
+            vec![said("That's", 0.4, 0.7), said("K.", 30.0, 31.0)],
+        );
+        assert!((placed[0].start_s - 8.6).abs() < 1e-3);
+        assert!((placed[1].start_s - 12.3).abs() < 1e-3);
+        // With no timings, they are spread across it.
+        let spread = place_words((4.0, 6.0), "Nothing out there, Jonas.", Vec::new());
+        assert_eq!(spread.len(), 4);
+        assert!((spread[0].start_s - 4.0).abs() < 1e-3 && (spread[3].end_s - 6.0).abs() < 1e-3);
+    }
+
+    /// Live render 2026-12-22: one transcript of the whole film put the
+    /// second line right after the first, three seconds before its shot, and
+    /// the review called a correctly placed line misplaced. Heard shot by
+    /// shot, a line is where its audio is.
+    #[tokio::test]
+    async fn a_line_is_placed_by_the_stretch_it_was_heard_in() {
+        use crate::ai::mock::{MockProvider, MockRoute};
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = StudioStore::open_in_dir(dir.path().join("studio")).expect("store");
+        store.set_demo_providers(false);
+        let secrets = SecretStore::isolated_file(dir.path().join("secrets.env"));
+        // A transcriber whose clock is useless: every word "at" 0.1 s.
+        let heard = |text: &str| {
+            let words: Vec<serde_json::Value> = text
+                .split_whitespace()
+                .map(|w| json!({"word": w, "start": 0.1, "end": 0.2}))
+                .collect();
+            MockRoute::json(
+                "POST",
+                "/v1/audio/transcriptions",
+                200,
+                json!({"task": "transcribe", "duration": 3.0, "text": text, "words": words}),
+            )
+            .times(1)
+        };
+        let openai = MockProvider::start(vec![
+            MockRoute::json(
+                "GET",
+                "/v1/models",
+                200,
+                json!({"object": "list", "data": [
+                    {"id": "whisper-1", "object": "model", "owned_by": "openai"},
+                    {"id": "gpt-6.2-sol", "object": "model", "owned_by": "openai"}
+                ]}),
+            ),
+            heard(""),
+            heard("Nothing out there, Jonas."),
+            heard(""),
+            heard("That's a K. The light's telling her to go ahead."),
+        ])
+        .await;
+        store
+            .set_base_url_override("openai", &format!("{}/v1", openai.base_url))
+            .unwrap();
+        store
+            .connect_key(&secrets, "sk-proj-test-key", None)
+            .await
+            .expect("connects");
+        let proj = store.create_project("Harbor Light").expect("project");
+        let spans = transcript_spans(
+            &[
+                (0.0, 4.5, false),
+                (4.5, 6.5, true),
+                (6.5, 8.5, false),
+                (8.5, 12.0, true),
+            ],
+            12.0,
+        );
+        let (info, words, _cents, _unknown) = store
+            .transcribe_master(
+                &secrets,
+                &proj.id,
+                "video_1",
+                &silent_wav(12),
+                12.0,
+                &spans,
+                false,
+            )
+            .await
+            .expect("transcript");
+        assert_eq!(info.pieces, 4);
+        assert_eq!(
+            info.text,
+            "Nothing out there, Jonas. That's a K. The light's telling her to go ahead."
+        );
+        assert_eq!(openai.requests_to("/v1/audio/transcriptions").len(), 4);
+        assert_eq!(store.list_jobs(Some(&proj.id), 10).expect("jobs").len(), 4);
+
+        let first = check_dialogue_line(
+            "MARA",
+            "Nothing out there, Jonas.",
+            &words,
+            &info.text,
+            4.5,
+            6.5,
+        );
+        assert_eq!(first.verdict, DialogueVerdict::Ok, "{first:?}");
+        let second = check_dialogue_line(
+            "MARA",
+            "That's a K. The light's telling her to go ahead.",
+            &words,
+            &info.text,
+            8.5,
+            12.0,
+        );
+        assert_eq!(second.verdict, DialogueVerdict::Ok, "{second:?}");
+        // A line that really is in another shot is still caught.
+        let elsewhere = check_dialogue_line(
+            "MARA",
+            "Nothing out there, Jonas.",
+            &words,
+            &info.text,
+            8.5,
+            12.0,
+        );
+        assert_eq!(
+            elsewhere.verdict,
+            DialogueVerdict::Misplaced,
+            "{elsewhere:?}"
+        );
     }
 
     /// The transcriber the filmmaker routed comes first, then the best
