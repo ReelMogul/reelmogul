@@ -38,6 +38,14 @@ test("Call sheet: what the film asks of each department, proof from real jobs, a
     // Every task still shows its model and what one unit costs.
     await expect(page.getByTestId("task-route-select-shot_take")).toBeVisible();
     await expect(page.getByTestId("task-route-transcribe")).toBeVisible();
+    // Nothing here is the filmmaker's pick yet, and the sheet says how the
+    // studio chooses until it is.
+    const shotTake = page.getByTestId("task-route-about-shot_take");
+    await expect(shotTake).toHaveAttribute("data-picked", "no");
+    await expect(shotTake).not.toContainText("Your pick.");
+    await expect(page.getByTestId("sheet-default-rule")).toContainText(
+      "The studio does not rate models.",
+    );
 
     // Nothing has spoken a line yet. Test it: one real line, and that is the proof.
     const voices = page.getByTestId("sheet-proof-voices");

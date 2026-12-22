@@ -18,7 +18,7 @@ use crate::project::{MediaAsset, PingInfo, Project, StudioSettings};
 /// Environment variable overriding the studio storage root directory.
 pub const DATA_DIR_ENV: &str = "REELMOGUL_DATA_DIR";
 
-const SCHEMA_VERSION: i32 = 10;
+const SCHEMA_VERSION: i32 = 11;
 
 /// Thread-safe native studio metadata store backed by SQLite (WAL + FULL sync)
 /// and a SHA-256 content-addressable blob store.
@@ -1203,6 +1203,14 @@ fn migrate(conn: &mut Connection) -> Result<(), CoreError> {
              CREATE INDEX idx_voice_auditions_element ON voice_auditions(element_id, created_at_ms);
              CREATE INDEX idx_voice_auditions_job ON voice_auditions(job_id);
              PRAGMA user_version = 10;",
+        )?;
+    }
+
+    if current < 11 {
+        // Whether the filmmaker picked a task's model, or the studio did.
+        tx.execute_batch(
+            "ALTER TABLE task_routes ADD COLUMN picked INTEGER NOT NULL DEFAULT 0;
+             PRAGMA user_version = 11;",
         )?;
     }
 

@@ -59,14 +59,25 @@ lifecycle so retiring models are flagged before they fail.
   (`StudioStore::decide`). Decisions never define the film's look, so they may
   fall back to another connected service. An answer outside the listed choices
   is an error, never a guess.
-- **Quality tier**: the studio's own 1-5 judgement of a model's output for a
-  kind of work (`ai/quality.rs`, matched on model id so discovered models are
-  rated too; unlisted models sit at 3). Capability flags say what a model can
-  do, not how well, so a tier outranks preferred-capability counts.
 - **Route**: task → (provider, model). Only qualifying models can be routed.
-  Ranking is provider preference, then fit score (quality tier first), then
-  catalog order. Judgement calls instead take the cheapest model at tier 4 or
-  better.
+  The filmmaker's pick on the call sheet always wins and is stored as theirs
+  (`task_routes.picked`). The studio has no opinion of its own about which
+  model is better: no model and no vendor is ranked by name anywhere in the
+  code. Until the filmmaker picks, the default (`ai::ranked_for`) is, in turn:
+  a real service before the offline demo; the model that declares more of the
+  task's preferred capabilities; one its vendor is not retiring; one its
+  vendor's own model list marks as its default for this kind of work
+  (`ModelSpec::vendor_marks`, read from Venice's `traits`); the cheaper for
+  one typical job (`ProductionTask::typical_units` puts per-token,
+  per-character, per-second and per-item prices on one scale); one out of
+  preview; the one listed first. A price that is quoted per run or not
+  published cannot be compared and sorts last, so Venice's video models,
+  which are all priced by quote, tie on price. A default that still
+  qualifies is not replaced when a cheaper model is connected later: that
+  would change a film's look half way through.
+- **Word timings**: `transcribe_word_times` is declared by a transcriber
+  whose transcript says when each word was spoken. Transcription prefers it,
+  because the review places each line by when its words were heard.
 
 ## Scene plan
 

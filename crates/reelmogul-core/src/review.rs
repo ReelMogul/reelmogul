@@ -47,8 +47,8 @@ use specta::Type;
 
 use crate::CoreError;
 use crate::ai::{
-    self, Capability, EstimateUnits, ModelSpec, ProductionTask, RefRole, TranscribeOutput,
-    TranscribeRequest, TranscriptWord,
+    self, EstimateUnits, ModelSpec, ProductionTask, RefRole, TranscribeOutput, TranscribeRequest,
+    TranscriptWord,
 };
 use crate::decide::DecideRequest;
 use crate::generation::{JobExtras, JobStatus, LabeledRef, Modality, SubmitJobRequest};
@@ -2314,27 +2314,27 @@ fn path_str(p: &Path) -> String {
 }
 
 /// Transcription models in preference order: the one routed for the task
-/// (`(provider, model)`), then by rating (models with word timings rate
-/// highest). Providers with an open account alert go last: transcription is
-/// interchangeable, so a provider that's out of credits shouldn't block the
-/// review.
+/// (`(provider, model)`), then the studio's default order
+/// ([`ai::ranked_for`]). Providers with an open account alert go last:
+/// transcription is interchangeable, so a provider that's out of credits
+/// shouldn't block the review.
 fn rank_transcribers(
     models: &[ModelSpec],
     alerted: &[String],
     routed: Option<(&str, &str)>,
 ) -> Vec<ModelSpec> {
-    let mut usable: Vec<&ModelSpec> = models
-        .iter()
-        .filter(|m| m.has(Capability::Transcribe) && m.lifecycle.is_callable())
+    // A stable sort keeps the default order within each group.
+    let mut usable: Vec<ModelSpec> = ai::ranked_for(models, ProductionTask::Transcribe)
+        .into_iter()
+        .map(|(m, _)| m)
         .collect();
     usable.sort_by_key(|m| {
         (
             alerted.contains(&m.provider_id),
             routed != Some((m.provider_id.as_str(), m.model_id.as_str())),
-            std::cmp::Reverse(ai::evaluate_fit(m, ProductionTask::Transcribe).quality),
         )
     });
-    usable.into_iter().cloned().collect()
+    usable
 }
 
 fn usd_cents(usd: f64) -> u32 {
@@ -5505,18 +5505,21 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
         assert_eq!(jobs[0].status, crate::generation::JobStatus::Failed);
     }
 
-    /// The transcriber the filmmaker routed comes first, then the best
-    /// rated, and a service with an account problem goes last.
+    /// The transcriber the filmmaker routed comes first, then one that
+    /// declares word timings, and a service with an account problem goes
+    /// last.
     #[test]
-    fn transcribers_rank_by_route_then_rating() {
+    fn transcribers_rank_by_route_then_what_they_declare() {
         let model = |provider: &str, id: &str| ModelSpec {
-            capabilities: vec![Capability::Transcribe],
+            capabilities: vec![ai::Capability::Transcribe],
             ..ModelSpec::new(provider, id, id)
         };
+        let mut timed = model("openai", "whisper-1");
+        timed.capabilities.push(ai::Capability::TranscribeWordTimes);
         let models = vec![
             model("openai", "gpt-transcribe"),
             model("venice", "some-transcriber"),
-            model("openai", "whisper-1"),
+            timed,
         ];
         let ids = |v: Vec<ModelSpec>| v.into_iter().map(|m| m.model_id).collect::<Vec<_>>();
         assert_eq!(

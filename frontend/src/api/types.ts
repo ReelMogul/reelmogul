@@ -160,7 +160,9 @@ export type Capability =
 /**  Sound-effect generation. */
 "sfx" | 
 /**  Speech → text. */
-"transcribe";
+"transcribe" | 
+/**  The transcript says when each word was spoken. */
+"transcribe_word_times";
 
 /**  One character on the cast list. */
 export type CastMember = {
@@ -668,6 +670,8 @@ export type ModelSpec = {
 	note: string,
 	/**  `"catalog"` (researched baseline) or `"discovered"` (live listing). */
 	source: string,
+	/**  What the vendor's own model list says about this model. */
+	vendor_marks?: VendorMark[],
 };
 
 /**
@@ -1272,13 +1276,18 @@ export type TaskFit = {
 	/**  Lifecycle or other warnings in plain words. */
 	warnings: string[],
 	/**
-	 *  The studio's quality tier for this model on this task, 1 to 5
-	 *  (see [`quality::tier`]).
+	 *  The vendor's own model list marks this model as its default for the
+	 *  task's kind of work.
 	 */
-	quality: number,
+	vendor_default: boolean,
 	/**
-	 *  Higher is better; used to rank qualifying models. Quality outranks
-	 *  preferred capabilities: one tier is worth two of them.
+	 *  What one typical job costs at the published price, in USD. `None`
+	 *  when the price is quoted per run or not published.
+	 */
+	typical_usd: number | null,
+	/**
+	 *  How much of what the task prefers the model declares; higher is
+	 *  better. Counts capabilities only, never a model or vendor name.
 	 */
 	score: number,
 };
@@ -1292,8 +1301,13 @@ export type TaskRoute = {
 	model_id: string,
 	model_name: string,
 	fit: TaskFit | null,
-	/**  Qualifying connected models the user may switch to. */
+	/**  Every connected model that qualifies, the studio's default first. */
 	alternatives: RouteOption[],
+	/**
+	 *  The filmmaker picked this model. When false the studio chose it, as
+	 *  its default at the time.
+	 */
+	picked: boolean,
 	updated_at_ms: string,
 };
 
@@ -1360,6 +1374,23 @@ export type UpsertProjectBibleRequest = {
 	continuityNotes?: string,
 	episodeArc?: string,
 };
+
+/**
+ *  What a vendor's own model list says about one of its models. The studio
+ *  has no opinion of its own about which model is better: these marks, the
+ *  capabilities a model declares and its price are all routing goes by.
+ */
+export type VendorMark = 
+/**  The vendor's default model for this kind of work. */
+"default" | 
+/**  The vendor's default for looking at pictures. */
+"default_vision" | 
+/**  The vendor's default for reasoning. */
+"default_reasoning" | 
+/**  The vendor calls it its most capable. */
+"most_capable" | 
+/**  The vendor calls it its fastest. */
+"fastest";
 
 /**  A single episode, short film, or video inside a ReelMogul Project. */
 export type Video = {

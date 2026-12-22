@@ -26,6 +26,22 @@
 //! `--recut` to cut the film again from its existing takes first (free), so
 //! a studio rendered by an older version is reviewed as this version cuts it.
 //!
+//! The studio's own default for each kind of work is the cheapest model that
+//! qualifies, which is not what a benchmark wants: films are only comparable
+//! when the same models made them. `--pick task=provider:model` (repeatable)
+//! is the filmmaker's pick for one task, exactly as on the call sheet. The
+//! Harbor Light benchmark has been rendered on Venice with:
+//!
+//! ```text
+//! --pick screenplay=venice:gemini-4-carbon --pick director_notes=venice:gemini-4-carbon \
+//! --pick continuity_review=venice:gemini-4-carbon --pick breakdown=venice:gemini-4-carbon \
+//! --pick decide=venice:grok-4-3 --pick design_reference=venice:nano-banana-3 \
+//! --pick storyboard_still=venice:nano-banana-3 --pick shot_take=venice:seedance-2-0 \
+//! --pick dialogue=venice:tts-elevenlabs-turbo-v2-5 --pick score=venice:lyria-3-pro \
+//! --pick sound=venice:elevenlabs-sound-effects-v2 \
+//! --pick transcribe=venice:openai/whisper-large-v3
+//! ```
+//!
 //! Layout under `--out` (default `~/ReelMogul Film Loop`): `cache/` (replayed
 //! generations shared by all iterations) and `iter-NNN-<label>/` holding the
 //! studio, the film, `review/` (review.json, review.md, frames, contact
@@ -52,6 +68,8 @@ struct Args {
     no_transcribe: bool,
     /// Fixed screenplay so iterations compare the same story.
     script: Option<PathBuf>,
+    /// The filmmaker's picks: `(task, provider, model)`.
+    picks: Vec<(String, String, String)>,
 }
 
 fn parse_args() -> Args {
@@ -66,6 +84,7 @@ fn parse_args() -> Args {
         no_vision: false,
         no_transcribe: false,
         script: None,
+        picks: Vec::new(),
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -81,6 +100,22 @@ fn parse_args() -> Args {
                     .unwrap_or(a.providers)
             }
             "--script" => a.script = it.next().map(PathBuf::from),
+            "--pick" => {
+                let raw = it.next().unwrap_or_default();
+                let pick = raw.split_once('=').and_then(|(task, rest)| {
+                    let (provider, model) = rest.split_once(':')?;
+                    Some((task.trim(), provider.trim(), model.trim()))
+                });
+                match pick {
+                    Some((t, p, m)) if !t.is_empty() && !p.is_empty() && !m.is_empty() => {
+                        a.picks.push((t.to_string(), p.to_string(), m.to_string()));
+                    }
+                    _ => {
+                        eprintln!("--pick wants task=provider:model, got \"{raw}\"");
+                        std::process::exit(2);
+                    }
+                }
+            }
             "--recut" => a.recut = true,
             "--no-vision" => a.no_vision = true,
             "--no-transcribe" => a.no_transcribe = true,
@@ -105,6 +140,30 @@ fn parse_args() -> Args {
 /// run uses exactly the services asked for. Without this a key left in the
 /// keychain counts as connected, and work is routed to (and billed by) a
 /// service nobody listed. The keys themselves are not touched.
+/// Routes each picked task to its model, then prints every route. A pick
+/// that cannot be honoured stops the run before anything is spent: a film
+/// made by other models than the ones asked for compares with nothing.
+fn pick_models(store: &StudioStore, secrets: &SecretStore, picks: &[(String, String, String)]) {
+    for (task, provider, model) in picks {
+        let routed = reelmogul_core::ai::ProductionTask::parse(task)
+            .and_then(|t| store.update_task_route(secrets, t, provider, model));
+        if let Err(e) = routed {
+            eprintln!("cannot pick {provider}:{model} for {task}: {e}");
+            std::process::exit(2);
+        }
+    }
+    for r in store.list_task_routes(secrets).unwrap_or_default() {
+        let picked = picks.iter().any(|(t, _, _)| t == r.task.as_str());
+        println!(
+            "route {} -> {}:{} ({})",
+            r.task.as_str(),
+            r.provider_id,
+            r.model_id,
+            if picked { "picked" } else { "studio default" }
+        );
+    }
+}
+
 fn use_only(store: &StudioStore, providers: &[String]) {
     for id in reelmogul_core::ai::PROVIDER_IDS {
         if id == "demo" {
@@ -323,6 +382,7 @@ async fn main() {
             // Refresh what each provider offers (e.g. transcription models
             // added since this studio last verified).
             connect(&store, &secrets, &args.providers, &iter_dir).await;
+            pick_models(&store, &secrets, &args.picks);
             let project = store
                 .list_projects()
                 .expect("projects")
@@ -365,6 +425,7 @@ async fn main() {
                 .expect("budget");
             use_only(&store, &args.providers);
             connect(&store, &secrets, &args.providers, &iter_dir).await;
+            pick_models(&store, &secrets, &args.picks);
             let outputs = iter_dir.join("outputs");
             std::fs::create_dir_all(&outputs).expect("outputs");
             let mut report = Report::default();

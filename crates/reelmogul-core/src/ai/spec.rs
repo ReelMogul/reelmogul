@@ -96,6 +96,8 @@ pub enum Capability {
     Sfx,
     /// Speech → text.
     Transcribe,
+    /// The transcript says when each word was spoken.
+    TranscribeWordTimes,
 }
 
 impl Capability {
@@ -118,7 +120,8 @@ impl Capability {
             | Self::SpeechStyle
             | Self::Music
             | Self::Sfx
-            | Self::Transcribe => ServiceCategory::Audio,
+            | Self::Transcribe
+            | Self::TranscribeWordTimes => ServiceCategory::Audio,
         }
     }
 }
@@ -213,6 +216,26 @@ impl Lifecycle {
     }
 }
 
+/// What a vendor's own model list says about one of its models. The studio
+/// has no opinion of its own about which model is better: these marks, the
+/// capabilities a model declares and its price are all routing goes by.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, Type,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum VendorMark {
+    /// The vendor's default model for this kind of work.
+    Default,
+    /// The vendor's default for looking at pictures.
+    DefaultVision,
+    /// The vendor's default for reasoning.
+    DefaultReasoning,
+    /// The vendor calls it its most capable.
+    MostCapable,
+    /// The vendor calls it its fastest.
+    Fastest,
+}
+
 /// Alternate upstream model id used for a specific input shape, e.g. Venice
 /// ships separate text-to-video and image-to-video ids for one model family.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -239,6 +262,9 @@ pub struct ModelSpec {
     pub note: String,
     /// `"catalog"` (researched baseline) or `"discovered"` (live listing).
     pub source: String,
+    /// What the vendor's own model list says about this model.
+    #[serde(default)]
+    pub vendor_marks: Vec<VendorMark>,
 }
 
 impl ModelSpec {
@@ -256,6 +282,7 @@ impl ModelSpec {
             variants: Vec::new(),
             note: String::new(),
             source: "catalog".to_string(),
+            vendor_marks: Vec::new(),
         }
     }
 
@@ -352,7 +379,19 @@ impl ModelSpec {
 /// `PerItem`. `Quote` / `Unknown` fall back to category ceilings so the budget
 /// guard never under-reserves.
 pub fn estimate_cents(spec: &ModelSpec, units: EstimateUnits) -> u32 {
-    let usd = match &spec.pricing {
+    let usd = published_usd(spec, units).unwrap_or_else(|| fallback_ceiling_usd(spec, &units));
+    if usd <= 0.0 {
+        return 0;
+    }
+    // Round up to whole cents (minus float noise, so 0.07 × 8 stays 56¢);
+    // any paid call costs at least 1 cent.
+    (((usd * 100.0) - 1e-6).ceil() as u32).max(1)
+}
+
+/// What `units` cost in USD at the model's published price, unrounded.
+/// `None` when the price is quoted per run or not published.
+pub fn published_usd(spec: &ModelSpec, units: EstimateUnits) -> Option<f64> {
+    Some(match &spec.pricing {
         Pricing::Free => 0.0,
         Pricing::PerMillionTokens {
             input_usd,
@@ -366,14 +405,8 @@ pub fn estimate_cents(spec: &ModelSpec, units: EstimateUnits) -> u32 {
         Pricing::PerSecond { usd } => usd * f64::from(units.seconds.max(0.0)),
         Pricing::PerMillionChars { usd } => usd * f64::from(units.chars) / 1_000_000.0,
         Pricing::PerItem { usd } => usd * f64::from(units.items.max(1)),
-        Pricing::Quote | Pricing::Unknown => fallback_ceiling_usd(spec, &units),
-    };
-    if usd <= 0.0 {
-        return 0;
-    }
-    // Round up to whole cents (minus float noise, so 0.07 × 8 stays 56¢);
-    // any paid call costs at least 1 cent.
-    (((usd * 100.0) - 1e-6).ceil() as u32).max(1)
+        Pricing::Quote | Pricing::Unknown => return None,
+    })
 }
 
 /// Inputs to [`estimate_cents`].

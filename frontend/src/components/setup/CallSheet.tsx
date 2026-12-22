@@ -69,7 +69,7 @@ export function CallSheet({
             ? "Writing and images open the studio. The rest can wait."
             : filmInHand
               ? "What this film asks of each department, who is on it, and whether it has been seen to work."
-              : "Each job goes to the best connected model unless you choose."}
+              : "Who does each job. The studio's choice is a starting point; any line is yours to change."}
         </p>
       </header>
       <ol className="text-[13px] leading-snug">
@@ -189,6 +189,17 @@ export function CallSheet({
             : "No service you can connect offers it yet."}
         </p>
       )}
+      {mode === "office" && (
+        <p
+          data-testid="sheet-default-rule"
+          className="mt-4 max-w-prose text-[11px] leading-snug"
+          style={{ color: "var(--rm-ink-faint)" }}
+        >
+          The studio does not rate models. Until you pick, a job goes to the model that
+          declares the most of what the job asks for, then to the one its vendor lists as
+          its default, then to the cheapest. Your pick always wins.
+        </p>
+      )}
     </section>
   );
 }
@@ -304,6 +315,16 @@ function NeedStatus({
   );
 }
 
+/** A price as the start of a sentence. */
+function sentence(price: string): string {
+  return price.charAt(0).toUpperCase() + price.slice(1);
+}
+
+/** A price after a model's name, mid-sentence. */
+function inline(price: string): string {
+  return price.charAt(0).toLowerCase() + price.slice(1);
+}
+
 function TaskLine({
   route,
   overview,
@@ -321,6 +342,25 @@ function TaskLine({
   );
   const warnings = route.fit?.warnings ?? [];
   const missingNice = route.fit?.missing_preferred ?? [];
+  const studioDefault = route.alternatives[0];
+  // One sentence each: that the model is the filmmaker's pick (the studio's
+  // own choices are the unmarked case), what it costs, what it cannot do,
+  // and what the studio would use if the choice were its own.
+  const about = current
+    ? [
+        route.picked ? "Your pick." : "",
+        `${sentence(formatPrice(current.pricing))}.`,
+        route.task === "shot_take" && missingNice.includes("video_lip_sync")
+          ? "Can't speak dialogue in-picture, so lines are voiced separately."
+          : "",
+        route.task === "storyboard_still" && missingNice.includes("image_reference")
+          ? "Ignores cast reference images."
+          : "",
+        studioDefault && studioDefault !== current
+          ? `The studio's default is ${studioDefault.model_name}.`
+          : "",
+      ].filter(Boolean)
+    : [];
   return (
     <div
       data-testid={`task-route-${route.task}`}
@@ -349,20 +389,19 @@ function TaskLine({
         >
           {route.alternatives.map((a) => (
             <option key={`${a.provider_id}::${a.model_id}`} value={`${a.provider_id}::${a.model_id}`}>
-              {a.model_name} ({providerName(overview, a.provider_id)})
+              {a.model_name} ({providerName(overview, a.provider_id)}), {inline(formatPrice(a.pricing))}
             </option>
           ))}
         </select>
       )}
       {current && (
-        <div className="col-start-2 mb-1 text-[11px]" style={{ color: "var(--rm-ink-faint)" }}>
-          {formatPrice(current.pricing)}
-          {route.task === "shot_take" && missingNice.includes("video_lip_sync")
-            ? ". Can't speak dialogue in-picture, so lines are voiced separately."
-            : ""}
-          {route.task === "storyboard_still" && missingNice.includes("image_reference")
-            ? ". Ignores cast reference images."
-            : ""}
+        <div
+          data-testid={`task-route-about-${route.task}`}
+          data-picked={route.picked ? "yes" : "no"}
+          className="col-start-2 mb-1 text-[11px]"
+          style={{ color: "var(--rm-ink-faint)" }}
+        >
+          {about.join(" ")}
         </div>
       )}
       {warnings.map((w) => (

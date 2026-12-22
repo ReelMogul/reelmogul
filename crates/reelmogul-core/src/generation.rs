@@ -213,8 +213,11 @@ pub struct TaskRoute {
     pub model_id: String,
     pub model_name: String,
     pub fit: Option<TaskFit>,
-    /// Qualifying connected models the user may switch to.
+    /// Every connected model that qualifies, the studio's default first.
     pub alternatives: Vec<RouteOption>,
+    /// The filmmaker picked this model. When false the studio chose it, as
+    /// its default at the time.
+    pub picked: bool,
     pub updated_at_ms: String,
 }
 
@@ -551,57 +554,6 @@ fn http_client() -> Result<reqwest::Client, CoreError> {
     }
     let c = ai::http::build_client(Duration::from_secs(15 * 60))?;
     Ok(CLIENT.get_or_init(|| c).clone())
-}
-
-/// Provider preference per task when several connected models qualify.
-/// Reflects product defaults (e.g. Google Omni for video takes).
-fn provider_rank(task: ProductionTask, provider_id: &str) -> usize {
-    let order: &[&str] = match task {
-        ProductionTask::Screenplay
-        | ProductionTask::DirectorNotes
-        | ProductionTask::ContinuityReview
-        | ProductionTask::Decide
-        | ProductionTask::Breakdown => &[
-            "anthropic",
-            "google",
-            "openai",
-            "venice",
-            "ollama",
-            "openai_compat",
-        ],
-        ProductionTask::DesignReference | ProductionTask::StoryboardStill => {
-            &["google", "openai", "venice", "ollama", "openai_compat"]
-        }
-        ProductionTask::ShotTake => &["google", "venice"],
-        ProductionTask::Dialogue => &["google", "venice", "ollama", "openai"],
-        ProductionTask::Score => &["google", "venice"],
-        ProductionTask::Sound => &["venice"],
-        ProductionTask::Transcribe => &["openai", "venice"],
-    };
-    order
-        .iter()
-        .position(|p| *p == provider_id)
-        .unwrap_or(if provider_id == "demo" { 1000 } else { 100 })
-}
-
-/// Lowest quality tier trusted with judgement calls when a cheaper model is
-/// preferred over the best one.
-const GOOD_ENOUGH_TIER: u8 = 4;
-
-/// Price of a typical judgement call (mostly input), for comparing text
-/// models only. A model with no published price sorts last.
-fn relative_text_price(spec: &ModelSpec) -> u32 {
-    match spec.pricing {
-        ai::Pricing::Quote | ai::Pricing::Unknown => u32::MAX,
-        _ => ai::estimate_cents(
-            spec,
-            ai::EstimateUnits {
-                input_tokens: 4_000_000,
-                output_tokens: 300_000,
-                ..ai::EstimateUnits::default()
-            },
-        ),
-    }
 }
 
 fn kind_of(provider_id: &str) -> ProviderKind {
@@ -1291,69 +1243,55 @@ impl StudioStore {
             .optional()?)
     }
 
+    /// Whether the filmmaker picked the stored route for `task`.
+    fn route_is_picked(&self, task: ProductionTask) -> Result<bool, CoreError> {
+        let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        Ok(conn
+            .query_row(
+                "SELECT picked FROM task_routes WHERE task = ?1",
+                params![task.as_str()],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some_and(|p| p != 0))
+    }
+
+    /// Stores a route. `picked` says the filmmaker chose it.
     fn write_route(
         &self,
         task: ProductionTask,
         provider_id: &str,
         model_id: &str,
+        picked: bool,
     ) -> Result<(), CoreError> {
         let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
         conn.execute(
-            "INSERT INTO task_routes (task, provider_id, model_id, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO task_routes (task, provider_id, model_id, updated_at_ms, picked)
+             VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(task) DO UPDATE SET provider_id = excluded.provider_id,
-                 model_id = excluded.model_id, updated_at_ms = excluded.updated_at_ms",
+                 model_id = excluded.model_id, updated_at_ms = excluded.updated_at_ms,
+                 picked = excluded.picked",
             params![
                 task.as_str(),
                 provider_id,
                 model_id,
-                unix_millis().to_string()
+                unix_millis().to_string(),
+                i64::from(picked)
             ],
         )?;
         Ok(())
     }
 
-    /// Qualifying connected models for a task, best first (provider
-    /// preference, then fit score, then catalog order).
-    ///
-    /// Tasks that prefer a cheap model ([`ProductionTask::prefers_cheap`])
-    /// are ranked differently: models at or above the good-enough quality
-    /// tier come first, cheapest first, then provider preference.
+    /// Qualifying connected models for a task, the studio's default first
+    /// ([`ai::ranked_for`]: capabilities, the vendor's own marks, price).
     fn ranked_options(task: ProductionTask, connected: &[ModelSpec]) -> Vec<(ModelSpec, TaskFit)> {
-        let mut opts: Vec<(usize, usize, ModelSpec, TaskFit)> = connected
-            .iter()
-            .enumerate()
-            .filter_map(|(i, m)| {
-                let fit = ai::evaluate_fit(m, task);
-                fit.qualifies
-                    .then(|| (provider_rank(task, &m.provider_id), i, m.clone(), fit))
-            })
-            .collect();
-        if task.prefers_cheap() {
-            // Good enough means the judging tier, or the best on offer when
-            // nothing connected reaches it.
-            let best = opts.iter().map(|o| o.3.quality).max().unwrap_or(0);
-            let floor = GOOD_ENOUGH_TIER.min(best);
-            opts.sort_by(|a, b| {
-                (a.3.quality < floor)
-                    .cmp(&(b.3.quality < floor))
-                    .then(relative_text_price(&a.2).cmp(&relative_text_price(&b.2)))
-                    .then(a.0.cmp(&b.0))
-                    .then(a.1.cmp(&b.1))
-            });
-        } else {
-            opts.sort_by(|a, b| {
-                a.0.cmp(&b.0)
-                    .then(b.3.score.cmp(&a.3.score))
-                    .then(a.1.cmp(&b.1))
-            });
-        }
-        opts.into_iter().map(|(_, _, m, f)| (m, f)).collect()
+        ai::ranked_for(connected, task)
     }
 
     /// Routes every task whose route is missing, disconnected or no longer
-    /// qualifying to the best connected model. User choices that still
-    /// qualify are kept.
+    /// qualifying to the studio's default among the connected models. A
+    /// route that still qualifies is kept, the filmmaker's pick or not:
+    /// swapping a model under a film in progress would change its look.
     pub fn fill_routes(&self, secrets: &SecretStore) -> Result<(), CoreError> {
         let connected = self.connected_models(secrets)?;
         for task in ProductionTask::ALL {
@@ -1372,7 +1310,7 @@ impl StudioStore {
             if let Some((best, _)) = ranked.first()
                 && (!still_good || best.provider_id != "demo")
             {
-                self.write_route(task, &best.provider_id, &best.model_id)?;
+                self.write_route(task, &best.provider_id, &best.model_id, false)?;
             }
         }
         Ok(())
@@ -1397,6 +1335,10 @@ impl StudioStore {
             // connected, else what a job would actually use right now.
             let stored = self.stored_route(task)?;
             let (provider_id, model_id, updated) = stored.unwrap_or_default();
+            let stored_is_live = connected
+                .iter()
+                .any(|s| s.provider_id == provider_id && s.model_id == model_id);
+            let picked = stored_is_live && self.route_is_picked(task)?;
             let spec = connected
                 .iter()
                 .find(|s| s.provider_id == provider_id && s.model_id == model_id)
@@ -1426,6 +1368,7 @@ impl StudioStore {
                     String::new()
                 },
                 alternatives,
+                picked,
                 updated_at_ms: updated,
             });
         }
@@ -1463,7 +1406,7 @@ impl StudioStore {
                     .join(", ")
             )));
         }
-        self.write_route(task, provider_id, &spec.model_id)?;
+        self.write_route(task, provider_id, &spec.model_id, true)?;
         self.list_task_routes(secrets)?
             .into_iter()
             .find(|r| r.task == task)
@@ -3713,35 +3656,32 @@ pub(crate) mod tests {
         assert_eq!(mock.requests_to("/api/v1/video/queue").len(), 1);
     }
 
+    /// With no pick from the filmmaker, a vendor's models are tried
+    /// cheapest first for every kind of work, whatever they are called.
     #[test]
-    fn judgement_calls_use_the_cheapest_good_enough_model() {
-        let ids = |task, models: &[ModelSpec]| -> Vec<String> {
-            StudioStore::ranked_options(task, models)
-                .into_iter()
-                .map(|(m, _)| m.model_id)
-                .collect()
-        };
-        let claude = ai::catalog_for("anthropic");
-        // Writing keeps the catalog's best-first order.
-        assert_eq!(
-            ids(ProductionTask::Screenplay, &claude)[0],
-            "claude-opus-5-5"
-        );
-        // Judging takes the cheapest model at the good-enough tier: Sonnet
-        // undercuts Opus and Fable, and Haiku sits below the tier.
-        let judging = ids(ProductionTask::Decide, &claude);
-        assert_eq!(judging[0], "claude-sonnet-5-5");
-        assert_eq!(judging.last().unwrap(), "claude-haiku-5-5");
-        // With nothing at that tier connected, the best on offer judges.
-        let only_haiku: Vec<ModelSpec> = claude
-            .iter()
-            .filter(|m| m.model_id == "claude-haiku-5-5")
-            .cloned()
-            .collect();
-        assert_eq!(
-            ids(ProductionTask::Decide, &only_haiku),
-            vec!["claude-haiku-5-5"]
-        );
+    fn the_default_among_one_vendors_models_is_the_cheapest() {
+        for provider in ["anthropic", "openai", "google"] {
+            let catalog = ai::catalog_for(provider);
+            for task in ProductionTask::ALL {
+                let ranked = StudioStore::ranked_options(task, &catalog);
+                // Among models that declare as much and that nobody is
+                // retiring, no dearer one comes before a cheaper one.
+                let same = |a: &(ModelSpec, TaskFit), b: &(ModelSpec, TaskFit)| {
+                    a.1.score == b.1.score
+                        && a.1.vendor_default == b.1.vendor_default
+                        && a.0.lifecycle == b.0.lifecycle
+                };
+                for pair in ranked.windows(2).filter(|p| same(&p[0], &p[1])) {
+                    let price = |f: &TaskFit| f.typical_usd.unwrap_or(f64::INFINITY);
+                    assert!(
+                        price(&pair[0].1) <= price(&pair[1].1),
+                        "{provider} {task:?}: {} before {}",
+                        pair[0].0.model_id,
+                        pair[1].0.model_id
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -3837,7 +3777,7 @@ pub(crate) mod tests {
             "already covered"
         );
 
-        // Routing follows capability + product preference.
+        // Routing follows what the models declare, never who sells them.
         let ov = store.get_provider_overview(&secrets).unwrap();
         let route = |t| ov.routes.iter().find(|r| r.task == t).unwrap().clone();
         assert_eq!(
@@ -3879,6 +3819,23 @@ pub(crate) mod tests {
                 )
                 .is_err()
         );
+        // Every route so far is the studio's choice. A pick is the
+        // filmmaker's, even of the model the studio had chosen: it is
+        // marked as theirs, and filling routes leaves it alone.
+        assert!(ov.routes.iter().all(|r| !r.picked));
+        let picked = store
+            .update_task_route(
+                &secrets,
+                ProductionTask::Screenplay,
+                "anthropic",
+                "claude-opus-5-5",
+            )
+            .unwrap();
+        assert!(picked.picked);
+        store.fill_routes(&secrets).unwrap();
+        let after = store.list_task_routes(&secrets).unwrap();
+        let picked: Vec<_> = after.iter().filter(|r| r.picked).map(|r| r.task).collect();
+        assert_eq!(picked, [ProductionTask::Screenplay]);
 
         // Screen test: real logline, then a frame painted from it.
         let st = store

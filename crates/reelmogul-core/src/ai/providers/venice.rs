@@ -47,7 +47,7 @@ use crate::ai::providers::openai::{Multipart, per_second_cost, timed_items, uplo
 use crate::ai::request::*;
 use crate::ai::spec::{
     Capability, Lifecycle, ModelConstraints, ModelSpec, ModelVariant, NativeAudio, Pricing,
-    ServiceCategory, VoiceOption,
+    ServiceCategory, VendorMark, VoiceOption,
 };
 
 pub const DEFAULT_BASE_URL: &str = "https://api.venice.ai/api/v1";
@@ -163,6 +163,25 @@ fn name_of(m: &Value, id: &str) -> String {
         .to_string()
 }
 
+/// What Venice's model list says about a model, in the studio's terms.
+/// Traits the studio has no use for are left out.
+fn marks_of(s: &Value) -> Vec<VendorMark> {
+    let mut marks: Vec<VendorMark> = str_list(&s["traits"])
+        .iter()
+        .filter_map(|t| match t.as_str() {
+            "default" => Some(VendorMark::Default),
+            "default_vision" => Some(VendorMark::DefaultVision),
+            "default_reasoning" => Some(VendorMark::DefaultReasoning),
+            "most_intelligent" => Some(VendorMark::MostCapable),
+            "fastest" => Some(VendorMark::Fastest),
+            _ => None,
+        })
+        .collect();
+    marks.sort();
+    marks.dedup();
+    marks
+}
+
 fn trait_note(s: &Value) -> Option<&'static str> {
     let traits = str_list(&s["traits"]);
     let has = |t: &str| traits.iter().any(|x| x == t);
@@ -219,6 +238,7 @@ fn text_spec(m: &Value) -> Option<ModelSpec> {
         pricing,
         lifecycle: lifecycle_of(s),
         note,
+        vendor_marks: marks_of(&m["model_spec"]),
         ..ModelSpec::new(PROVIDER, id, &name_of(m, id))
     })
 }
@@ -287,6 +307,7 @@ fn image_spec(m: &Value, edits: &BTreeMap<&str, &Value>) -> Option<ModelSpec> {
         lifecycle: lifecycle_of(s),
         variants,
         note,
+        vendor_marks: marks_of(&m["model_spec"]),
         ..ModelSpec::new(PROVIDER, id, &name_of(m, id))
     })
 }
@@ -421,6 +442,15 @@ fn video_family_spec(family: &str, members: &[(Capability, &Value)]) -> Option<M
             })
             .collect(),
         note: format!("Video from {}.{sound}", inputs.join(", ")),
+        vendor_marks: {
+            let mut marks: Vec<VendorMark> = members
+                .iter()
+                .flat_map(|(_, m)| marks_of(&m["model_spec"]))
+                .collect();
+            marks.sort();
+            marks.dedup();
+            marks
+        },
         ..ModelSpec::new(PROVIDER, family, &display)
     })
 }
@@ -497,6 +527,7 @@ fn tts_spec(m: &Value) -> Option<ModelSpec> {
             other => other,
         },
         note: format!("Dialogue in {n} voices."),
+        vendor_marks: marks_of(&m["model_spec"]),
         ..ModelSpec::new(PROVIDER, id, &name_of(m, id))
     })
 }
@@ -561,6 +592,7 @@ fn audio_spec(m: &Value) -> Option<ModelSpec> {
         pricing: audio_pricing(s),
         lifecycle: lifecycle_of(s),
         note: note.to_string(),
+        vendor_marks: marks_of(&m["model_spec"]),
         ..ModelSpec::new(PROVIDER, id, &name_of(m, id))
     })
 }
@@ -587,6 +619,7 @@ fn asr_spec(m: &Value) -> Option<ModelSpec> {
             .map_or(Pricing::Unknown, |usd| Pricing::PerSecond { usd }),
         lifecycle: lifecycle_of(s),
         note: "Speech to text; word timings when the model returns them.".to_string(),
+        vendor_marks: marks_of(&m["model_spec"]),
         ..ModelSpec::new(PROVIDER, id, &name_of(m, id))
     })
 }

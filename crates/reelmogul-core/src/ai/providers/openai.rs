@@ -206,9 +206,8 @@ pub fn catalog() -> Vec<ModelSpec> {
             note: format!("Basic voices, no delivery direction. {speech_note}"),
             ..ModelSpec::new(PROVIDER, "tts-1", "TTS-1")
         },
-        // Listed before `gpt-transcribe` so routing prefers word timings.
         ModelSpec {
-            capabilities: vec![Capability::Transcribe],
+            capabilities: vec![Capability::Transcribe, Capability::TranscribeWordTimes],
             // $0.006 per minute.
             pricing: Pricing::PerSecond { usd: 0.0001 },
             lifecycle: deprecated(WHISPER_RETIRES),
@@ -852,12 +851,13 @@ pub(crate) fn timed_items(items: Option<&Value>, text_key: &str) -> Vec<Transcri
         .collect()
 }
 
-/// Builds the `/audio/transcriptions` form. `whisper-1` gets `verbose_json`
-/// with word granularity; other models only support `json` (text only).
+/// Builds the `/audio/transcriptions` form. A model that declares word
+/// timings gets `verbose_json` with word granularity; the others only
+/// support `json` (text only).
 fn transcribe_form(spec: &ModelSpec, req: &TranscribeRequest) -> (String, Vec<u8>) {
     let mut form = Multipart::new();
     form.text("model", &spec.model_id);
-    if spec.model_id == WHISPER_MODEL {
+    if spec.has(Capability::TranscribeWordTimes) {
         form.text("response_format", "verbose_json");
         form.text("timestamp_granularities[]", "word");
     } else {

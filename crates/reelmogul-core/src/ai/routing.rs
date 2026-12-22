@@ -10,8 +10,7 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 
 use crate::CoreError;
-use crate::ai::quality;
-use crate::ai::spec::{Capability, Lifecycle, ModelSpec};
+use crate::ai::spec::{Capability, EstimateUnits, Lifecycle, ModelSpec, VendorMark, published_usd};
 
 /// Something the studio does that needs an AI model.
 #[derive(
@@ -116,10 +115,60 @@ impl ProductionTask {
         )
     }
 
-    /// Whether the cheapest good-enough model should do this task rather
-    /// than the best one. True for high-volume judgement calls.
-    pub const fn prefers_cheap(self) -> bool {
-        matches!(self, Self::Decide)
+    /// One typical job of this task, for comparing what models charge.
+    /// The sizes only have to be the same for every model: they put prices
+    /// stated per token, per character, per second and per item on one scale.
+    pub const fn typical_units(self) -> EstimateUnits {
+        match self {
+            Self::Screenplay
+            | Self::DirectorNotes
+            | Self::ContinuityReview
+            | Self::Decide
+            | Self::Breakdown => EstimateUnits {
+                input_tokens: 4_000,
+                output_tokens: 1_000,
+                items: 1,
+                seconds: 0.0,
+                chars: 0,
+            },
+            Self::DesignReference | Self::StoryboardStill => EstimateUnits {
+                input_tokens: 500,
+                output_tokens: 1_300,
+                items: 1,
+                seconds: 0.0,
+                chars: 0,
+            },
+            Self::ShotTake | Self::Sound => EstimateUnits {
+                input_tokens: 0,
+                output_tokens: 0,
+                items: 1,
+                seconds: 5.0,
+                chars: 200,
+            },
+            // A line of dialogue: about a hundred characters, six seconds.
+            Self::Dialogue => EstimateUnits {
+                input_tokens: 30,
+                output_tokens: 150,
+                items: 1,
+                seconds: 6.0,
+                chars: 100,
+            },
+            Self::Score => EstimateUnits {
+                input_tokens: 0,
+                output_tokens: 0,
+                items: 1,
+                seconds: 30.0,
+                chars: 200,
+            },
+            // A minute of sound to listen to.
+            Self::Transcribe => EstimateUnits {
+                input_tokens: 1_500,
+                output_tokens: 200,
+                items: 1,
+                seconds: 60.0,
+                chars: 0,
+            },
+        }
     }
 
     /// Capabilities a model must have: every group must be satisfied by at
@@ -150,8 +199,9 @@ impl ProductionTask {
             | Self::Score
             | Self::Sound
             | Self::Decide
-            | Self::Breakdown
-            | Self::Transcribe => &[],
+            | Self::Breakdown => &[],
+            // The review places each line by when its words were heard.
+            Self::Transcribe => &[C::TranscribeWordTimes],
             Self::DesignReference => &[C::ImageReference],
             Self::StoryboardStill => &[C::ImageReference],
             Self::ShotTake => &[
@@ -221,16 +271,16 @@ pub struct TaskFit {
     pub missing_preferred: Vec<Capability>,
     /// Lifecycle or other warnings in plain words.
     pub warnings: Vec<String>,
-    /// The studio's quality tier for this model on this task, 1 to 5
-    /// (see [`quality::tier`]).
-    pub quality: u8,
-    /// Higher is better; used to rank qualifying models. Quality outranks
-    /// preferred capabilities: one tier is worth two of them.
+    /// The vendor's own model list marks this model as its default for the
+    /// task's kind of work.
+    pub vendor_default: bool,
+    /// What one typical job costs at the published price, in USD. `None`
+    /// when the price is quoted per run or not published.
+    pub typical_usd: Option<f64>,
+    /// How much of what the task prefers the model declares; higher is
+    /// better. Counts capabilities only, never a model or vendor name.
     pub score: u32,
 }
-
-/// Score points per quality tier (a preferred capability is worth 10).
-const QUALITY_WEIGHT: u32 = 20;
 
 /// Evaluates `spec` against `task`.
 pub fn evaluate_fit(spec: &ModelSpec, task: ProductionTask) -> TaskFit {
@@ -262,39 +312,78 @@ pub fn evaluate_fit(spec: &ModelSpec, task: ProductionTask) -> TaskFit {
     let qualifies = callable && missing_required.is_empty();
     let preferred_total = task.preferred().len() as u32;
     let preferred_hit = preferred_total - missing_preferred.len() as u32;
-    let lifecycle_bonus = match spec.lifecycle {
-        Lifecycle::Active => 3,
-        Lifecycle::Preview => 2,
-        Lifecycle::Deprecated { .. } => 1,
-        Lifecycle::Retired => 0,
-    };
-    let quality = quality::tier(spec, task);
     let score = if qualifies {
-        100 + u32::from(quality) * QUALITY_WEIGHT + preferred_hit * 10 + lifecycle_bonus
+        100 + preferred_hit * 10
     } else {
         0
     };
+    let needs_eyes = task
+        .required()
+        .iter()
+        .any(|g| g.contains(&Capability::VisionImage));
+    let vendor_default = spec.vendor_marks.contains(&VendorMark::Default)
+        || (needs_eyes && spec.vendor_marks.contains(&VendorMark::DefaultVision));
 
     TaskFit {
         qualifies,
         missing_required,
         missing_preferred,
         warnings,
-        quality,
+        vendor_default,
+        typical_usd: published_usd(spec, task.typical_units()),
         score,
     }
 }
 
-/// Best qualifying model for `task` among `models` (ties keep catalog order).
+/// The models among `models` that qualify for `task`, the studio's default
+/// first.
+///
+/// No model and no vendor is ranked by name: the studio has no opinion of
+/// its own about which is better, and the filmmaker's pick on the call sheet
+/// always wins over this order. Of two qualifying models the default is, in
+/// turn:
+///
+/// 1. a real service, before the offline demo's placeholders;
+/// 2. the one that declares more of what the task prefers;
+/// 3. one its vendor is not retiring;
+/// 4. one its vendor's own model list marks as its default for this kind
+///    of work;
+/// 5. the cheaper for a typical job (a price that is quoted per run or not
+///    published cannot be compared, and sorts last);
+/// 6. one out of preview;
+/// 7. the one listed first.
+pub fn ranked_for(models: &[ModelSpec], task: ProductionTask) -> Vec<(ModelSpec, TaskFit)> {
+    let mut opts: Vec<(usize, &ModelSpec, TaskFit)> = models
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| {
+            let fit = evaluate_fit(m, task);
+            fit.qualifies.then_some((i, m, fit))
+        })
+        .collect();
+    opts.sort_by(|(ai, a, af), (bi, b, bf)| {
+        let retiring = |m: &ModelSpec| matches!(m.lifecycle, Lifecycle::Deprecated { .. });
+        let preview = |m: &ModelSpec| matches!(m.lifecycle, Lifecycle::Preview);
+        let price = |f: &TaskFit| f.typical_usd.unwrap_or(f64::INFINITY);
+        (a.provider_id == "demo")
+            .cmp(&(b.provider_id == "demo"))
+            .then(bf.score.cmp(&af.score))
+            .then(retiring(a).cmp(&retiring(b)))
+            .then(bf.vendor_default.cmp(&af.vendor_default))
+            .then(price(af).total_cmp(&price(bf)))
+            .then(preview(a).cmp(&preview(b)))
+            .then(ai.cmp(bi))
+    });
+    opts.into_iter().map(|(_, m, f)| (m.clone(), f)).collect()
+}
+
+/// The studio's default model for `task` among `models`: the first of
+/// [`ranked_for`].
 pub fn best_model_for(models: &[ModelSpec], task: ProductionTask) -> Option<&ModelSpec> {
-    let mut best: Option<(&ModelSpec, u32)> = None;
-    for m in models {
-        let fit = evaluate_fit(m, task);
-        if fit.qualifies && best.is_none_or(|(_, s)| fit.score > s) {
-            best = Some((m, fit.score));
-        }
-    }
-    best.map(|(m, _)| m)
+    let best = ranked_for(models, task).into_iter().next()?.0;
+    models
+        .iter()
+        .find(|m| m.provider_id == best.provider_id && m.model_id == best.model_id)
 }
 
 /// Coverage of one need given the connected models.
@@ -411,30 +500,96 @@ mod tests {
     use super::*;
     use crate::ai::spec::{Lifecycle, ModelSpec};
 
-    #[test]
-    fn quality_outranks_preferred_capabilities() {
-        use Capability as C;
-        // The weak voice model has one more preferred flag than the strong
-        // one; counting flags alone used to pick it.
-        let weak = spec("venice", "tts-qwen3-1-7b", &[C::Speech, C::SpeechStyle]);
-        let strong = spec("venice", "tts-elevenlabs-turbo-v2-5", &[C::Speech]);
-        let weak_fit = evaluate_fit(&weak, ProductionTask::Dialogue);
-        let strong_fit = evaluate_fit(&strong, ProductionTask::Dialogue);
-        assert!(weak_fit.missing_preferred.len() < strong_fit.missing_preferred.len());
-        assert!(strong_fit.quality > weak_fit.quality);
-        assert!(strong_fit.score > weak_fit.score);
-        let models = [weak, strong];
-        assert_eq!(
-            best_model_for(&models, ProductionTask::Dialogue)
-                .unwrap()
-                .model_id,
-            "tts-elevenlabs-turbo-v2-5"
-        );
+    fn priced(mut m: ModelSpec, usd: f64) -> ModelSpec {
+        m.pricing = crate::ai::spec::Pricing::PerMillionChars { usd };
+        m
+    }
 
-        // On the shipped Venice catalog, dialogue goes to ElevenLabs.
-        let venice = crate::ai::catalog_for("venice");
-        let pick = best_model_for(&venice, ProductionTask::Dialogue).expect("venice speaks");
-        assert!(pick.model_id.contains("elevenlabs"), "{}", pick.model_id);
+    fn order(models: &[ModelSpec], task: ProductionTask) -> Vec<String> {
+        ranked_for(models, task)
+            .into_iter()
+            .map(|(m, _)| m.model_id)
+            .collect()
+    }
+
+    #[test]
+    fn no_model_or_vendor_is_ranked_by_name() {
+        use Capability as C;
+        // Two voice models that declare the same thing and are marked by
+        // nobody: the cheaper is the default, whatever either is called and
+        // whoever sells it, in whichever order they were listed.
+        let a = priced(
+            spec("venice", "tts-elevenlabs-turbo-v2-5", &[C::Speech]),
+            62.5,
+        );
+        let b = priced(spec("anthropic", "tts-qwen3-1-7b", &[C::Speech]), 3.5);
+        let t = ProductionTask::Dialogue;
+        assert_eq!(order(&[a.clone(), b.clone()], t)[0], "tts-qwen3-1-7b");
+        assert_eq!(order(&[b.clone(), a.clone()], t)[0], "tts-qwen3-1-7b");
+        // Swap the prices and the default swaps with them.
+        let (a, b) = (priced(a, 3.5), priced(b, 62.5));
+        assert_eq!(order(&[b, a], t)[0], "tts-elevenlabs-turbo-v2-5");
+    }
+
+    #[test]
+    fn the_default_goes_by_capabilities_then_the_vendors_mark_then_price() {
+        use Capability as C;
+        let t = ProductionTask::Dialogue;
+        let cheap = priced(spec("v", "cheap", &[C::Speech]), 1.0);
+        let dear = priced(spec("v", "dear", &[C::Speech]), 90.0);
+        let unpriced = spec("v", "unpriced", &[C::Speech]);
+        // Cheaper first; a price nobody published cannot be called cheap.
+        assert_eq!(
+            order(&[unpriced.clone(), dear.clone(), cheap.clone()], t),
+            ["cheap", "dear", "unpriced"]
+        );
+        // The vendor's own default mark outranks price.
+        let mut marked = dear.clone();
+        marked.model_id = "marked".into();
+        marked.vendor_marks = vec![VendorMark::Default];
+        assert_eq!(order(&[cheap.clone(), marked.clone()], t)[0], "marked");
+        // Declaring more of what the task prefers outranks the mark.
+        let directed = priced(spec("v", "directed", &[C::Speech, C::SpeechStyle]), 200.0);
+        assert_eq!(
+            order(&[cheap.clone(), marked.clone(), directed.clone()], t)[0],
+            "directed"
+        );
+        // A model its vendor is retiring is the default only when nothing
+        // else can do as much.
+        let mut retiring = cheap.clone();
+        retiring.model_id = "retiring".into();
+        retiring.lifecycle = Lifecycle::Deprecated { retires_at: None };
+        assert_eq!(order(&[retiring, dear.clone()], t), ["dear", "retiring"]);
+        // The offline demo's placeholders lose to any real service.
+        let demo = spec("demo", "demo-voice", &[C::Speech, C::SpeechStyle]);
+        assert_eq!(order(&[demo, dear], t), ["dear", "demo-voice"]);
+        // A mark for looking at pictures counts only where the task looks.
+        let mut eyes = spec(
+            "v",
+            "eyes",
+            &[C::TextWrite, C::TextStructured, C::VisionImage],
+        );
+        eyes.vendor_marks = vec![VendorMark::DefaultVision];
+        assert!(evaluate_fit(&eyes, ProductionTask::Decide).vendor_default);
+        assert!(!evaluate_fit(&eyes, ProductionTask::Screenplay).vendor_default);
+    }
+
+    #[test]
+    fn prices_in_different_units_are_compared_on_one_typical_job() {
+        use crate::ai::spec::Pricing;
+        use Capability as C;
+        // A six-second, hundred-character line: $30 per million characters
+        // is 0.3 cents; a cent a second is 6 cents.
+        let mut by_char = spec("v", "by-char", &[C::Speech]);
+        by_char.pricing = Pricing::PerMillionChars { usd: 30.0 };
+        let mut by_second = spec("v", "by-second", &[C::Speech]);
+        by_second.pricing = Pricing::PerSecond { usd: 0.01 };
+        let mut free = spec("ollama", "local", &[C::Speech]);
+        free.pricing = Pricing::Free;
+        assert_eq!(
+            order(&[by_second, by_char, free], ProductionTask::Dialogue),
+            ["local", "by-char", "by-second"]
+        );
     }
 
     fn spec(provider: &str, id: &str, caps: &[Capability]) -> ModelSpec {

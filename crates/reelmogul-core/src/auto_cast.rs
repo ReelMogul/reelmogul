@@ -210,7 +210,7 @@ pub fn voice_by_description<'a>(
 
 /// The voices the studio casts from: those of the model dialogue is routed
 /// to, so lines stay on the model the filmmaker chose, else those of the
-/// best model that lists any (`choices` is best first).
+/// first model that lists any (`choices` has the studio's default first).
 pub fn voices_to_cast_from(
     choices: &[VoiceChoice],
     routed: Option<(&str, &str)>,

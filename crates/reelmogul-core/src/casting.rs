@@ -854,13 +854,15 @@ impl StudioStore {
         if usual.has(Capability::ImageReference) {
             return Ok(None);
         }
-        self.connected_models(secrets)?
+        let holding: Vec<_> = self
+            .connected_models(secrets)?
             .into_iter()
             .filter(|m| m.has(Capability::ImageReference))
-            .map(|m| (crate::ai::evaluate_fit(&m, task), m))
-            .filter(|(fit, _)| fit.qualifies)
-            .max_by_key(|(fit, _)| (fit.quality, fit.score))
-            .map(|(_, m)| Some((m.provider_id, m.model_id)))
+            .collect();
+        crate::ai::ranked_for(&holding, task)
+            .into_iter()
+            .next()
+            .map(|(m, _)| Some((m.provider_id, m.model_id)))
             .ok_or_else(|| {
                 CoreError::InvalidInput(
                     "None of the connected image services can keep a face from a reference \
@@ -1449,8 +1451,9 @@ impl StudioStore {
 
     // ---- Voice ----
 
-    /// The voices connected speech models offer this character, best model
-    /// first, each marked with who else already speaks in it.
+    /// The voices connected speech models offer this character, the
+    /// studio's default speech model first, each marked with who else
+    /// already speaks in it.
     pub fn voice_choices(
         &self,
         secrets: &SecretStore,
@@ -1473,15 +1476,13 @@ impl StudioStore {
                     .push(other.name.clone());
             }
         }
-        let mut models: Vec<_> = self
-            .connected_models(secrets)?
-            .into_iter()
-            .map(|m| (crate::ai::evaluate_fit(&m, ProductionTask::Dialogue), m))
-            .filter(|(fit, m)| fit.qualifies && !m.constraints.voices.is_empty())
-            .collect();
-        models.sort_by_key(|(fit, _)| std::cmp::Reverse((fit.quality, fit.score)));
+        let models =
+            crate::ai::ranked_for(&self.connected_models(secrets)?, ProductionTask::Dialogue);
         let mut out = Vec::new();
-        for (_, m) in models {
+        for (m, _) in models
+            .into_iter()
+            .filter(|(m, _)| !m.constraints.voices.is_empty())
+        {
             for v in &m.constraints.voices {
                 let who = |model: &str| {
                     taken
