@@ -44,6 +44,7 @@ use crate::ai::{
     self, Capability, EstimateUnits, ModelSpec, ProductionTask, RefRole, TranscribeRequest,
     TranscriptWord,
 };
+use crate::decide::DecideRequest;
 use crate::generation::{
     CONFIRM_PAID_THRESHOLD_CENTS, JobExtras, JobStatus, LabeledRef, Modality, SubmitJobRequest,
 };
@@ -121,6 +122,32 @@ pub struct FilmReview {
     pub out_dir: Option<String>,
     pub film_grid: Option<String>,
     pub reviewed_at_ms: String,
+    /// Per character: whether they look like the same person in every shot.
+    #[serde(default)]
+    pub cast_consistency: Vec<CharacterConsistency>,
+}
+
+/// How consistently one character looks across the shots that call for them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+pub struct CharacterConsistency {
+    pub character: String,
+    /// What each appearance was compared with: `"reference"`, or
+    /// `"shot N"` when the character has no reference image.
+    pub compared_with: String,
+    /// Shot numbers compared.
+    pub shots_checked: Vec<u32>,
+    /// Shots where the character looks like someone else.
+    pub outliers: Vec<IdentityOutlier>,
+    /// 0-10: the share of checked shots that match.
+    pub score: f32,
+}
+
+/// A shot in which a character does not look like themselves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct IdentityOutlier {
+    pub shot_number: u32,
+    /// What differs, in the judge's words.
+    pub reason: String,
 }
 
 /// Film-level scores (0–10). Dimension scores are duration-weighted means
@@ -1279,6 +1306,54 @@ pub fn account_for_people(expected: &[ExpectedPerson], people: &[PersonSeen]) ->
     acct
 }
 
+/// Most appearance comparisons one review will pay for.
+pub const MAX_IDENTITY_COMPARISONS: usize = 60;
+
+/// 0-10: the share of checked shots in which the character matches.
+pub fn consistency_score(checked: usize, outliers: usize) -> f32 {
+    if checked == 0 {
+        return 10.0;
+    }
+    10.0 * (checked.saturating_sub(outliers) as f32) / (checked as f32)
+}
+
+/// Characters a shot calls for (those it names plus those linked to it) and
+/// the locations linked to it, by name.
+fn shot_calls_for(
+    shot: &Shot,
+    named: &[&LibraryElement],
+    element_by_id: &HashMap<&str, &LibraryElement>,
+) -> (Vec<String>, Vec<String>) {
+    let mut should: Vec<String> = named.iter().map(|e| e.name.clone()).collect();
+    let mut location: Vec<String> = Vec::new();
+    for id in &shot.linked_element_ids {
+        if let Some(e) = element_by_id.get(id.as_str()) {
+            match e.kind {
+                ElementKind::Character | ElementKind::Creature => {
+                    if !should.contains(&e.name) {
+                        should.push(e.name.clone());
+                    }
+                }
+                ElementKind::Location => location.push(e.name.clone()),
+                _ => {}
+            }
+        }
+    }
+    (should, location)
+}
+
+/// A character's first reference image.
+fn face_ref(e: &LibraryElement) -> Option<LabeledRef> {
+    e.assets
+        .iter()
+        .find(|a| a.asset.kind == MediaKind::Image)
+        .map(|a| LabeledRef {
+            asset_id: a.asset.id.clone(),
+            role: RefRole::Character,
+            label: e.name.clone(),
+        })
+}
+
 /// Whole-word, case-insensitive mention of `name` in `hay_lower`.
 fn mentions(hay_lower: &str, name: &str) -> bool {
     let needle = name.trim().to_lowercase();
@@ -2041,6 +2116,75 @@ impl StudioStore {
             }
         }
 
+        // 4b. Cross-shot identity: the same face in every shot.
+        let mut cast_consistency: Vec<CharacterConsistency> = Vec::new();
+        if opts.vision {
+            let calls_for: Vec<Vec<String>> = detail
+                .shots
+                .iter()
+                .map(|s| shot_calls_for(s, &named_characters(s, &characters), &element_by_id).0)
+                .collect();
+            match self
+                .cross_shot_identity(
+                    secrets,
+                    &project_id,
+                    &film_cast,
+                    &detail.shots,
+                    &calls_for,
+                    &media.frames,
+                    opts.confirm_paid,
+                    &mut cost,
+                    &mut notes,
+                )
+                .await
+            {
+                Ok(found) => cast_consistency = found,
+                Err(e) => notes.push(format!("cross-shot identity check unavailable: {e}")),
+            }
+            for c in &cast_consistency {
+                for o in &c.outliers {
+                    let Some(i) = detail
+                        .shots
+                        .iter()
+                        .position(|s| s.shot_number == o.shot_number)
+                    else {
+                        continue;
+                    };
+                    // The shot's own identity score cannot stand.
+                    if let Some(v) = vision[i].as_mut() {
+                        v.scores.identity = v.scores.identity.min(WRONG_PERSON_IDENTITY_CAP);
+                        v.composite = vision_composite(&v.scores);
+                    }
+                    let shot = &detail.shots[i];
+                    let facts = ShotFacts {
+                        shot,
+                        source: planned[i].1,
+                        named: named_characters(shot, &characters),
+                        linked_locations: linked_locations(shot, &element_by_id),
+                        refs_dropped: false,
+                    };
+                    issues.push(ReviewIssue {
+                        shot_number: Some(o.shot_number),
+                        category: IssueCategory::Identity,
+                        severity: Severity::High,
+                        detail: format!(
+                            "{} does not look like the same person as in {}: {}",
+                            c.character,
+                            if c.compared_with == "reference" {
+                                "their reference".to_string()
+                            } else {
+                                c.compared_with.clone()
+                            },
+                            o.reason
+                        ),
+                        likely_cause: likely_cause(IssueCategory::Identity, &facts)
+                            .or_else(|| Some("the face drifted between shots".into())),
+                        source: IssueSource::Vision,
+                    });
+                }
+            }
+        }
+
         // 5. Dialogue check.
         let mut transcript: Option<TranscriptInfo> = None;
         let mut words: Vec<TranscriptWord> = Vec::new();
@@ -2358,6 +2502,7 @@ impl StudioStore {
             out_dir: out_dir.as_deref().map(path_str),
             film_grid: media.grid.as_deref().map(path_str),
             reviewed_at_ms: unix_millis().to_string(),
+            cast_consistency,
         };
 
         // 7. Report files.
@@ -2507,6 +2652,144 @@ impl StudioStore {
         }
     }
 
+    /// Checks that each character looks like the same person in every shot
+    /// that calls for them.
+    ///
+    /// The per-shot critic judges one shot at a time, so a face that drifts
+    /// a little each shot passes every time. Here each appearance is put
+    /// beside the character's reference (or their first appearance when
+    /// there is none) and a judge answers one question: same person, yes or
+    /// no. A "no" names the shot and what differs.
+    #[allow(clippy::too_many_arguments)]
+    async fn cross_shot_identity(
+        &self,
+        secrets: &SecretStore,
+        project_id: &str,
+        film_cast: &[&LibraryElement],
+        shots: &[Shot],
+        calls_for: &[Vec<String>],
+        frames: &[Vec<(f64, PathBuf)>],
+        confirm_paid: bool,
+        cost: &mut ReviewCost,
+        notes: &mut Vec<String>,
+    ) -> Result<Vec<CharacterConsistency>, CoreError> {
+        let mut out = Vec::new();
+        let mut asked = 0usize;
+        for who in film_cast {
+            // One frame per shot that calls for them: the middle of the shot.
+            let mut appearances: Vec<(u32, &Path)> = shots
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| {
+                    calls_for[*i]
+                        .iter()
+                        .any(|n| n.eq_ignore_ascii_case(&who.name))
+                        && !frames[*i].is_empty()
+                })
+                .map(|(i, s)| (s.shot_number, frames[i][frames[i].len() / 2].1.as_path()))
+                .collect();
+            if appearances.len() < 2 {
+                continue;
+            }
+            let frame_ref = |shot_number: u32, path: &Path| -> Result<LabeledRef, CoreError> {
+                let asset = self.import_media_file_as(
+                    path,
+                    &format!("review-shot{shot_number:03}-face.jpg"),
+                    Some(project_id),
+                    "review_frame",
+                    &json!({"kind": "review_frame", "shot_number": shot_number}).to_string(),
+                )?;
+                Ok(LabeledRef {
+                    asset_id: asset.id,
+                    role: RefRole::Object,
+                    label: format!("frame from shot {shot_number}"),
+                })
+            };
+            let (anchor, compared_with, anchor_words) = match face_ref(who) {
+                Some(r) => (
+                    r,
+                    "reference".to_string(),
+                    format!("the reference image of {}", who.name),
+                ),
+                None => {
+                    let (n, path) = appearances.remove(0);
+                    (
+                        LabeledRef {
+                            role: RefRole::Character,
+                            label: who.name.clone(),
+                            ..frame_ref(n, path)?
+                        },
+                        format!("shot {n}"),
+                        format!("{} as first seen, in shot {n}", who.name),
+                    )
+                }
+            };
+            let written = if who.description.trim().is_empty() {
+                who.prompt_notes.trim()
+            } else {
+                who.description.trim()
+            };
+            let mut entry = CharacterConsistency {
+                character: who.name.clone(),
+                compared_with,
+                shots_checked: Vec::new(),
+                outliers: Vec::new(),
+                score: 10.0,
+            };
+            for (n, path) in appearances {
+                if asked >= MAX_IDENTITY_COMPARISONS {
+                    notes.push(format!(
+                        "cross-shot identity check stopped after {MAX_IDENTITY_COMPARISONS} comparisons"
+                    ));
+                    break;
+                }
+                asked += 1;
+                let decision = self
+                    .decide(
+                        secrets,
+                        DecideRequest {
+                            project_id: Some(project_id.to_string()),
+                            context: if written.is_empty() {
+                                String::new()
+                            } else {
+                                format!("{} as written: {written}", who.name)
+                            },
+                            images: vec![anchor.clone(), frame_ref(n, path)?],
+                            target_kind: "review_identity".into(),
+                            target_id: Some(who.id.clone()),
+                            confirm_paid,
+                            ..DecideRequest::yes_no(format!(
+                                "Image 1 is {anchor_words}. Image 2 is a frame from shot {n}, which should show {}. \
+                                 Does the same person as in image 1 appear in image 2? Judge face shape, apparent age, \
+                                 hair colour and style, and build. Ignore pose, expression, lighting and clothing. \
+                                 If you answer no, the reason says what differs.",
+                                who.name
+                            ))
+                        },
+                    )
+                    .await?;
+                cost.job_ids.push(decision.job_id.clone());
+                cost.cents += decision.cents;
+                if decision.placeholder {
+                    // The offline demo cannot see: no verdicts at all.
+                    return Ok(Vec::new());
+                }
+                entry.shots_checked.push(n);
+                if !decision.is_first() {
+                    entry.outliers.push(IdentityOutlier {
+                        shot_number: n,
+                        reason: decision.reason,
+                    });
+                }
+            }
+            if !entry.shots_checked.is_empty() {
+                entry.score = consistency_score(entry.shots_checked.len(), entry.outliers.len());
+                out.push(entry);
+            }
+        }
+        Ok(out)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn critique_shot(
         &self,
@@ -2526,38 +2809,14 @@ impl StudioStore {
         let max_images = max_images.max(1);
         let frames = &frames[..frames.len().min(max_images)];
 
-        // Who the shot calls for: characters it names plus those linked.
-        let mut should: Vec<String> = facts.named.iter().map(|e| e.name.clone()).collect();
-        let mut location: Vec<String> = Vec::new();
-        for id in &shot.linked_element_ids {
-            if let Some(e) = element_by_id.get(id.as_str()) {
-                match e.kind {
-                    ElementKind::Character | ElementKind::Creature => {
-                        if !should.contains(&e.name) {
-                            should.push(e.name.clone());
-                        }
-                    }
-                    ElementKind::Location => location.push(e.name.clone()),
-                    _ => {}
-                }
-            }
-        }
+        let (should, location) = shot_calls_for(shot, &facts.named, element_by_id);
         let called_for =
             |e: &LibraryElement| should.iter().any(|n| n.eq_ignore_ascii_case(&e.name));
 
         // References, most useful first: the faces this shot calls for, the
         // shot's other references (location, props), then the rest of the
         // cast, so a cast member in the wrong shot is told from a stranger.
-        let face = |e: &LibraryElement| {
-            e.assets
-                .iter()
-                .find(|a| a.asset.kind == MediaKind::Image)
-                .map(|a| LabeledRef {
-                    asset_id: a.asset.id.clone(),
-                    role: RefRole::Character,
-                    label: e.name.clone(),
-                })
-        };
+        let face = face_ref;
         let ctx = self.shot_generation_context(&shot.id)?;
         let mut wanted: Vec<LabeledRef> = film_cast
             .iter()
@@ -3765,6 +4024,176 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
             body.contains("Image 2: reference for character Mara."),
             "{body}"
         );
+    }
+
+    #[test]
+    fn consistency_is_the_share_of_matching_shots() {
+        assert_eq!(consistency_score(0, 0), 10.0);
+        assert_eq!(consistency_score(4, 0), 10.0);
+        assert_eq!(consistency_score(4, 1), 7.5);
+        assert_eq!(consistency_score(2, 2), 0.0);
+    }
+
+    /// Each shot passes the critic alone; only putting the appearances side
+    /// by side shows that one of them is a different woman.
+    #[tokio::test]
+    async fn cross_shot_pass_names_the_shot_where_the_lead_changes_face() {
+        use crate::ai::mock::{MockProvider, MockRoute};
+        use crate::production::CreateVideoRequest;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = StudioStore::open_in_dir(dir.path().join("studio")).expect("store");
+        store.set_demo_providers(true);
+        let secrets = SecretStore::isolated_file(dir.path().join("secrets.env"));
+        let message = |text: String| {
+            MockRoute::json(
+                "POST",
+                "/v1/messages",
+                200,
+                json!({"model": "claude-opus-5-5", "stop_reason": "end_turn",
+                       "content": [{"type": "text", "text": text}],
+                       "usage": {"input_tokens": 40, "output_tokens": 25}}),
+            )
+        };
+        // The per-shot critic is content with every shot.
+        let content = json!({
+            "scores": {"identity": 9, "wardrobe": 9, "location": 9, "adherence": 9,
+                       "composition": 8, "artifacts": 9},
+            "people": [{"who": "Mara", "description": "woman, 40s", "matches_reference": "yes"}],
+            "issues": [],
+            "summary": "Fine."
+        })
+        .to_string();
+        let same = json!({"choice": "yes", "reason": "Same face and hair."}).to_string();
+        let different = json!({"choice": "no",
+            "reason": "The woman in image 2 is blonde and about twenty years younger."})
+        .to_string();
+        let judge = MockProvider::start(vec![
+            MockRoute::json(
+                "GET",
+                "/v1/models",
+                200,
+                json!({"data": [{"id": "claude-opus-5-5", "type": "model", "display_name": "Claude Opus 5.5",
+                                 "capabilities": {"structured_outputs": {"supported": true},
+                                                  "image_input": {"supported": true}}}],
+                       "has_more": false}),
+            ),
+            // Five shots critiqued, then MARA's three appearances compared.
+            message(content).times(5),
+            message(same.clone()).times(1),
+            message(different).times(1),
+            message(same),
+        ])
+        .await;
+        store
+            .set_base_url_override("anthropic", &judge.base_url)
+            .unwrap();
+        store
+            .connect_key(&secrets, "sk-ant-api03-test-key", None)
+            .await
+            .expect("judge connects");
+
+        let proj = store.create_project("Harbor Light").expect("project");
+        let video = store
+            .create_video(CreateVideoRequest {
+                project_id: proj.id.clone(),
+                title: "Harbor Light".to_string(),
+                synopsis: String::new(),
+                script_text: "INT. HARBOR OFFICE - NIGHT\n\nRain on the glass.\n\nMARA\nNothing out there.\n\nJONAS\nLook again.\n\nMARA\nI did.\n\nMARA\nTwice.\n"
+                    .to_string(),
+            })
+            .expect("video");
+        let detail = store
+            .analyze_and_populate_video(&video.id, true)
+            .expect("analyze")
+            .detail;
+        assert_eq!(detail.shots.len(), 5);
+        let mara = store
+            .list_library_elements(Some(&proj.id), true, None)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "Mara")
+            .expect("MARA");
+        let png = dir.path().join("face.png");
+        media::generate_demo_image(&png, "#aa3311", 320, 320).expect("face");
+        let asset = store
+            .import_media_file(&png, Some(&proj.id), "test", "{}")
+            .expect("import");
+        store
+            .add_element_asset(&mara.id, &asset.id, "Headshot", true)
+            .expect("attach");
+
+        let review = store
+            .review_video(&secrets, &video.id, ReviewOptions::default())
+            .await
+            .expect("review");
+
+        let mara_shots: Vec<u32> = detail
+            .shots
+            .iter()
+            .filter(|s| s.dialogue_speaker == "Mara")
+            .map(|s| s.shot_number)
+            .collect();
+        assert_eq!(mara_shots.len(), 3);
+        // JONAS appears once: nothing to compare.
+        assert_eq!(
+            review.cast_consistency.len(),
+            1,
+            "{:?}",
+            review.cast_consistency
+        );
+        let c = &review.cast_consistency[0];
+        assert_eq!(c.character, "Mara");
+        assert_eq!(c.compared_with, "reference");
+        assert_eq!(c.shots_checked, mara_shots);
+        assert_eq!(c.outliers.len(), 1);
+        assert_eq!(c.outliers[0].shot_number, mara_shots[1]);
+        assert!((c.score - 10.0 * 2.0 / 3.0).abs() < 1e-3);
+
+        // The outlier is a High issue that says what differs, and the shot's
+        // own identity score no longer stands.
+        assert!(
+            review
+                .issues
+                .iter()
+                .any(|i| i.shot_number == Some(mara_shots[1])
+                    && i.category == IssueCategory::Identity
+                    && i.severity == Severity::High
+                    && i.detail.contains("blonde")
+                    && i.detail.contains("their reference")),
+            "{:#?}",
+            review.issues
+        );
+        let by_number = |n: u32| {
+            review
+                .shots
+                .iter()
+                .find(|s| s.shot_number == n)
+                .and_then(|s| s.vision.as_ref())
+                .expect("critique")
+        };
+        assert!(by_number(mara_shots[1]).scores.identity <= WRONG_PERSON_IDENTITY_CAP);
+        assert_eq!(by_number(mara_shots[0]).scores.identity, 9.0);
+
+        // Each comparison is one judgement call on two images.
+        let asked: Vec<_> = judge
+            .requests_to("/v1/messages")
+            .into_iter()
+            .map(|r| r.json().to_string())
+            .filter(|b| b.contains("Does the same person as in image 1 appear in image 2?"))
+            .collect();
+        assert_eq!(asked.len(), 3);
+        assert!(
+            asked
+                .iter()
+                .all(|b| b.matches("\"type\":\"image\"").count() == 2)
+        );
+        let calls = review
+            .cost
+            .job_ids
+            .iter()
+            .filter(|id| store.get_job(id).unwrap().task == Some(ProductionTask::Decide))
+            .count();
+        assert_eq!(calls, 3, "judgement calls are on the ledger");
     }
 
     #[tokio::test]
