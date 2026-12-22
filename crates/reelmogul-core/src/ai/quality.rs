@@ -38,7 +38,8 @@ const fn work_of(task: ProductionTask) -> Work {
         ProductionTask::Screenplay
         | ProductionTask::DirectorNotes
         | ProductionTask::ContinuityReview
-        | ProductionTask::Decide => Work::Text,
+        | ProductionTask::Decide
+        | ProductionTask::Breakdown => Work::Text,
         ProductionTask::DesignReference | ProductionTask::StoryboardStill => Work::Image,
         ProductionTask::ShotTake => Work::Video,
         ProductionTask::Dialogue => Work::Speech,

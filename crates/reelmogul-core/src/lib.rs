@@ -24,6 +24,7 @@ pub mod production;
 pub mod project;
 pub mod refpack;
 pub mod review;
+pub mod scene_plan;
 pub mod secrets;
 pub mod storage;
 pub mod takes;

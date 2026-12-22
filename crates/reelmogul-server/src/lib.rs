@@ -443,6 +443,10 @@ struct AnalyzeVideoScriptArgs {
     video_id: String,
     #[serde(default = "default_true")]
     auto_create_elements: bool,
+    /// Authorizes the scene plan's text calls above the confirmation
+    /// threshold. Without it a costly plan is skipped, not the breakdown.
+    #[serde(default)]
+    confirm_paid: bool,
 }
 
 #[derive(Deserialize)]
@@ -1347,12 +1351,16 @@ async fn dispatch_api(
             Err(err) => bad_args(err),
         },
         "analyze_video_script" => match serde_json::from_value::<AnalyzeVideoScriptArgs>(args) {
-            Ok(parsed) => {
-                run_blocking(move || {
-                    store.analyze_and_populate_video(&parsed.video_id, parsed.auto_create_elements)
-                })
-                .await
-            }
+            Ok(parsed) => api_result(
+                store
+                    .breakdown_video(
+                        &state.secrets,
+                        &parsed.video_id,
+                        parsed.auto_create_elements,
+                        parsed.confirm_paid,
+                    )
+                    .await,
+            ),
             Err(err) => bad_args(err),
         },
         "create_shot" => match serde_json::from_value::<CreateShotArgs>(args) {

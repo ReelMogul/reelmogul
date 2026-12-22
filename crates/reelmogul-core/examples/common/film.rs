@@ -291,10 +291,24 @@ pub async fn film(
             script_text: script_text.clone(),
         })
         .map_err(e)?;
-    let detail = store
-        .analyze_and_populate_video(&video.id, true)
-        .map_err(e)?
-        .detail;
+    // The product's own path: parse the script, then plan who is on screen.
+    let breakdown = store
+        .breakdown_video(secrets, &video.id, true, true)
+        .await
+        .map_err(e)?;
+    if let Some(plan) = &breakdown.scene_plan {
+        println!(
+            "scene plan: {} scenes planned, {} shots changed, ${:.2}",
+            plan.scenes_planned,
+            plan.shots_changed,
+            f64::from(plan.cents) / 100.0
+        );
+        for note in &plan.notes {
+            println!("  note: {note}");
+        }
+        report.spent_cents += plan.cents;
+    }
+    let detail = breakdown.detail;
     // Shoot every shot (bounded for budget safety); unshot shots would fall
     // back to placeholder slates in the cut.
     const MAX_SHOTS: usize = 16;

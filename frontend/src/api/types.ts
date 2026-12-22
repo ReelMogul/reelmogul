@@ -605,7 +605,12 @@ export type ProductionTask =
  *  A judgement call: one of a few listed choices, with a reason
  *  (is this the same person? which take is best?).
  */
-"decide";
+"decide" | 
+/**
+ *  The script supervisor's pass over a scene: who is on screen in each
+ *  shot and how each line is delivered (structured JSON).
+ */
+"breakdown";
 
 /**  Summary of a persisted ReelMogul project. */
 export type Project = {
@@ -856,6 +861,17 @@ export type Scene = {
 	updated_at_ms: string,
 };
 
+/**  What planning a film's scenes did. */
+export type ScenePlanResult = {
+	scenes_planned: number,
+	/**  Shots whose on-screen cast or delivery changed. */
+	shots_changed: number,
+	cents: number,
+	job_ids: string[],
+	/**  Why a scene (or the whole film) kept the parser's result. */
+	notes: string[],
+};
+
 /**  A drafted screenplay ready to paste into the Writer's Room. */
 export type ScreenplayDraft = {
 	text: string,
@@ -870,6 +886,11 @@ export type ScriptBreakdownResult = {
 	extracted_locations: string[],
 	created_element_count: number,
 	reused_element_count: number,
+	/**
+	 *  What the scene plan did, when the breakdown ran one
+	 *  ([`StudioStore::breakdown_video`]).
+	 */
+	scene_plan?: ScenePlanResult | null,
 };
 
 /**  Safe, non-secret summary of a provider's stored credential returned to the UI. */

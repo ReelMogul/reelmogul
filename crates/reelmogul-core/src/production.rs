@@ -143,6 +143,10 @@ pub struct ScriptBreakdownResult {
     pub extracted_locations: Vec<String>,
     pub created_element_count: u32,
     pub reused_element_count: u32,
+    /// What the scene plan did, when the breakdown ran one
+    /// ([`StudioStore::breakdown_video`]).
+    #[serde(default)]
+    pub scene_plan: Option<crate::scene_plan::ScenePlanResult>,
 }
 
 /// Individual step inside the guided Production Flow.
@@ -258,6 +262,8 @@ pub struct ParsedShot {
     pub lens_mm: u32,
     pub duration_ms: u32,
     pub character_names: Vec<String>,
+    /// The cue's parenthetical ("whispering"), if any.
+    pub delivery: String,
 }
 
 /// Appended to every shot prompt: one continuous, clean film frame.
@@ -551,6 +557,7 @@ fn parse_scene_body_into_shots(
                         lens_mm: 35,
                         duration_ms: dur,
                         character_names: Vec::new(),
+                        delivery: paren_note.clone(),
                     });
                     continue;
                 }
@@ -574,6 +581,7 @@ fn parse_scene_body_into_shots(
                     lens_mm: 50,
                     duration_ms: dur,
                     character_names: vec![speaker],
+                    delivery: paren_note.clone(),
                 });
                 continue;
             }
@@ -609,6 +617,7 @@ fn parse_scene_body_into_shots(
                     lens_mm: if is_first { 24 } else { 35 },
                     duration_ms: 2000,
                     character_names: Vec::new(),
+                    delivery: String::new(),
                 });
             }
             continue;
@@ -649,6 +658,7 @@ fn parse_scene_body_into_shots(
             lens_mm: if is_first { 24 } else { 35 },
             duration_ms: if is_first { 2500 } else { 2000 },
             character_names: Vec::new(),
+            delivery: String::new(),
         });
     }
 
@@ -663,6 +673,7 @@ fn parse_scene_body_into_shots(
             lens_mm: 24,
             duration_ms: 2500,
             character_names: Vec::new(),
+            delivery: String::new(),
         });
     }
 
@@ -1105,8 +1116,9 @@ impl StudioStore {
                             id, scene_id, video_id, shot_number, title, description,
                             dialogue_speaker, dialogue_line, framing, camera_movement, lens_mm,
                             lighting_note, duration_ms, linked_element_ids_json,
-                            linked_collection_ids_json, is_stale, created_at_ms, updated_at_ms
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, '', ?12, ?13, '[]', 0, ?14, ?14)",
+                            linked_collection_ids_json, is_stale, created_at_ms, updated_at_ms,
+                            delivery
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, '', ?12, ?13, '[]', 0, ?14, ?14, ?15)",
                         params![
                             shot_id,
                             scene_id,
@@ -1122,6 +1134,7 @@ impl StudioStore {
                             i64::from(sh.duration_ms),
                             linked_json,
                             now_str,
+                            sh.delivery,
                         ],
                     )?;
                     global_shot_num += 1;
@@ -1149,7 +1162,29 @@ impl StudioStore {
             extracted_locations: parsed.locations,
             created_element_count,
             reused_element_count,
+            scene_plan: None,
         })
+    }
+
+    /// Breaks a script down into scenes and shots, then plans each scene:
+    /// who is on screen in every shot and how each line is delivered
+    /// ([`StudioStore::plan_scenes`]). The plan costs a text call per scene.
+    /// When it is unavailable the parser's breakdown stands, and the
+    /// result's `scene_plan` notes say why.
+    pub async fn breakdown_video(
+        &self,
+        secrets: &crate::secrets::SecretStore,
+        video_id: &str,
+        auto_create_elements: bool,
+        confirm_paid: bool,
+    ) -> Result<ScriptBreakdownResult, CoreError> {
+        let mut result = self.analyze_and_populate_video(video_id, auto_create_elements)?;
+        let plan = self.plan_scenes(secrets, video_id, confirm_paid).await?;
+        if plan.shots_changed > 0 {
+            result.detail = self.get_video_detail(video_id)?;
+        }
+        result.scene_plan = Some(plan);
+        Ok(result)
     }
 
     /// Updates a Shot's framing, timing, dialogue, description, or linked references.

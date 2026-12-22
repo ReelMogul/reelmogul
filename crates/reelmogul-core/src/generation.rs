@@ -116,7 +116,8 @@ impl Modality {
             ProductionTask::Screenplay
             | ProductionTask::DirectorNotes
             | ProductionTask::ContinuityReview
-            | ProductionTask::Decide => Self::Text,
+            | ProductionTask::Decide
+            | ProductionTask::Breakdown => Self::Text,
             ProductionTask::DesignReference | ProductionTask::StoryboardStill => Self::Image,
             ProductionTask::ShotTake => Self::Video,
             ProductionTask::Dialogue => Self::Speech,
@@ -558,7 +559,8 @@ fn provider_rank(task: ProductionTask, provider_id: &str) -> usize {
         ProductionTask::Screenplay
         | ProductionTask::DirectorNotes
         | ProductionTask::ContinuityReview
-        | ProductionTask::Decide => &[
+        | ProductionTask::Decide
+        | ProductionTask::Breakdown => &[
             "anthropic",
             "google",
             "openai",

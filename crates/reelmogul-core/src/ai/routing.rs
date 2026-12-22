@@ -40,10 +40,13 @@ pub enum ProductionTask {
     /// A judgement call: one of a few listed choices, with a reason
     /// (is this the same person? which take is best?).
     Decide,
+    /// The script supervisor's pass over a scene: who is on screen in each
+    /// shot and how each line is delivered (structured JSON).
+    Breakdown,
 }
 
 impl ProductionTask {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Screenplay,
         Self::DirectorNotes,
         Self::ContinuityReview,
@@ -54,6 +57,7 @@ impl ProductionTask {
         Self::Score,
         Self::Sound,
         Self::Decide,
+        Self::Breakdown,
     ];
 
     /// Tasks that must be proven working before first-run setup can finish.
@@ -71,6 +75,7 @@ impl ProductionTask {
             Self::Score => "score",
             Self::Sound => "sound",
             Self::Decide => "decide",
+            Self::Breakdown => "breakdown",
         }
     }
 
@@ -84,7 +89,7 @@ impl ProductionTask {
     /// The studio need a task belongs to, in user words (setup board rows).
     pub const fn need(self) -> StudioNeed {
         match self {
-            Self::Screenplay | Self::DirectorNotes => StudioNeed::Writing,
+            Self::Screenplay | Self::DirectorNotes | Self::Breakdown => StudioNeed::Writing,
             Self::ContinuityReview | Self::Decide => StudioNeed::Judging,
             Self::DesignReference | Self::StoryboardStill => StudioNeed::Images,
             Self::ShotTake => StudioNeed::Video,
@@ -118,7 +123,7 @@ impl ProductionTask {
         use Capability as C;
         match self {
             Self::Screenplay => &[&[C::TextWrite]],
-            Self::DirectorNotes => &[&[C::TextStructured]],
+            Self::DirectorNotes | Self::Breakdown => &[&[C::TextStructured]],
             Self::ContinuityReview | Self::Decide => &[&[C::VisionImage], &[C::TextStructured]],
             Self::DesignReference => &[&[C::ImageGenerate]],
             Self::StoryboardStill => &[&[C::ImageGenerate, C::ImageReference]],
@@ -138,7 +143,8 @@ impl ProductionTask {
             | Self::ContinuityReview
             | Self::Score
             | Self::Sound
-            | Self::Decide => &[],
+            | Self::Decide
+            | Self::Breakdown => &[],
             Self::DesignReference => &[C::ImageReference],
             Self::StoryboardStill => &[C::ImageReference],
             Self::ShotTake => &[

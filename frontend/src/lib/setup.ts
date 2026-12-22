@@ -37,6 +37,7 @@ export const TASK_LABEL: Record<ProductionTask, string> = {
   score: "Score",
   sound: "Sound effects",
   decide: "Judgement calls",
+  breakdown: "Scene plans",
 };
 
 /** One unit of each task, for a single render or job. */
@@ -51,6 +52,7 @@ export const TASK_ONE: Record<ProductionTask, string> = {
   score: "Score",
   sound: "Sound effects",
   decide: "Judgement call",
+  breakdown: "Scene plan",
 };
 
 /** What to do about a provider failure, in the interface's voice. */

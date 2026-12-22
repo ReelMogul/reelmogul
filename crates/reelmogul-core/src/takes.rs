@@ -600,7 +600,7 @@ impl StudioStore {
                             speaker: clean_speaker(&shot.dialogue_speaker),
                             text: shot.dialogue_line.trim().to_string(),
                             voice_description: voice.description,
-                            delivery: String::new(),
+                            delivery: shot.delivery.trim().to_string(),
                         }],
                         ambience: ctx.audio_mood.clone(),
                     }
@@ -697,7 +697,7 @@ impl StudioStore {
                     speaker,
                     text: text.clone(),
                     voice_id: voice.voice_id,
-                    style: voice.description,
+                    style: speech_style(&voice.description, &shot.delivery),
                 }];
                 let secs = ((shot.duration_ms as f32) / 1000.0).clamp(1.0, 15.0);
                 (
@@ -1066,6 +1066,16 @@ pub fn is_off_screen_speaker(speaker: &str) -> bool {
 /// Speaker name without screenplay extensions ("MARA (V.O.)" -> "MARA").
 pub fn clean_speaker(speaker: &str) -> String {
     speaker.split('(').next().unwrap_or("").trim().to_string()
+}
+
+/// Direction for a speech model: what the voice is like, then how this
+/// line is said.
+pub fn speech_style(voice_description: &str, delivery: &str) -> String {
+    match (voice_description.trim(), delivery.trim()) {
+        (voice, "") => voice.to_string(),
+        ("", how) => format!("Delivery: {how}"),
+        (voice, how) => format!("{voice}. Delivery: {how}"),
+    }
 }
 
 /// Decides joint vs split sync for a shot given the routed video model.
@@ -1859,6 +1869,20 @@ mod tests {
         assert_eq!(sent[0].json()["voice"], "Vivian");
         assert_eq!(out.job_result.job.model_id, "tts-qwen3-1-7b");
         assert!(out.job_result.job.note.is_none());
+    }
+
+    #[test]
+    fn speech_direction_is_the_voice_then_the_delivery() {
+        assert_eq!(speech_style("low, warm alto", ""), "low, warm alto");
+        assert_eq!(
+            speech_style("", " barely a whisper "),
+            "Delivery: barely a whisper"
+        );
+        assert_eq!(
+            speech_style("low, warm alto", "barely a whisper"),
+            "low, warm alto. Delivery: barely a whisper"
+        );
+        assert_eq!(speech_style("", ""), "");
     }
 
     /// Lines are voiced in the cast voice, not by the video model, so

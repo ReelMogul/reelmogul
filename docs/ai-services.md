@@ -34,7 +34,7 @@ lifecycle so retiring models are flagged before they fail.
   catalog per provider, refreshed by live discovery.
 - **ProductionTask**: what the studio is trying to do (`screenplay`,
   `director_notes`, `continuity_review`, `design_reference`, `storyboard_still`,
-  `shot_take`, `dialogue`, `score`, `sound`, `decide`). Each task declares
+  `shot_take`, `dialogue`, `score`, `sound`, `decide`, `breakdown`). Each task declares
   *required* capabilities (all-of groups of any-of) and *preferred*
   capabilities.
 - **Decide**: a judgement call with a closed set of answers (yes/no, A-D,
@@ -50,6 +50,24 @@ lifecycle so retiring models are flagged before they fail.
   Ranking is provider preference, then fit score (quality tier first), then
   catalog order. Judgement calls instead take the cheapest model at tier 4 or
   better.
+
+## Scene plan
+
+Analysing a script runs two passes (`StudioStore::breakdown_video`). The
+screenplay parser splits it into scenes and shots: it knows who speaks each
+line and which names the action spells out. Then the scene plan
+(`scene_plan.rs`, task `breakdown`, one structured text call per scene) reads
+each scene as a script supervisor would and decides who is visible in every
+shot as framed, including characters the script names only by pronoun or role
+and those still in the room from earlier, and how each line is delivered.
+
+Its answer is written onto the shots (`linked_element_ids`, `delivery`,
+`plan_source = scene_plan`), so every shot carries a reference for everyone in
+it. Two things the script settles outrank the plan: an on-screen speaker is in
+their own shot, and a voice-over or off-screen speaker is not. With no text
+service, an unreadable answer, or the offline demo, the parser's shots are left
+as they are and the result says why. Editing a shot by hand marks it
+`plan_source = manual`. `delivery` directs the speech take.
 
 ## Reference packs
 
