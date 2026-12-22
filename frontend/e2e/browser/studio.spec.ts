@@ -496,9 +496,11 @@ test("First-run setup: real services by capability, gated on a proven screen tes
     await page.getByTestId("paste-key-input").fill("sk-ant-api03-good");
     await page.getByTestId("paste-key-connect").click();
     await expect(page.getByTestId("paste-key-result")).toHaveText(
-      "Anthropic connected. Now covering writing.",
+      "Anthropic connected. Now covering writing and judging.",
     );
     await expect(page.getByTestId("sheet-row-writing")).toContainText("Claude Opus 5.5");
+    // Judgement calls (reviewing a cut, yes/no checks) ride on the same key.
+    await expect(page.getByTestId("sheet-row-judging")).toContainText("Claude");
     await expect(page.getByTestId("sheet-row-images")).toContainText("No one on this yet.");
     await expect(page.getByTestId("setup-blocker")).toHaveText("Connect a service that makes images.");
 
