@@ -275,7 +275,7 @@ pub async fn film(
             secrets,
             &proj.id,
             AutoCastOptions {
-                budget_cents: 300,
+                approved_cents: 300,
                 confirm_paid: true,
                 allow_placeholder: false,
             },

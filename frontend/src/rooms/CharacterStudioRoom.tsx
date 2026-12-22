@@ -3,13 +3,13 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
-import type { CastMember, CharacterCasting, Project } from "../api/types";
+import type { AutoCastPlan, CastMember, CharacterCasting, Project } from "../api/types";
 import { BriefDesk, type Brief } from "../components/character/BriefDesk";
 import { CastingDesk } from "../components/character/CastingDesk";
 import { CastRail } from "../components/character/CastRail";
 import { LockDesk } from "../components/character/LockDesk";
 import { VoiceDesk } from "../components/character/VoiceDesk";
-import { authorizeGenerationSpend } from "../lib/confirmSpend";
+import { dollars } from "../lib/castPlan";
 import { castStatus, count, toneColor } from "../components/character/castStatus";
 import type { RoomId } from "../lib/rooms";
 
@@ -47,6 +47,8 @@ export function CharacterStudioRoom({
   const [desk, setDesk] = useState<Desk>("brief");
   const [castingAll, setCastingAll] = useState(false);
   const [castAllNote, setCastAllNote] = useState<string | null>(null);
+  // What casting the rest would cost, so the button can say so.
+  const [castPlan, setCastPlan] = useState<AutoCastPlan | null>(null);
   // Only the latest request for the cast, and the latest for the character
   // on screen, may write.
   const seq = useRef(0);
@@ -130,17 +132,33 @@ export function CharacterStudioRoom({
     return () => window.clearInterval(t);
   }, [studioCasting, reload]);
 
+  // The price on the button is the price of who is uncast now.
+  const uncastKey = uncast.map((m) => `${m.element_id}:${m.missing.join("+")}`).join(",");
+  useEffect(() => {
+    setCastPlan(null);
+    if (!projectId || uncastKey === "") return;
+    let stale = false;
+    api
+      .autoCastPlan(projectId, true)
+      .then((plan) => {
+        if (!stale) setCastPlan(plan);
+      })
+      .catch(() => undefined);
+    return () => {
+      stale = true;
+    };
+  }, [projectId, uncastKey]);
+
   const castEveryone = async () => {
-    if (!projectId || studioCasting) return;
-    // Before the cost is checked, so a second click cannot get in.
+    // The button names its price, so it waits until the price is known:
+    // the click is the filmmaker's yes to that amount and no more.
+    if (!projectId || studioCasting || !castPlan) return;
     setCastingAll(true);
     setError(null);
     setCastAllNote(null);
     try {
-      const spend = await authorizeGenerationSpend("image", uncast.length * 2);
-      if (!spend.authorized) return;
       const done = await api.autoCast(projectId, {
-        confirmPaid: spend.confirmPaid,
+        approvedCents: castPlan.estimated_cents,
         allowPlaceholder: true,
       });
       const parts = [
@@ -208,7 +226,7 @@ export function CharacterStudioRoom({
               <button
                 type="button"
                 data-testid="cast-everyone-btn"
-                disabled={studioCasting}
+                disabled={studioCasting || !castPlan}
                 onClick={() => void castEveryone()}
                 className="rm-focus w-full rounded-xl px-3 py-2 text-xs font-medium disabled:opacity-50"
                 style={{
@@ -217,7 +235,11 @@ export function CharacterStudioRoom({
                   color: "var(--rm-text)",
                 }}
               >
-                {studioCasting ? "The studio is casting…" : "Let the studio cast the rest"}
+                {studioCasting
+                  ? "The studio is casting…"
+                  : castPlan && castPlan.estimated_cents > 0
+                    ? `Let the studio cast the rest, about ${dollars(castPlan.estimated_cents)}`
+                    : "Let the studio cast the rest"}
               </button>
             )}
             {castAllNote && (

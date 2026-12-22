@@ -5,6 +5,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { setMediaBaseUrl } from "../lib/mediaUrl";
 import type {
   ApplyDirectorProposalResult,
+  AutoCastPlan,
   AutoCastResult,
   FilmCallSheet,
   CandidateState,
@@ -336,11 +337,21 @@ export const api = {
   confirmCast: (elementId: string) =>
     callApi<CharacterCasting>("confirm_cast", { elementId }),
   lockCast: (elementId: string) => callApi<CharacterCasting>("lock_cast", { elementId }),
-  /** `allowPlaceholder`: the filmmaker asked, so the demo's pictures will do. */
-  autoCast: (projectId: string, opts: { confirmPaid?: boolean; allowPlaceholder?: boolean } = {}) =>
+  /** What `autoCast` would do now and about what it would cost. Spends nothing. */
+  autoCastPlan: (projectId: string, allowPlaceholder = false) =>
+    callApi<AutoCastPlan>("auto_cast_plan", { projectId, allowPlaceholder }),
+  /**
+   * `approvedCents`: what the filmmaker said yes to after seeing the plan's
+   * estimate. A pass estimated above it does nothing.
+   * `allowPlaceholder`: the filmmaker asked, so the demo's pictures will do.
+   */
+  autoCast: (
+    projectId: string,
+    opts: { approvedCents?: number; allowPlaceholder?: boolean } = {},
+  ) =>
     callApi<AutoCastResult>("auto_cast", {
       projectId,
-      confirmPaid: opts.confirmPaid ?? false,
+      approvedCents: opts.approvedCents ?? 0,
       allowPlaceholder: opts.allowPlaceholder ?? false,
     }),
   /** The call sheet for a project: what the film asks of each need. */

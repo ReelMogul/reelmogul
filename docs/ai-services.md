@@ -185,11 +185,20 @@ a voice no other character speaks in (chosen against the brief by a text
 model, else by the voice's description), and a full-length view. What the
 studio picks is marked `provisional` and shows up in the cast warnings until
 the filmmaker confirms or recasts. It never touches a face or voice already
-chosen, and it stops starting paid work at a spend limit (50 cents unless the
-caller raises it). The Writer's Room runs it after every script breakdown.
-When the only image service is the offline demo it does nothing unless asked
-(`allow_placeholder`): a colour card is not a face worth casting on anyone's
-behalf. Character Studio's "Let the studio cast the rest" is that ask.
+chosen.
+
+It never spends without a yes. `StudioStore::auto_cast_plan` says who a pass
+would cast and about what it would cost, without making or spending anything.
+The filmmaker is shown that, and the pass is given the amount they said yes to
+(`approved_cents`). A pass whose plan is estimated above what was approved
+does nothing and says so; one that reaches the approved amount part way stops
+and names who is left. After a script breakdown the Writer's Room asks with
+the names and the price, and "Not now" spends nothing. Where every service the
+pass would use is free it runs without asking. Character Studio's "Let the
+studio cast the rest" carries the price on the button, so the click is the
+yes. When the only image service is the offline demo the plan is empty unless
+the filmmaker asked (`allow_placeholder`, which that button sets): a colour
+card is not a face worth casting on anyone's behalf.
 Someone only heard (a narrator) gets a voice and no face. Voices come from
 the speech model dialogue is routed to when it lists any, so lines stay on
 the model the filmmaker chose. One pass runs over a film at a time, and each

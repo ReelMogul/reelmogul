@@ -335,8 +335,20 @@ struct TestNeedArgs {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
+struct AutoCastPlanArgs {
+    project_id: String,
+    #[serde(default)]
+    allow_placeholder: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct AutoCastArgs {
     project_id: String,
+    /// What the filmmaker said yes to after seeing the plan's estimate.
+    #[serde(default)]
+    approved_cents: u32,
     #[serde(default)]
     confirm_paid: bool,
     /// The filmmaker asked for it, so the offline demo's placeholder
@@ -1970,13 +1982,24 @@ async fn dispatch_api(
                         &state.secrets,
                         &parsed.project_id,
                         AutoCastOptions {
-                            confirm_paid: parsed.confirm_paid,
+                            approved_cents: parsed.approved_cents,
+                            // A yes to the whole is a yes to each job in it.
+                            confirm_paid: parsed.confirm_paid || parsed.approved_cents > 0,
                             allow_placeholder: parsed.allow_placeholder,
-                            ..AutoCastOptions::default()
                         },
                     )
                     .await,
             ),
+            Err(err) => bad_args(err),
+        },
+        "auto_cast_plan" => match serde_json::from_value::<AutoCastPlanArgs>(args) {
+            Ok(parsed) => {
+                let secrets = state.secrets.clone();
+                run_blocking(move || {
+                    store.auto_cast_plan(&secrets, &parsed.project_id, parsed.allow_placeholder)
+                })
+                .await
+            }
             Err(err) => bad_args(err),
         },
         "get_film_call_sheet" => match serde_json::from_value::<FilmCallSheetArgs>(args) {
@@ -2515,6 +2538,7 @@ mod tests {
             .register::<reelmogul_core::VoiceChoice>()
             .register::<VoicePick>()
             .register::<reelmogul_core::AutoCastResult>()
+            .register::<reelmogul_core::AutoCastPlan>()
             .register::<reelmogul_core::FilmCallSheet>();
 
         let body = Typescript::default()

@@ -21,11 +21,13 @@ import {
 } from "react";
 import { api } from "../api/client";
 import type {
+  AutoCastPlan,
   Project,
   ScriptBreakdownResult,
   Video,
   VideoDetail,
 } from "../api/types";
+import { castNames, castYesLabel, dollars } from "../lib/castPlan";
 import { authorizeGenerationSpend } from "../lib/confirmSpend";
 import type { RoomId } from "../lib/rooms";
 
@@ -73,6 +75,11 @@ export function WritersRoom({
   const [draftingAi, setDraftingAi] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  // Provisional casting that would cost money waits here for a yes.
+  const [castAsk, setCastAsk] = useState<{ projectId: string; plan: AutoCastPlan } | null>(
+    null,
+  );
+  const [castingFor, setCastingFor] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const mountedRef = useRef(true);
@@ -124,8 +131,38 @@ export function WritersRoom({
     setBreakdown(null);
     setNotice(null);
     setError(null);
+    setCastAsk(null);
     void loadVideos();
   }, [activeProject?.id]);
+
+  // The studio picks a provisional cast for whoever has none, so every
+  // shot has a face and a voice to be made from. It spends only what the
+  // filmmaker said yes to.
+  const castProvisionally = (projectId: string, plan: AutoCastPlan) => {
+    setCastAsk(null);
+    setCastingFor(castNames(plan));
+    void api
+      .autoCast(projectId, { approvedCents: plan.estimated_cents })
+      .then(async (cast) => {
+        const picked = new Set([...cast.faces, ...cast.voices]).size;
+        if (mountedRef.current && activeProjectIdRef.current === projectId) {
+          const said = [
+            picked > 0
+              ? `The studio picked a provisional cast for ${picked} character(s). Review them in Character Studio.`
+              : "",
+            ...cast.notes,
+          ]
+            .filter(Boolean)
+            .join(" ");
+          if (said) setNotice((cur) => `${cur ?? ""} ${said}`.trim());
+        }
+        if (picked > 0) await onProjectMutated();
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (mountedRef.current) setCastingFor(null);
+      });
+  };
 
   const handleSelectVideo = async (videoId: string) => {
     const seq = ++loadSeqRef.current;
@@ -256,6 +293,7 @@ export function WritersRoom({
     setBusy(true);
     setError(null);
     setNotice(null);
+    setCastAsk(null);
     try {
       let targetVideoId = selectedVideoId;
       if (!targetVideoId) {
@@ -301,20 +339,22 @@ export function WritersRoom({
         `Extracted ${result.detail.scenes.length} scene(s), ${result.detail.shots.length} shot(s), ${result.extracted_characters.length} character(s), and ${result.extracted_locations.length} location(s) (${result.reused_element_count} reused from Library).`,
       );
       await onProjectMutated();
-      // So that every shot has a face and a voice to be made from, the
-      // studio picks a provisional cast for whoever has none. It runs on
-      // after this returns, and does nothing on placeholder-only services.
+      // Whoever the script brought in has no face or voice yet. Where
+      // casting them costs nothing the studio goes ahead; where it costs
+      // money it asks first, with the price. Placeholder-only services
+      // plan nothing.
       void api
-        .autoCast(targetProjectId)
-        .then(async (cast) => {
-          const picked = new Set([...cast.faces, ...cast.voices]).size;
-          if (picked === 0 || !mountedRef.current) return;
-          if (activeProjectIdRef.current === targetProjectId) {
-            setNotice((cur) =>
-              `${cur ?? ""} The studio picked a provisional cast for ${picked} character(s). Review them in Character Studio.`.trim(),
-            );
+        .autoCastPlan(targetProjectId)
+        .then((plan) => {
+          if (
+            plan.characters.length === 0 ||
+            !mountedRef.current ||
+            activeProjectIdRef.current !== targetProjectId
+          ) {
+            return;
           }
-          await onProjectMutated();
+          if (plan.estimated_cents === 0) castProvisionally(targetProjectId, plan);
+          else setCastAsk({ projectId: targetProjectId, plan });
         })
         .catch(() => undefined);
     } catch (err) {
@@ -525,6 +565,55 @@ export function WritersRoom({
           <CheckCircle2 className="h-4 w-4 shrink-0" />
           <span>{notice}</span>
         </div>
+      )}
+
+      {castAsk && (
+        <section
+          data-testid="cast-ask"
+          aria-label="Provisional casting"
+          className="rm-card flex flex-wrap items-center justify-between gap-x-6 gap-y-3 rounded-2xl px-5 py-4"
+        >
+          <p className="max-w-prose text-sm" style={{ color: "var(--rm-text-secondary)" }}>
+            <span className="font-semibold" style={{ color: "var(--rm-text)" }}>
+              {castNames(castAsk.plan)} {castAsk.plan.characters.length === 1 ? "has" : "have"} no
+              face or voice yet.
+            </span>{" "}
+            The studio can pick provisional ones, so every shot has someone to be made from.
+            On your connected services that is about {dollars(castAsk.plan.estimated_cents)}.
+            You can recast anyone later.
+          </p>
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              data-testid="cast-ask-no"
+              onClick={() => setCastAsk(null)}
+              className="rm-focus rounded-xl px-3 py-2 text-xs font-medium"
+              style={{ color: "var(--rm-text-secondary)" }}
+            >
+              Not now
+            </button>
+            <button
+              type="button"
+              data-testid="cast-ask-yes"
+              onClick={() => castProvisionally(castAsk.projectId, castAsk.plan)}
+              className="rm-focus rounded-xl px-4 py-2 text-xs font-semibold"
+              style={{ background: "var(--rm-accent)", color: "var(--rm-accent-ink)" }}
+            >
+              {castYesLabel(castAsk.plan)}
+            </button>
+          </div>
+        </section>
+      )}
+
+      {castingFor && (
+        <p
+          role="status"
+          data-testid="cast-ask-working"
+          className="text-sm"
+          style={{ color: "var(--rm-text-secondary)" }}
+        >
+          The studio is casting {castingFor}…
+        </p>
       )}
 
       <div className="grid gap-6 lg:grid-cols-12">

@@ -36,7 +36,7 @@ pub use assembly::{
     AnimaticShotInput, MasterAssemblyPlan, MasterShotInput, compile_animatic_mp4,
     compile_master_mp4, validate_animatic_plan,
 };
-pub use auto_cast::{AUTO_CAST_BUDGET_CENTS, AutoCastOptions, AutoCastResult};
+pub use auto_cast::{AutoCastOptions, AutoCastPlan, AutoCastResult};
 pub use batches::{BatchAction, BatchFallback, BatchHold, BatchStatus, RenderBatch};
 pub use callsheet::{FilmCallSheet, GapLine, NeedLine, ProofState};
 pub use cas::{

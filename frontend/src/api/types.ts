@@ -42,6 +42,31 @@ export type AssemblyTrackResult = {
 	job_result: GenerationJobResult,
 };
 
+/**
+ *  What an auto-cast would do and about what it would cost, worked out
+ *  before any of it is done, so the filmmaker can be asked first.
+ */
+export type AutoCastPlan = {
+	/**
+	 *  Who would be given something, by name. Empty when there is nothing
+	 *  to do.
+	 */
+	characters: string[],
+	/**  How many would be given a brief drafted from the script. */
+	briefs: number,
+	/**  How many would be given a face. */
+	faces: number,
+	/**  How many would be given a voice. */
+	voices: number,
+	/**  How many would be given a full-length view. */
+	views: number,
+	/**
+	 *  About what all of it would cost. Zero when every service it would
+	 *  use is free.
+	 */
+	estimated_cents: number,
+};
+
 /**  What an auto-cast did, by character name. */
 export type AutoCastResult = {
 	/**  Given a brief drafted from the script. */

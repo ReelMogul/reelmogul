@@ -14,8 +14,13 @@
 //! use: a brief drafted from the script, one headshot cast as the face, a
 //! voice no other character has, and a full-length view. Whatever it picks is
 //! marked [`CastState::Provisional`]: good enough to shoot with, waiting for
-//! the filmmaker to look. It never touches a face or voice already chosen,
-//! and it stops at a spend limit.
+//! the filmmaker to look. It never touches a face or voice already chosen.
+//!
+//! It never spends without being told it may. [`StudioStore::auto_cast_plan`]
+//! says what a pass would do and about what it would cost; the filmmaker is
+//! shown that and says yes, and the pass is given the amount they said yes
+//! to. A pass given less than its plan's estimate does nothing. Where every
+//! service it would use is free there is nothing to ask.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -26,13 +31,11 @@ use crate::casting::{
     CandidateState, CastMember, CastState, CharacterTraits, VoiceChoice, VoicePick,
 };
 use crate::error::CoreError;
-use crate::generation::{JobExtras, JobStatus, SubmitJobRequest};
+use crate::generation::{JobExtras, JobStatus, Modality, SubmitJobRequest};
 use crate::refpack::ViewRole;
 use crate::secrets::SecretStore;
 use crate::storage::StudioStore;
 
-/// What an unattended auto-cast may spend.
-pub const AUTO_CAST_BUDGET_CENTS: u32 = 50;
 /// Script text sent with a brief request.
 const MAX_SCRIPT_CHARS: usize = 24_000;
 
@@ -47,27 +50,20 @@ const VOICE_SYSTEM: &str = "You are casting the voice of a film character from a
 voices a speech service offers. Choose the one that best fits how the brief says the character \
 sounds, their age and how they present. Answer with JSON only, matching the schema.";
 
-/// How far an auto-cast may go.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How far an auto-cast may go. The default approves no spending.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AutoCastOptions {
-    /// Stop starting paid work once this much has been spent.
-    pub budget_cents: u32,
+    /// What the filmmaker said yes to, after seeing the plan's estimate.
+    /// The pass does nothing when its plan is estimated above this, and
+    /// stops starting paid work once this much has been spent. Zero is
+    /// enough only where every service it would use is free.
+    pub approved_cents: u32,
     /// Whether a single job above the confirmation threshold may run.
     pub confirm_paid: bool,
     /// Cast even when the only image service is the offline demo, whose
     /// pictures are placeholders. Off unless the filmmaker asked: a colour
     /// card is not a face worth casting on their behalf.
     pub allow_placeholder: bool,
-}
-
-impl Default for AutoCastOptions {
-    fn default() -> Self {
-        Self {
-            budget_cents: AUTO_CAST_BUDGET_CENTS,
-            confirm_paid: false,
-            allow_placeholder: false,
-        }
-    }
 }
 
 /// What an auto-cast did, by character name.
@@ -84,6 +80,26 @@ pub struct AutoCastResult {
     pub cents: u32,
     /// What was left undone, and why.
     pub notes: Vec<String>,
+}
+
+/// What an auto-cast would do and about what it would cost, worked out
+/// before any of it is done, so the filmmaker can be asked first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct AutoCastPlan {
+    /// Who would be given something, by name. Empty when there is nothing
+    /// to do.
+    pub characters: Vec<String>,
+    /// How many would be given a brief drafted from the script.
+    pub briefs: u32,
+    /// How many would be given a face.
+    pub faces: u32,
+    /// How many would be given a voice.
+    pub voices: u32,
+    /// How many would be given a full-length view.
+    pub views: u32,
+    /// About what all of it would cost. Zero when every service it would
+    /// use is free.
+    pub estimated_cents: u32,
 }
 
 impl AutoCastResult {
@@ -458,6 +474,64 @@ impl StudioStore {
             .map(|v| (v, cents)))
     }
 
+    /// The characters a project's shots use who still lack a face or a
+    /// voice.
+    fn uncast(&self, project_id: &str) -> Result<Vec<CastMember>, CoreError> {
+        Ok(self
+            .cast_list(project_id)?
+            .into_iter()
+            .filter(|m| m.shot_count + m.line_count > 0 && !m.missing.is_empty())
+            .collect())
+    }
+
+    /// Whether the only service that can draw a face is the offline demo.
+    fn only_placeholder_faces(&self, secrets: &SecretStore) -> bool {
+        self.route_pinned(secrets, ProductionTask::DesignReference, None)
+            .is_ok_and(|m| m.provider_id == "demo")
+    }
+
+    /// What [`StudioStore::auto_cast`] would do for this project now, and
+    /// about what it would cost. Nothing is made and nothing is spent.
+    pub fn auto_cast_plan(
+        &self,
+        secrets: &SecretStore,
+        project_id: &str,
+        allow_placeholder: bool,
+    ) -> Result<AutoCastPlan, CoreError> {
+        let needy = self.uncast(project_id)?;
+        if needy.is_empty() || (self.only_placeholder_faces(secrets) && !allow_placeholder) {
+            return Ok(AutoCastPlan::default());
+        }
+        let count = |f: &dyn Fn(&CastMember) -> bool| needy.iter().filter(|m| f(m)).count() as u32;
+        let briefs = count(&|m| {
+            self.character_sheet(&m.element_id)
+                .is_ok_and(|s| s.traits.is_empty())
+        });
+        let faces = count(&|m| !m.has_face && m.shot_count > 0);
+        let voices = count(&|m| m.line_count > 0 && !m.has_voice);
+        // A service that cannot be priced because nothing is routed to it
+        // will not be used either: that step is skipped with a note.
+        let cost = |modality, task, items: u32| {
+            if items == 0 {
+                return 0;
+            }
+            self.estimate_job_cost(secrets, modality, Some(task), items, 0.0, None)
+                .map_or(0, |e| e.estimated_cost_cents)
+        };
+        Ok(AutoCastPlan {
+            characters: needy.iter().map(|m| m.name.clone()).collect(),
+            briefs,
+            faces,
+            voices,
+            // Whoever is given a face is given a full-length view of it.
+            views: faces,
+            // Briefs are drafted in one call; each voice is chosen in one.
+            estimated_cents: cost(Modality::Text, ProductionTask::Breakdown, briefs.min(1))
+                + cost(Modality::Image, ProductionTask::DesignReference, faces * 2)
+                + cost(Modality::Text, ProductionTask::Decide, voices),
+        })
+    }
+
     /// Gives every character the project's shots use a face and a voice of
     /// their own, where they lack one. See the module notes.
     ///
@@ -481,18 +555,21 @@ impl StudioStore {
         // step looks again before it touches a character.
         let now =
             |id: &str| -> Result<CastMember, CoreError> { Ok(self.character_casting(id)?.member) };
-        let needy: Vec<CastMember> = self
-            .cast_list(project_id)?
-            .into_iter()
-            .filter(|m| m.shot_count + m.line_count > 0 && !m.missing.is_empty())
-            .collect();
+        let needy = self.uncast(project_id)?;
         if needy.is_empty() {
             return Ok(out);
         }
-        let placeholder_only = self
-            .route_pinned(secrets, ProductionTask::DesignReference, None)
-            .is_ok_and(|m| m.provider_id == "demo");
-        if placeholder_only && !opts.allow_placeholder {
+        if self.only_placeholder_faces(secrets) && !opts.allow_placeholder {
+            return Ok(out);
+        }
+        // Nothing is spent that the filmmaker has not said yes to.
+        let plan = self.auto_cast_plan(secrets, project_id, opts.allow_placeholder)?;
+        if plan.estimated_cents > opts.approved_cents {
+            out.notes.push(format!(
+                "Nothing was cast: it is estimated at ${:.2}, and ${:.2} was approved.",
+                f64::from(plan.estimated_cents) / 100.0,
+                f64::from(opts.approved_cents) / 100.0
+            ));
             return Ok(out);
         }
         let cost = |store: &Self, job_id: Option<&str>| -> u32 {
@@ -501,12 +578,14 @@ impl StudioStore {
                 .and_then(|j| j.actual_cost_cents)
                 .unwrap_or(0)
         };
-        let over = |out: &AutoCastResult| out.cents >= opts.budget_cents;
+        // Free work has no limit to reach.
+        let over =
+            |out: &AutoCastResult| opts.approved_cents > 0 && out.cents >= opts.approved_cents;
         let limit_note = |left: usize| {
             format!(
-                "Stopped at the ${:.2} auto-cast limit with {left} still to do. Cast the rest \
+                "Stopped at the ${:.2} you approved with {left} still to do. Cast the rest \
                  in Character Studio.",
-                f64::from(opts.budget_cents) / 100.0
+                f64::from(opts.approved_cents) / 100.0
             )
         };
 
@@ -976,7 +1055,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_chosen_face_is_left_alone_and_a_spent_budget_stops_the_rest() {
+    async fn a_chosen_face_is_left_alone() {
         let (_dir, store, secrets, project_id, _video) = harbor();
         let mara = store
             .list_library_elements(Some(&project_id), true, Some(ElementKind::Character))
@@ -992,23 +1071,13 @@ mod tests {
         let chosen = store.cast_candidate(&round.candidates[0].id).expect("cast");
         let face = chosen.element.assets[0].asset_id.clone();
 
-        // Nothing left to spend: no pictures are made, and the result says so.
-        let broke = store
-            .auto_cast(
-                &secrets,
-                &project_id,
-                AutoCastOptions {
-                    budget_cents: 0,
-                    ..demo_cast()
-                },
-            )
-            .await
-            .expect("auto-cast");
-        assert!(broke.faces.is_empty() && broke.views.is_empty());
-        assert_eq!(broke.notes.len(), 1, "{:?}", broke.notes);
-        assert!(broke.notes[0].contains("auto-cast limit with 1 still to do"));
-        // Voices cost nothing to cast, so those are done.
-        assert_eq!(broke.voices, ["Jonas", "Mara"]);
+        // The plan counts only what is still missing.
+        let plan = store
+            .auto_cast_plan(&secrets, &project_id, true)
+            .expect("plan");
+        assert_eq!(plan.characters, ["Jonas", "Mara"]);
+        assert_eq!((plan.faces, plan.views, plan.voices), (1, 1, 2));
+        assert_eq!(plan.estimated_cents, 0, "the offline demo is free");
 
         let done = store
             .auto_cast(&secrets, &project_id, demo_cast())
@@ -1016,6 +1085,7 @@ mod tests {
             .expect("auto-cast");
         assert_eq!(done.faces, ["Jonas"]);
         assert_eq!(done.views, ["Jonas"]);
+        assert_eq!(done.voices, ["Jonas", "Mara"]);
         let mara = store.get_library_element(&mara.id).expect("element");
         assert_eq!(mara.assets.len(), 1);
         assert_eq!(
@@ -1076,8 +1146,51 @@ mod tests {
         let sent = writer.requests_to("/v1/messages")[0].json().to_string();
         assert!(sent.contains("MARA pencils four letters"), "{sent}");
 
-        let done = store
+        // The writer charges, so the pass has a price, and the studio does
+        // not pay it unasked: nothing is drafted, drawn or cast.
+        let plan = store
+            .auto_cast_plan(&secrets, &project_id, true)
+            .expect("plan");
+        assert_eq!((plan.briefs, plan.faces, plan.voices), (1, 2, 2));
+        assert!(plan.estimated_cents > 0);
+        let asked = writer.requests_to("/v1/messages").len();
+        let unasked = store
             .auto_cast(&secrets, &project_id, demo_cast())
+            .await
+            .expect("auto-cast");
+        assert!(unasked.did_nothing(), "{unasked:?}");
+        assert_eq!(unasked.cents, 0);
+        assert!(
+            unasked.notes[0].starts_with("Nothing was cast: it is estimated at $"),
+            "{:?}",
+            unasked.notes
+        );
+        assert_eq!(writer.requests_to("/v1/messages").len(), asked);
+        // A yes to less than the estimate is not a yes to the plan.
+        let short = store
+            .auto_cast(
+                &secrets,
+                &project_id,
+                AutoCastOptions {
+                    approved_cents: plan.estimated_cents - 1,
+                    ..demo_cast()
+                },
+            )
+            .await
+            .expect("auto-cast");
+        assert!(short.did_nothing(), "{short:?}");
+
+        // Told it may spend what the plan estimated, it does the work.
+        let done = store
+            .auto_cast(
+                &secrets,
+                &project_id,
+                AutoCastOptions {
+                    approved_cents: plan.estimated_cents,
+                    confirm_paid: true,
+                    ..demo_cast()
+                },
+            )
             .await
             .expect("auto-cast");
         assert_eq!(done.briefs, ["Mara"]);
