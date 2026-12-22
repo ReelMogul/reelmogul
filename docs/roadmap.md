@@ -39,7 +39,10 @@ make sure every model receives them.
 | Real people in Character Studio | Synthetic only at first: generated faces, designed or library voices |
 | First film type | Photoreal dialogue drama, the hardest case |
 | Where Character Studio lives | Its own room in Preproduction. The Library lists characters; the Studio is where they are cast |
-| Provisional auto-casting | Yes. Uncast characters get a provisional face and voice, marked as the studio's pick until reviewed |
+| Provisional auto-casting | Yes. Uncast characters get a provisional face and voice, marked as the studio's pick until reviewed. Where that costs money the studio asks first, every time, with the price. Where every service is free it goes ahead |
+| How a model is chosen for a job | The filmmaker's pick, always. The studio does not rate models: no model or vendor is ranked by name in the code. Until the filmmaker picks, the default is the model that declares the most of what the job asks for, then the one its vendor's own list marks as its default, then the cheapest |
+| A take the video model refuses twice | The film holds on the storyboard frame, and the shot says so: what was refused, what the service said, and a button to shoot again. The studio does not try a third way on its own |
+| Verb wire form | Published now as a schema in `specs/`, ahead of anything that speaks it |
 | How Cloud is paid for | Tiered monthly plans plus pay as you go; a plan can overflow into pay as you go if the user opts in |
 
 ## Where we are
@@ -61,12 +64,14 @@ make sure every model receives them.
 | Step | What exists | Where |
 |---|---|---|
 | A0 Measure | The critic names every person on screen as a cast member, an extra or a stranger, and a stranger is a high-severity fault. A cross-shot pass compares each character's appearances with their reference. Voice and pacing checks read the takes. The film is heard shot by shot, so a line is placed by the audio it is in. The scorecard adds "holds together" (same face, one voice, pacing, only the cast on screen) and says how many shots nobody could judge | `review.rs` |
-| A1 Cheap fixes | Cast references go to Venice as reference-to-video; voices are cast per speech model; TTS ranks by a curated quality tier; the assembler and the review share one shot length; V.O. and O.S. stay on the speaker | `venice.rs`, `ai/quality.rs`, `takes.rs`, `assembly.rs` |
+| A1 Cheap fixes | Cast references go to Venice as reference-to-video; voices are cast per speech model; the assembler and the review share one shot length; V.O. and O.S. stay on the speaker | `venice.rs`, `takes.rs`, `assembly.rs` |
 | A2 Scene plan (presence and picture) | A script supervisor's pass per scene sets who is on screen in each shot (pronouns, listeners, non-speakers), each line's delivery, and what the camera sees in that shot. The parser's result stands when the pass fails or only the offline demo is connected. Coverage and blocking are not built | `scene_plan.rs` |
 | A3 Reference pack | References are chosen by view and framing: the speaker's face first, one view of every other character, then everything else, sized to the model's slots. No face crops by camera angle, no scene master yet | `refpack.rs` |
-| B1 Character Studio | A room with the brief, the character's sides, casting rounds on a contact sheet (keep, pass, call back, cast), the identity set (front, three-quarter, profile, full length), voice auditions on the character's own lines, confirm and lock. The studio casts provisionally after a script breakdown. The Storyboard and Director's Room warn about uncast characters and never block | `casting.rs`, `auto_cast.rs`, `frontend/src/components/character/` |
+| B1 Character Studio | A room with the brief, the character's sides, casting rounds on a contact sheet (keep, pass, call back, cast), the identity set (front, three-quarter, profile, full length), voice auditions on the character's own lines, confirm and lock. After a script breakdown the studio offers to cast provisionally, with the price, and waits for a yes when it costs money. The Storyboard and Director's Room warn about uncast characters and never block | `casting.rs`, `auto_cast.rs`, `frontend/src/components/character/` |
 | C1 Verbs | Thirteen verbs with what goes in, what comes out and what a model must declare; Decide and Transcribe are tasks on the ledger. Converse is not a task. The wire form is a schema in `specs/`; nothing speaks it yet | `ai/verbs.rs`, [verbs.md](verbs.md), `specs/rmverbs.schema.json` |
-| C2 Call sheet | For the film in hand: what it asks of each department, who is on it, unit price, proof read from finished jobs, a test for any department, and the fewest connections that close a gap | `callsheet.rs`, `CallSheet.tsx` |
+| C2 Call sheet | For the film in hand: what it asks of each department, who is on it, unit price, proof read from finished jobs, a test for any department, and the fewest connections that close a gap. Every qualifying model is listed with its price; a line the filmmaker picked is marked as theirs | `callsheet.rs`, `CallSheet.tsx` |
+| C1 Routing | No model or vendor is ranked by name. Defaults go by declared capabilities, the vendor's own default mark and price (`ai::ranked_for`); word timings are a declared capability | `ai/routing.rs`, [ai-services.md](ai-services.md) |
+| A0 Refused takes | A shot whose latest take failed says so in the Director's Room, with what the service said, what the film shows instead and a button to shoot again | `takes.rs`, `DirectorsRoom.tsx` |
 
 ### Measured on the benchmark film
 
@@ -102,7 +107,8 @@ What still fails, in order of how much it shows:
   reliably gets.
 - One take in eleven is refused by the video model's moderation, with the
   cast's references and again from the still alone, so that shot is a held
-  frame. The engine falls back once and then stops.
+  frame. The engine falls back once and then stops, and the shot now says
+  what happened and offers to shoot again.
 - The room is not the same room from every angle: the last shot grows a
   bulkhead the others do not have. That is A4 (a scene master) and the
   blocking half of A2, both unbuilt.
@@ -267,9 +273,10 @@ and self-hosted gateways all implement the same thing.
 | Transcribe | audio | text with timings | flag only |
 
 Model facts to add: reference slots by type, start frame and refs together,
-voice reference, multi-shot, a quality tier per verb (curated, then corrected
-by film-loop scores). Routing today counts capability flags and picked the
-weakest TTS on offer.
+voice reference, multi-shot. There is no quality tier: the studio does not
+rate models (see Decided). What a model is good for has to be something it
+declares, as word timings now are for transcription, or the filmmaker's own
+pick after a test on the call sheet.
 
 Decide is first-class because Track A's checks and Track B's verdicts are
 thousands of small, interchangeable, cheap calls. They route to the cheapest
@@ -281,7 +288,7 @@ The capability-first call sheet and proven setup gate stay. Added on top:
 
 | Step | What changes |
 |---|---|
-| C1 | Verb contract and model facts; Decide, Transcribe, Converse as tasks; quality tiers in routing |
+| C1 | Verb contract and model facts; Decide, Transcribe, Converse as tasks; routing by declared capabilities, vendor marks and price |
 | C2 | The call sheet lists every need the film in hand uses, with who covers it, proof state and unit price. Gaps name the fewest connections that close them |
 | C3 | One-click OpenRouter sign-in (OAuth PKCE from the desktop app; the user sets the spend cap; covers writing, judging, images, video, voices and transcription). Detect keys already in the environment and on the clipboard. Discover local servers |
 | C4 | New adapters chosen to close verb gaps: ElevenLabs (scene dialogue, voice design, music, effects), one media aggregator for lip sync and reference-heavy video (fal is the first candidate) |
@@ -383,7 +390,9 @@ more provider and never degrades the other routes.
 1. New vendors for the missing verbs: OpenRouter, ElevenLabs and fal are
    proposed. Any to add or rule out?
 2. Should the 2026-12-17 consistency study be checked in under `docs/`?
-3. The quality tiers in `ai/quality.rs` are one person's judgement. Who
-   reviews them, and should film-loop scores correct them automatically?
-4. Provisional casting spends up to 50 cents after a breakdown without
-   asking. Keep, lower, or ask first?
+3. Venice prices video by quote, so its video models cannot be compared on
+   price and the default falls to the order Venice lists them in. Should the
+   studio ask for a quote per model to rank them?
+4. The benchmark film has not been rendered on the studio's new defaults
+   (cheapest first). Its numbers above come from models picked by hand with
+   `--pick`. Is a cheapest-first render worth its cost as a second baseline?
