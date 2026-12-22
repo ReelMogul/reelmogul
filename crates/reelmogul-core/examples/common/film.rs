@@ -11,8 +11,8 @@ use std::time::Instant;
 
 use reelmogul_core::ai::{self, ProductionTask};
 use reelmogul_core::{
-    CreateElementRequest, CreateVideoRequest, ElementKind, ElementLifecycle, GenerationJobResult,
-    JobExtras, JobStatus, SecretStore, StudioStore, SubmitJobRequest,
+    AutoCastOptions, CreateElementRequest, CreateVideoRequest, ElementKind, ElementLifecycle,
+    GenerationJobResult, JobExtras, JobStatus, SecretStore, StudioStore, SubmitJobRequest,
 };
 
 #[derive(Default)]
@@ -139,7 +139,10 @@ pub async fn film(
         )
         .map_err(e)?;
 
-    // Cast, location and voices, each with generated reference art, locked.
+    // The characters are only named and described here. Their faces and
+    // voices come from the studio's own casting once the script is broken
+    // down, as they would for a filmmaker who has cast nobody yet. The
+    // location gets reference art and is locked.
     let cast = [
         (
             ElementKind::Character,
@@ -157,7 +160,6 @@ pub async fn film(
             "cramped harbor control room at night, green radar screens, rain-streaked windows",
         ),
     ];
-    let mut ids = Vec::new();
     for (kind, name, desc) in cast {
         let el = store
             .create_library_element(CreateElementRequest {
@@ -169,14 +171,15 @@ pub async fn film(
                 initial_asset_ids: Vec::new(),
             })
             .map_err(e)?;
-        let what = if kind == ElementKind::Location {
-            "Location reference"
-        } else {
-            "Character reference sheet"
-        };
+        if kind == ElementKind::Character {
+            continue;
+        }
         let mut req = SubmitJobRequest::new(
             ProductionTask::DesignReference,
-            format!("{what}: {name}, {desc}. Cinematic, natural light, no text."),
+            format!(
+                "Location reference: {name}, {desc}. The place alone, with nobody in it. \
+                 Cinematic, natural light, no text."
+            ),
         );
         req.project_id = Some(proj.id.clone());
         req.confirm_paid = true;
@@ -206,46 +209,6 @@ pub async fn film(
         store
             .set_element_lifecycle(&el.id, ElementLifecycle::Locked)
             .map_err(e)?;
-        ids.push((name, el.id));
-    }
-    for (name, voice_desc, voices) in [
-        (
-            "MARA",
-            "low, warm, slightly hoarse alto; calm under pressure",
-            [
-                ("google", "Kore"),
-                ("venice", "af_bella"),
-                ("openai", "marin"),
-            ],
-        ),
-        (
-            "JONAS",
-            "deep, slow baritone with a gravelly edge",
-            [
-                ("google", "Charon"),
-                ("venice", "am_adam"),
-                ("openai", "cedar"),
-            ],
-        ),
-    ] {
-        let voice = store
-            .create_library_element(CreateElementRequest {
-                project_id: Some(proj.id.clone()),
-                kind: ElementKind::Voice,
-                name: format!("{name} voice"),
-                description: voice_desc.into(),
-                prompt_notes: voice_desc.into(),
-                initial_asset_ids: Vec::new(),
-            })
-            .map_err(e)?;
-        if let Some((_, cid)) = ids.iter().find(|(n, _)| *n == name) {
-            store
-                .cast_character_voice(cid, Some(&voice.id))
-                .map_err(e)?;
-        }
-        for (p, v) in voices {
-            let _ = store.set_voice_casting(&voice.id, p, v);
-        }
     }
 
     // Screenplay: fixed (loop iterations) or drafted around the locked cast.
@@ -287,10 +250,88 @@ pub async fn film(
             script_text: script_text.clone(),
         })
         .map_err(e)?;
-    let detail = store
-        .analyze_and_populate_video(&video.id, true)
-        .map_err(e)?
-        .detail;
+    // The product's own path: parse the script, then plan who is on screen.
+    let breakdown = store
+        .breakdown_video(secrets, &video.id, true, true)
+        .await
+        .map_err(e)?;
+    if let Some(plan) = &breakdown.scene_plan {
+        println!(
+            "scene plan: {} scenes planned, {} shots changed, ${:.2}",
+            plan.scenes_planned,
+            plan.shots_changed,
+            f64::from(plan.cents) / 100.0
+        );
+        for note in &plan.notes {
+            println!("  note: {note}");
+        }
+        report.spent_cents += plan.cents;
+    }
+    // The product's own casting: a brief, a face, a voice of their own and
+    // a full-length view for every character the shots use.
+    let t = Instant::now();
+    let casting = store
+        .auto_cast(
+            secrets,
+            &proj.id,
+            AutoCastOptions {
+                approved_cents: 300,
+                confirm_paid: true,
+                allow_placeholder: false,
+            },
+        )
+        .await
+        .map_err(e)?;
+    report.record(
+        "studio",
+        "auto-cast",
+        "",
+        if casting.notes.is_empty() {
+            "ok"
+        } else {
+            "partial"
+        },
+        casting.cents,
+        t.elapsed().as_secs_f32(),
+        &format!(
+            "faces: {}; voices: {}; full-length views: {}",
+            casting.faces.join(", "),
+            casting.voices.join(", "),
+            casting.views.join(", ")
+        ),
+    );
+    for note in &casting.notes {
+        println!("  casting note: {note}");
+    }
+    for member in store.cast_list(&proj.id).map_err(e)? {
+        let c = store.character_casting(&member.element_id).map_err(e)?;
+        println!(
+            "cast {}: {:?}, views {:?}, voice {}",
+            member.name,
+            member.cast_state,
+            member.views,
+            c.voices
+                .iter()
+                .map(|v| format!("{}/{}", v.model_id, v.voice_id))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        for a in &c.element.assets {
+            if let Ok(src) = store.cas().blob_path(&a.asset.blob_sha256) {
+                let ext = Path::new(&a.asset.filename)
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    .unwrap_or("png");
+                let stem = format!(
+                    "film-cast-{}-{}",
+                    member.name.to_lowercase().replace(' ', "-"),
+                    a.angle_label.to_lowercase().replace([' ', ','], "-")
+                );
+                let _ = std::fs::copy(&src, outputs.join(format!("{stem}.{ext}")));
+            }
+        }
+    }
+    let detail = store.get_video_detail(&video.id).map_err(e)?;
     // Shoot every shot (bounded for budget safety); unshot shots would fall
     // back to placeholder slates in the cut.
     const MAX_SHOTS: usize = 16;
@@ -302,6 +343,40 @@ pub async fn film(
 
     for shot in detail.shots.iter().take(MAX_SHOTS) {
         let label = format!("shot {}", shot.shot_number);
+        // The line first: the cut gives a shot the line as spoken plus its
+        // handles, and the video take is shot to that length. A shot set to
+        // joint sync has its line performed by the video model instead.
+        let has_line = !shot.dialogue_line.trim().is_empty();
+        if has_line && shot.sync_strategy != "joint" {
+            let t = Instant::now();
+            match store
+                .generate_shot_take(secrets, &shot.id, "speech", true)
+                .await
+            {
+                Ok(r) => {
+                    let (o, c, n) = job_outcome(&r.job_result);
+                    let note = r.job_result.job.note.clone().unwrap_or(n);
+                    report.record(
+                        &r.job_result.job.provider_id,
+                        &format!("{label} dialogue"),
+                        &r.job_result.job.model_id,
+                        &o,
+                        c,
+                        t.elapsed().as_secs_f32(),
+                        &note,
+                    );
+                }
+                Err(x) => report.record(
+                    "-",
+                    &format!("{label} dialogue"),
+                    "-",
+                    "FAILED",
+                    0,
+                    t.elapsed().as_secs_f32(),
+                    &x.to_string(),
+                ),
+            }
+        }
         let t = Instant::now();
         match store.generate_shot_still(secrets, &shot.id, true).await {
             Ok(r) => {
@@ -330,7 +405,7 @@ pub async fn film(
         let take = store
             .generate_shot_take(secrets, &shot.id, "video", true)
             .await;
-        let speaks = match take {
+        match take {
             Ok(r) => {
                 let (o, c, n) = job_outcome(&r.job_result);
                 let role = r
@@ -347,7 +422,6 @@ pub async fn film(
                     t.elapsed().as_secs_f32(),
                     &format!("audio: {role} {n}"),
                 );
-                role == "dialogue"
             }
             Err(x) => {
                 let msg = x.to_string();
@@ -366,36 +440,6 @@ pub async fn film(
                         &msg,
                     );
                 }
-                false
-            }
-        };
-        if !shot.dialogue_line.trim().is_empty() && !speaks {
-            let t = Instant::now();
-            match store
-                .generate_shot_take(secrets, &shot.id, "speech", true)
-                .await
-            {
-                Ok(r) => {
-                    let (o, c, n) = job_outcome(&r.job_result);
-                    report.record(
-                        &r.job_result.job.provider_id,
-                        &format!("{label} dialogue"),
-                        &r.job_result.job.model_id,
-                        &o,
-                        c,
-                        t.elapsed().as_secs_f32(),
-                        &n,
-                    );
-                }
-                Err(x) => report.record(
-                    "-",
-                    &format!("{label} dialogue"),
-                    "-",
-                    "FAILED",
-                    0,
-                    t.elapsed().as_secs_f32(),
-                    &x.to_string(),
-                ),
             }
         }
     }

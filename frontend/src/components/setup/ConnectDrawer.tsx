@@ -17,6 +17,7 @@ const NEED_WORDS: Record<string, StudioNeed> = {
   voices: "voices",
   music: "music",
   "sound effects": "sound",
+  judging: "judging",
 };
 
 /** Which need an explicit `[not_connected]` engine message is about. */

@@ -153,11 +153,9 @@ impl StudioStore {
             )
             .await?;
         if job.job.status != JobStatus::Completed {
-            return Err(CoreError::Provider(
-                job.job
-                    .error_message
-                    .clone()
-                    .unwrap_or_else(|| "screenplay drafting failed".to_string()),
+            return Err(crate::generation::job_failure(
+                job.job.error_message.as_deref(),
+                "screenplay drafting failed",
             ));
         }
         let text = clean_screenplay_output(job.job.output_text.as_deref().unwrap_or(""));

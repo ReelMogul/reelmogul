@@ -19,17 +19,23 @@
 //! 3. Per shot: frames sampled inside the window, saved as JPEGs plus a
 //!    horizontal contact sheet; one film-wide grid.
 //! 4. Vision critique per shot through the job engine
-//!    ([`ProductionTask::ContinuityReview`]) against the cast/location
-//!    references and the shot description.
-//! 5. Dialogue check: the master's audio is transcribed once and each line is
-//!    compared against the words heard inside its shot.
-//! 6. Scores ([`shot_score`], [`film_score`]) and issues with likely causes.
+//!    ([`ProductionTask::ContinuityReview`]) against the whole cast, the
+//!    location references and the shot description. Every person on screen
+//!    is accounted for ([`account_for_people`]). Then, across shots, each
+//!    character's appearances are compared with their reference, one
+//!    judgement call each ([`ProductionTask::Decide`]).
+//! 5. Dialogue check: each shot with a line is listened to on its own and
+//!    the line is compared against the words heard there.
+//! 6. Voice and pacing, read from the edit's own records with no model:
+//!    one voice per character ([`check_voices`]), rhythm ([`check_pacing`]).
+//!    Scores ([`shot_score`], [`film_score`], and how the film holds
+//!    together, see [`FilmScores`]) and issues with likely causes.
 //! 7. `review.json` + `review.md` (and the images) in `out_dir`.
 //!
 //! Optional stages degrade gracefully: a missing vision or transcription
 //! model is recorded in [`FilmReview::notes`] and the review continues.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -41,12 +47,11 @@ use specta::Type;
 
 use crate::CoreError;
 use crate::ai::{
-    self, Capability, EstimateUnits, ModelSpec, ProductionTask, RefRole, TranscribeRequest,
+    self, EstimateUnits, ModelSpec, ProductionTask, RefRole, TranscribeOutput, TranscribeRequest,
     TranscriptWord,
 };
-use crate::generation::{
-    CONFIRM_PAID_THRESHOLD_CENTS, JobExtras, JobStatus, LabeledRef, Modality, SubmitJobRequest,
-};
+use crate::decide::DecideRequest;
+use crate::generation::{JobExtras, JobStatus, LabeledRef, Modality, SubmitJobRequest};
 use crate::library::{ElementKind, LibraryElement};
 use crate::media::{self, MediaKind};
 use crate::production::Shot;
@@ -121,13 +126,44 @@ pub struct FilmReview {
     pub out_dir: Option<String>,
     pub film_grid: Option<String>,
     pub reviewed_at_ms: String,
+    /// Per character: whether they look like the same person in every shot.
+    #[serde(default)]
+    pub cast_consistency: Vec<CharacterConsistency>,
+}
+
+/// How consistently one character looks across the shots that call for them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+pub struct CharacterConsistency {
+    pub character: String,
+    /// What each appearance was compared with: `"reference"`, or
+    /// `"shot N"` when the character has no reference image.
+    pub compared_with: String,
+    /// Shot numbers compared.
+    pub shots_checked: Vec<u32>,
+    /// Shots that call for them where they could not be seen well enough to
+    /// judge (back to camera, too small, too dark). Not counted either way.
+    #[serde(default)]
+    pub not_judged: Vec<u32>,
+    /// Shots where the character looks like someone else.
+    pub outliers: Vec<IdentityOutlier>,
+    /// 0-10: the share of checked shots that match.
+    pub score: f32,
+}
+
+/// A shot in which a character does not look like themselves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct IdentityOutlier {
+    pub shot_number: u32,
+    /// What differs, in the judge's words.
+    pub reason: String,
 }
 
 /// Film-level scores (0–10). Dimension scores are duration-weighted means
 /// over the shots that have them.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, Type)]
 pub struct FilmScores {
-    /// Duration-weighted mean of [`ShotReview::score`].
+    /// The duration-weighted mean of [`ShotReview::score`], blended with
+    /// `continuity` as far as that was measured (see [`overall_score`]).
     pub overall: f32,
     pub identity: Option<f32>,
     pub wardrobe: Option<f32>,
@@ -137,6 +173,68 @@ pub struct FilmScores {
     pub artifacts: Option<f32>,
     /// Mean dialogue match over checked dialogue shots.
     pub dialogue: Option<f32>,
+    /// Each character is the same person in every shot (mean of
+    /// [`CharacterConsistency::score`], weighted by shots checked).
+    #[serde(default)]
+    pub cross_shot_identity: Option<f32>,
+    /// Each character keeps one voice and no two share one.
+    #[serde(default)]
+    pub voice: Option<f32>,
+    /// Rhythm of the cut (see [`check_pacing`]).
+    #[serde(default)]
+    pub pacing: Option<f32>,
+    /// Mean of the cross-shot dimensions above that were measured. It
+    /// counts for up to a fifth of `overall`: a film of fine shots that do
+    /// not hold together is not a fine film.
+    #[serde(default)]
+    pub continuity: Option<f32>,
+    /// People on screen that no shot called for, over the whole film.
+    #[serde(default)]
+    pub unexpected_people: Option<u32>,
+    /// Shots whose pictures no critic judged, though the review asked for
+    /// it: the critic failed, or only the offline placeholder answered.
+    /// The picture scores say nothing about these shots.
+    #[serde(default)]
+    pub shots_not_judged: Option<u32>,
+    /// Only the people each shot called for are on screen: ten times the
+    /// share of critiqued shots with nobody extra ([`expected_cast_score`]).
+    #[serde(default)]
+    pub expected_cast: Option<f32>,
+}
+
+/// Ten times the share of critiqued shots that show nobody the shot did not
+/// call for. `None` when no shot was critiqued.
+pub fn expected_cast_score(shots_critiqued: usize, shots_with_strangers: usize) -> Option<f32> {
+    (shots_critiqued > 0).then(|| {
+        10.0 * shots_critiqued.saturating_sub(shots_with_strangers) as f32 / shots_critiqued as f32
+    })
+}
+
+/// Share of `overall` that comes from the cross-shot dimensions when all of
+/// them were measured.
+pub const CONTINUITY_WEIGHT: f32 = 0.2;
+
+/// The film's overall score and how it holds together.
+///
+/// `across` is the cross-shot dimensions (same face, one voice, pacing,
+/// nobody extra on screen);
+/// their mean is the continuity score. It moves the shots' mean by
+/// [`CONTINUITY_WEIGHT`] scaled by how many of them were measured, so one
+/// clean dimension out of three counts for a third of the weight.
+pub fn overall_score<const N: usize>(
+    shots_mean: f32,
+    across: [Option<f32>; N],
+) -> (f32, Option<f32>) {
+    let measured: Vec<f32> = across.into_iter().flatten().collect();
+    if measured.is_empty() || N == 0 {
+        return (shots_mean, None);
+    }
+    let continuity = measured.iter().sum::<f32>() / measured.len() as f32;
+    let weight = CONTINUITY_WEIGHT * measured.len() as f32 / N as f32;
+    (
+        (1.0 - weight) * shots_mean + weight * continuity,
+        Some(continuity),
+    )
 }
 
 /// Measured properties of the master.
@@ -233,12 +331,45 @@ pub struct VisionScores {
     pub artifacts: f32,
 }
 
+/// `who` of a person the script calls for who is not in the cast (a
+/// passer-by, a crowd).
+pub const PERSON_EXTRA: &str = "extra";
+/// `who` of a person neither in the cast nor called for by the shot.
+pub const PERSON_UNKNOWN: &str = "unknown";
+
+/// Whether a person on screen looks like the cast member they were named as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum RefMatch {
+    Yes,
+    No,
+    /// Nothing to compare against (no reference image or description).
+    NoReference,
+}
+
+/// One person the critic saw in a shot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct PersonSeen {
+    /// A cast member's name, [`PERSON_EXTRA`] or [`PERSON_UNKNOWN`].
+    pub who: String,
+    pub description: String,
+    pub matches_reference: RefMatch,
+}
+
 /// Result of the vision critique for one shot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 pub struct VisionCritique {
     pub scores: VisionScores,
     /// Weighted composite (see [`VISION_WEIGHTS`]).
     pub composite: f32,
+    /// Every person on screen, each accounted for as a cast member, a
+    /// scripted extra or unknown.
+    #[serde(default)]
+    pub people: Vec<PersonSeen>,
+    /// People on screen the shot does not call for.
+    #[serde(default)]
+    pub unexpected_people: u32,
+    /// `people` in words ("MARA: woman in a grey coat").
     pub people_seen: Vec<String>,
     pub summary: String,
     pub provider: String,
@@ -309,6 +440,10 @@ pub enum IssueCategory {
     Aspect,
     Loudness,
     Pipeline,
+    /// A character's voice changes, or two characters share one.
+    Voice,
+    /// Rhythm of the cut: held frames, dead air, rushed lines.
+    Pacing,
 }
 
 impl IssueCategory {
@@ -355,6 +490,8 @@ impl IssueCategory {
             Self::Aspect => "aspect",
             Self::Loudness => "loudness",
             Self::Pipeline => "pipeline",
+            Self::Voice => "voice",
+            Self::Pacing => "pacing",
         }
     }
 }
@@ -389,6 +526,11 @@ pub struct TranscriptInfo {
     pub text: String,
     pub word_count: u32,
     pub has_word_timings: bool,
+    /// How many stretches of the film were heard separately: one for each
+    /// shot with a line (see [`line_stretches`]), and the shots either side
+    /// of a line that was not in its own.
+    #[serde(default)]
+    pub pieces: u32,
 }
 
 /// Spend on the review itself.
@@ -480,29 +622,23 @@ pub fn master_shot_windows(
     (out, fade_ms, cursor.max(200))
 }
 
-/// The duration the assembler gives a shot and what it shows, replicating
-/// `assemble_video_master` (selected video take with trims, else the
-/// storyboard still, else a slate).
-pub fn planned_shot_input(shot: &Shot, selected_video: Option<&Take>) -> (u32, ShotSource) {
-    if let Some(vt) = selected_video {
-        let safe_trim_in = vt.trim_in_ms.min(vt.duration_ms.saturating_sub(200));
-        let eff = match vt.trim_out_ms {
-            Some(out) => out.saturating_sub(safe_trim_in).max(200),
-            None => {
-                let base = if safe_trim_in > 0 {
-                    vt.duration_ms.saturating_sub(safe_trim_in)
-                } else {
-                    shot.duration_ms
-                };
-                base.clamp(200, 60_000)
-            }
-        };
-        (eff, ShotSource::VideoTake)
+/// The duration the assembler gives a shot and what it shows: the selected
+/// video take, else the storyboard still, else a slate. The length comes
+/// from the assembler's own rule ([`crate::assembly::shot_timing`]).
+pub fn planned_shot_input(
+    shot: &Shot,
+    selected_video: Option<&Take>,
+    selected_speech: Option<&Take>,
+) -> (u32, ShotSource) {
+    let source = if selected_video.is_some() {
+        ShotSource::VideoTake
     } else if shot.still_blob_sha256.is_some() {
-        (shot.duration_ms.max(200), ShotSource::Still)
+        ShotSource::Still
     } else {
-        (shot.duration_ms.max(200), ShotSource::Slate)
-    }
+        ShotSource::Slate
+    };
+    let timing = crate::assembly::shot_timing(shot, selected_video, selected_speech);
+    (timing.duration_ms, source)
 }
 
 /// `n` evenly spaced sample times inside the clean window, at least
@@ -656,17 +792,67 @@ pub fn parse_analysis_stderr(stderr: &str, duration_s: f64) -> AnalysisLog {
 // ---------------------------------------------------------------------------
 
 /// Lowercased alphanumeric tokens (punctuation, including apostrophes,
-/// removed: "Don't!" → "dont").
+/// removed: "Don't!" → "dont"; a hyphen parts words). Numbers under a
+/// hundred read the same spelled out or in figures ("forty-two" → "42"): a
+/// script spells them and a transcriber writes digits.
 pub fn normalize_tokens(text: &str) -> Vec<String> {
-    text.split_whitespace()
-        .map(|w| {
-            w.chars()
-                .filter(|c| c.is_alphanumeric())
-                .flat_map(char::to_lowercase)
-                .collect::<String>()
-        })
-        .filter(|w| !w.is_empty())
-        .collect()
+    const UNITS: [&str; 20] = [
+        "zero",
+        "one",
+        "two",
+        "three",
+        "four",
+        "five",
+        "six",
+        "seven",
+        "eight",
+        "nine",
+        "ten",
+        "eleven",
+        "twelve",
+        "thirteen",
+        "fourteen",
+        "fifteen",
+        "sixteen",
+        "seventeen",
+        "eighteen",
+        "nineteen",
+    ];
+    const TENS: [&str; 8] = [
+        "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+    ];
+    let mut out: Vec<String> = Vec::new();
+    // The tens just read, waiting for a unit ("forty" then "two").
+    let mut tens: Option<usize> = None;
+    for word in text.split(|c: char| c.is_whitespace() || c == '-') {
+        let w: String = word
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect();
+        if w.is_empty() {
+            continue;
+        }
+        if let Some(t) = TENS.iter().position(|x| *x == w) {
+            // "Forty. Two of them left." is forty, then two.
+            let ends_there = word.ends_with(|c: char| !c.is_alphanumeric());
+            tens = (!ends_there).then_some(out.len());
+            out.push(((t + 2) * 10).to_string());
+            continue;
+        }
+        match UNITS.iter().position(|x| *x == w) {
+            Some(u) if (1..=9).contains(&u) && tens == Some(out.len().wrapping_sub(1)) => {
+                let at = out.len() - 1;
+                let whole = out[at].parse::<usize>().unwrap_or(0) + u;
+                out[at] = whole.to_string();
+            }
+            // "One" and "a" are too common as plain words to turn into "1".
+            Some(u) if u != 1 => out.push(u.to_string()),
+            _ => out.push(w),
+        }
+        tens = None;
+    }
+    out
 }
 
 /// Fraction of `expected` tokens found in `heard`, as a multiset (order-
@@ -698,10 +884,154 @@ const LINE_FOUND_ELSEWHERE: f32 = 0.7;
 /// Similarity at or above which a partly-heard line is garbled, not missing.
 const LINE_GARBLED: f32 = 0.4;
 
+/// One shot's line and where to listen for it, in seconds on the film's
+/// clock.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LineStretch {
+    /// The shot's place among the film's shots.
+    pub shot: usize,
+    pub line: String,
+    /// The shot's own window.
+    pub window: (f64, f64),
+    /// What is listened to: the window with [`DIALOGUE_PAD_MS`] either side.
+    pub span: (f64, f64),
+    /// The shots without a line directly before and after this one. They
+    /// are listened to only when the line is not heard in its own shot.
+    pub before: Option<(f64, f64)>,
+    pub after: Option<(f64, f64)>,
+}
+
+/// Where a film's lines are listened for: each shot with a line, on its own.
+///
+/// A line is then "heard in its shot" because it was heard in that shot's
+/// audio, whatever the transcriber says about when. Live render 2026-12-22:
+/// asked for one transcript of the whole film, a speech model's word timings
+/// slid early across the music between lines, and three correctly placed
+/// lines were reported misplaced or missing.
+///
+/// Shots without a line are not listened to as a matter of course. Given
+/// music and no speech, a speech model makes words up (the same day's review
+/// had a line of Korean over the opening shot). They are listened to when a
+/// line is not in its own shot, to tell out of place from missing.
+///
+/// `shots` is each shot's window and its line (empty for none). A shot the
+/// film ends before is left out: there is nothing of it to hear.
+pub fn line_stretches(shots: &[(f64, f64, &str)], duration_s: f64) -> Vec<LineStretch> {
+    let pad = DIALOGUE_PAD_MS as f64 / 1000.0;
+    let speaks = |i: usize| !shots[i].2.trim().is_empty();
+    // The run of shots without a line that starts or ends at `i`.
+    let quiet = |mut i: usize, forward: bool| -> Option<(f64, f64)> {
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        loop {
+            i = if forward { i + 1 } else { i.checked_sub(1)? };
+            if i >= shots.len() || speaks(i) {
+                break;
+            }
+            lo = lo.min(shots[i].0);
+            hi = hi.max(shots[i].1.min(duration_s));
+            if !forward && i == 0 {
+                break;
+            }
+        }
+        (hi - lo >= 0.25).then_some((lo, hi))
+    };
+    (0..shots.len())
+        .filter(|&i| speaks(i))
+        .filter_map(|i| {
+            let (start, end, line) = shots[i];
+            let span = ((start - pad).max(0.0), (end + pad).min(duration_s));
+            // Too short to hold a word (or to send at all).
+            (span.1 - span.0 >= 0.25).then(|| LineStretch {
+                shot: i,
+                line: line.trim().to_string(),
+                window: (start, end),
+                span,
+                before: quiet(i, false),
+                after: quiet(i, true),
+            })
+        })
+        .collect()
+}
+
+/// Cuts `[start_s, end_s)` out of PCM WAV bytes, as a WAV of its own.
+/// `None` for anything that is not plain PCM WAV.
+fn wav_span(wav: &[u8], start_s: f64, end_s: f64) -> Option<Vec<u8>> {
+    if wav.get(0..4)? != b"RIFF" || wav.get(8..12)? != b"WAVE" {
+        return None;
+    }
+    let u32_at = |at: usize| -> Option<usize> {
+        Some(u32::from_le_bytes(wav.get(at..at + 4)?.try_into().ok()?) as usize)
+    };
+    let (mut at, mut fmt, mut data) = (12, None, None);
+    while at + 8 <= wav.len() && (fmt.is_none() || data.is_none()) {
+        let size = u32_at(at + 4)?;
+        let body = at + 8;
+        // A streamed file may claim more than it holds.
+        let end = body.saturating_add(size).min(wav.len());
+        match wav.get(at..at + 4)? {
+            b"fmt " => fmt = Some(wav.get(body..end)?),
+            b"data" => data = Some(wav.get(body..end)?),
+            _ => {}
+        }
+        at = end + (size & 1);
+    }
+    let (fmt, data) = (fmt?.get(0..16)?, data?);
+    let pcm = u16::from_le_bytes([fmt[0], fmt[1]]) == 1;
+    let rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]) as f64;
+    let frame = u16::from_le_bytes([fmt[12], fmt[13]]) as usize;
+    if !pcm || frame == 0 || rate <= 0.0 {
+        return None;
+    }
+    let frames = data.len() / frame;
+    let at_frame = |s: f64| ((s.max(0.0) * rate).round() as usize).min(frames);
+    let cut = data.get(at_frame(start_s) * frame..at_frame(end_s) * frame)?;
+    let mut out = Vec::with_capacity(44 + cut.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&((36 + cut.len()) as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(fmt);
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(cut.len() as u32).to_le_bytes());
+    out.extend_from_slice(cut);
+    Some(out)
+}
+
+/// Puts what was heard in one stretch on the film's clock. Timed words keep
+/// their place within the stretch and never leave it, however far off the
+/// transcriber's clock runs; with no timings, the words are spread evenly
+/// across it.
+fn place_words(span: (f64, f64), text: &str, words: Vec<TranscriptWord>) -> Vec<TranscriptWord> {
+    // Kept clear of the edges: a word on the boundary would belong to no shot.
+    const EDGE: f64 = 0.01;
+    let (lo, hi) = (span.0 + EDGE, (span.1 - EDGE).max(span.0 + EDGE));
+    let at = |s: f64| s.clamp(lo, hi) as f32;
+    if !words.is_empty() {
+        return words
+            .into_iter()
+            .map(|w| TranscriptWord {
+                start_s: at(span.0 + f64::from(w.start_s)),
+                end_s: at(span.0 + f64::from(w.end_s)),
+                word: w.word,
+            })
+            .collect();
+    }
+    let said: Vec<&str> = text.split_whitespace().collect();
+    let each = (hi - lo) / said.len().max(1) as f64;
+    said.iter()
+        .enumerate()
+        .map(|(i, w)| TranscriptWord {
+            word: (*w).to_string(),
+            start_s: at(lo + each * i as f64),
+            end_s: at(lo + each * (i + 1) as f64),
+        })
+        .collect()
+}
+
 /// Checks one scripted line against the transcript. With word timings, only
 /// words whose midpoint lies inside the shot window ± [`DIALOGUE_PAD_MS`]
-/// count; if the line is not there, a sliding search over the whole
-/// transcript tells "misplaced" from "missing". Without timings the line is
+/// count; if the line is not there, a sliding search over everything that
+/// was heard tells "misplaced" from "missing". Without timings the line is
 /// compared against the whole transcript and timing is unknown.
 pub fn check_dialogue_line(
     speaker: &str,
@@ -757,25 +1087,45 @@ pub fn check_dialogue_line(
     let verdict = if sim >= LINE_OK {
         DialogueVerdict::Ok
     } else {
-        // Best-matching run of words anywhere in the film.
+        // Best-matching run of words anywhere in the film. It is somewhere
+        // else when most of its words that belong to the line lie outside
+        // this shot: a run that only borrows the last word of the shot
+        // before is not.
         let span = exp.len() + 2;
-        let mut best: (f32, f64) = (0.0, 0.0);
+        let mut best: (f32, Option<f64>) = (0.0, None);
         for i in 0..words.len() {
             let end = (i + span).min(words.len());
+            let run = &words[i..end];
             let toks = normalize_tokens(
-                &words[i..end]
-                    .iter()
+                &run.iter()
                     .map(|w| w.word.as_str())
                     .collect::<Vec<_>>()
                     .join(" "),
             );
             let s = token_match_ratio(&exp, &toks);
             if s > best.0 {
-                best = (s, f64::from(words[i].start_s));
+                let (mut outside, mut inside, mut first_outside) = (0, 0, None);
+                for w in run
+                    .iter()
+                    .filter(|w| normalize_tokens(&w.word).iter().any(|t| exp.contains(t)))
+                {
+                    let mid = f64::from(w.start_s + w.end_s) / 2.0;
+                    if mid >= lo && mid < hi {
+                        inside += 1;
+                    } else {
+                        outside += 1;
+                        first_outside.get_or_insert(f64::from(w.start_s));
+                    }
+                }
+                best = (s, first_outside.filter(|_| outside > inside));
             }
         }
-        if best.0 >= LINE_FOUND_ELSEWHERE && (best.1 < lo || best.1 >= hi) {
-            found_at_s = Some(best.1);
+        // Misplaced only when it is somewhere else, and better heard there.
+        if let Some(at) = best
+            .1
+            .filter(|_| best.0 >= LINE_FOUND_ELSEWHERE && best.0 > sim)
+        {
+            found_at_s = Some(at);
             DialogueVerdict::Misplaced
         } else if sim >= LINE_GARBLED {
             DialogueVerdict::Garbled
@@ -916,16 +1266,23 @@ call out wrong faces, hair, age, build or wardrobe versus the character referenc
 weak composition, generation artifacts (extra fingers, melted faces, warped objects, flicker) and any rendered text, subtitles or watermarks. \
 Do not praise. Do not invent problems you cannot see. Score every dimension 0-10 where 10 is perfect (for artifacts, 10 means none). \
 If the shot should show no particular person, score identity and wardrobe 10 unless an unexpected or inconsistent person appears. \
+Account for every person visible in the frames, one entry each in `people`. Decide who each person is by comparing their face, hair, age and build with the cast reference images and written descriptions, never from the shot description alone: \
+`who` is the cast member's name only when the person looks like that cast member; `extra` when the description calls for someone who is not in the cast (a passer-by, a crowd); `unknown` for anyone else, including someone standing where a cast member should be who does not look like them. \
+`matches_reference` is `yes` or `no` against that cast member's reference image, or `no_reference` when you have nothing to compare. A person who is only similar (same age and hair colour, different face) is `no`. \
 Answer with JSON only, matching the schema.";
 
 /// Strict JSON schema for the critic (objects closed, every property
-/// required).
-pub fn critic_schema() -> Value {
+/// required). `cast` is the film's whole cast: each person on screen must be
+/// named as one of them, as an extra or as unknown.
+pub fn critic_schema(cast: &[String]) -> Value {
     let score = |desc: &str| json!({"type": "integer", "description": desc});
+    let mut who: Vec<&str> = cast.iter().map(String::as_str).collect();
+    who.push(PERSON_EXTRA);
+    who.push(PERSON_UNKNOWN);
     json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["scores", "people_seen", "issues", "summary"],
+        "required": ["scores", "people", "issues", "summary"],
         "properties": {
             "scores": {
                 "type": "object",
@@ -940,9 +1297,19 @@ pub fn critic_schema() -> Value {
                     "artifacts": score("0-10: 10 = no generation artifacts")
                 }
             },
-            "people_seen": {
+            "people": {
                 "type": "array",
-                "items": {"type": "string", "description": "short description of each person on screen, named if recognizable"}
+                "description": "every person visible in the frames, one entry each",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["who", "description", "matches_reference"],
+                    "properties": {
+                        "who": {"type": "string", "enum": who},
+                        "description": {"type": "string", "description": "what this person looks like: apparent age, hair, build, clothing"},
+                        "matches_reference": {"type": "string", "enum": ["yes", "no", "no_reference"]}
+                    }
+                }
             },
             "issues": {
                 "type": "array",
@@ -969,6 +1336,9 @@ pub type CriticIssue = (IssueCategory, Severity, String);
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedCritique {
     pub scores: VisionScores,
+    /// People accounted for (empty for output in the older `people_seen`
+    /// shape, which named nobody).
+    pub people: Vec<PersonSeen>,
     pub people_seen: Vec<String>,
     pub issues: Vec<CriticIssue>,
     pub summary: String,
@@ -993,7 +1363,8 @@ fn parse_severity(raw: &str) -> Severity {
 
 /// Parses critic output, tolerating code fences and prose around the JSON
 /// object. `None` when no object with all six numeric scores is present.
-pub fn parse_critic_json(raw: &str) -> Option<ParsedCritique> {
+/// A `who` outside `cast` (and not an extra) counts as unknown.
+pub fn parse_critic_json(raw: &str, cast: &[String]) -> Option<ParsedCritique> {
     let start = raw.find('{')?;
     let end = raw.rfind('}')?;
     if end <= start {
@@ -1010,17 +1381,73 @@ pub fn parse_critic_json(raw: &str) -> Option<ParsedCritique> {
         composition: get("composition")?,
         artifacts: get("artifacts")?,
     };
-    let people_seen = v
-        .get("people_seen")
+    let people: Vec<PersonSeen> = v
+        .get("people")
         .and_then(Value::as_array)
         .map(|a| {
             a.iter()
-                .filter_map(Value::as_str)
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
+                .map(|p| {
+                    let raw_who = p.get("who").and_then(Value::as_str).unwrap_or("").trim();
+                    let who = cast
+                        .iter()
+                        .find(|c| c.trim().eq_ignore_ascii_case(raw_who))
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            if raw_who.eq_ignore_ascii_case(PERSON_EXTRA) {
+                                PERSON_EXTRA.to_string()
+                            } else {
+                                PERSON_UNKNOWN.to_string()
+                            }
+                        });
+                    let matches_reference = match p
+                        .get("matches_reference")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase()
+                        .as_str()
+                    {
+                        "yes" => RefMatch::Yes,
+                        "no" => RefMatch::No,
+                        _ => RefMatch::NoReference,
+                    };
+                    PersonSeen {
+                        who,
+                        description: p
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_string(),
+                        matches_reference,
+                    }
+                })
                 .collect()
         })
         .unwrap_or_default();
+    let people_seen: Vec<String> = if people.is_empty() {
+        v.get("people_seen")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        people
+            .iter()
+            .map(|p| {
+                if p.description.is_empty() {
+                    p.who.clone()
+                } else {
+                    format!("{}: {}", p.who, p.description)
+                }
+            })
+            .collect()
+    };
     let issues = v
         .get("issues")
         .and_then(Value::as_array)
@@ -1054,10 +1481,448 @@ pub fn parse_critic_json(raw: &str) -> Option<ParsedCritique> {
         .to_string();
     Some(ParsedCritique {
         scores,
+        people,
         people_seen,
         issues,
         summary,
     })
+}
+
+/// Identity can score no higher than this when the wrong person, or a person
+/// nobody asked for, is on screen.
+pub const WRONG_PERSON_IDENTITY_CAP: f32 = 4.0;
+/// Identity can score no higher than this when a character the shot calls
+/// for is not on screen.
+pub const MISSING_PERSON_IDENTITY_CAP: f32 = 6.0;
+
+/// A character a shot calls for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedPerson {
+    pub name: String,
+    /// They speak the shot's line on screen.
+    pub speaks: bool,
+}
+
+/// What the people on screen add up to against who the shot calls for.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PeopleAccount {
+    pub issues: Vec<CriticIssue>,
+    /// People on screen the shot does not call for.
+    pub unexpected: u32,
+    /// Upper bound on the identity score, when someone is wrong or missing.
+    pub identity_cap: Option<f32>,
+}
+
+/// Checks the critic's list of people against who the shot calls for.
+///
+/// The critic used to hand back one identity number, and scored a different
+/// woman 9.8 as the lead. Here every person must be someone: an unknown
+/// person, a cast member who does not match their reference and a cast
+/// member the shot did not ask for are each named as an issue, and identity
+/// is capped whatever number the critic gave.
+pub fn account_for_people(expected: &[ExpectedPerson], people: &[PersonSeen]) -> PeopleAccount {
+    let mut acct = PeopleAccount::default();
+    let cap = |acct: &mut PeopleAccount, to: f32| {
+        acct.identity_cap = Some(acct.identity_cap.map_or(to, |c: f32| c.min(to)));
+    };
+    let seen = |name: &str| people.iter().any(|p| p.who.eq_ignore_ascii_case(name));
+    let missing: Vec<&ExpectedPerson> = expected.iter().filter(|e| !seen(&e.name)).collect();
+    let missing_names = missing
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let unknown: Vec<&PersonSeen> = people.iter().filter(|p| p.who == PERSON_UNKNOWN).collect();
+    let looks = |p: &PersonSeen| {
+        if p.description.is_empty() {
+            String::new()
+        } else {
+            format!(": {}", p.description)
+        }
+    };
+
+    for p in &unknown {
+        acct.unexpected += 1;
+        let detail = if missing.is_empty() {
+            format!("a person nobody called for is on screen{}", looks(p))
+        } else {
+            format!(
+                "an unrecognised person is on screen where {missing_names} should be{}",
+                looks(p)
+            )
+        };
+        acct.issues
+            .push((IssueCategory::Identity, Severity::High, detail));
+        cap(&mut acct, WRONG_PERSON_IDENTITY_CAP);
+    }
+    for p in people {
+        if p.who == PERSON_UNKNOWN || p.who == PERSON_EXTRA {
+            continue;
+        }
+        let called_for = expected.iter().any(|e| e.name.eq_ignore_ascii_case(&p.who));
+        if !called_for {
+            acct.unexpected += 1;
+            acct.issues.push((
+                IssueCategory::Identity,
+                Severity::Medium,
+                format!(
+                    "{} is on screen but this shot does not call for them",
+                    p.who
+                ),
+            ));
+        } else if p.matches_reference == RefMatch::No {
+            acct.issues.push((
+                IssueCategory::Identity,
+                Severity::High,
+                format!("{} does not match their reference{}", p.who, looks(p)),
+            ));
+            cap(&mut acct, WRONG_PERSON_IDENTITY_CAP);
+        }
+    }
+    // Someone unrecognised standing in for a missing character is already
+    // reported above; otherwise the character is simply absent.
+    if unknown.is_empty() {
+        for e in &missing {
+            acct.issues.push((
+                IssueCategory::Adherence,
+                if e.speaks {
+                    Severity::High
+                } else {
+                    Severity::Medium
+                },
+                if e.speaks {
+                    format!("{} speaks in this shot but is not on screen", e.name)
+                } else {
+                    format!("{} should be on screen and is not", e.name)
+                },
+            ));
+            cap(&mut acct, MISSING_PERSON_IDENTITY_CAP);
+        }
+    }
+    acct
+}
+
+/// A film-level or per-shot finding from a deterministic check:
+/// shot number (`None` = the film), severity, detail, likely cause.
+pub type Finding = (Option<u32>, Severity, String, Option<String>);
+
+/// One spoken line and the voice that spoke it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpokenLine {
+    pub shot_number: u32,
+    pub speaker: String,
+    /// What spoke: a voice (`"model/voice id"`), or `None` when it cannot
+    /// be told.
+    pub voice: Option<String>,
+    /// The video model spoke the line in-picture, in a voice of its own.
+    pub by_video_model: bool,
+}
+
+/// Checks that each character keeps one voice and no two share one.
+///
+/// Nothing here listens to the audio: it reads which voice each line was
+/// generated with, which is exact and free. Returns the findings and a 0-10
+/// score (the share of lines with nothing wrong); `None` when no line's
+/// voice is known.
+pub fn check_voices(lines: &[SpokenLine]) -> (Vec<Finding>, Option<f32>) {
+    let mut findings: Vec<Finding> = Vec::new();
+    let mut faulty: Vec<u32> = Vec::new();
+    let known: Vec<&SpokenLine> = lines
+        .iter()
+        .filter(|l| l.voice.is_some() || l.by_video_model)
+        .collect();
+    if known.is_empty() {
+        return (findings, None);
+    }
+    let shots_of = |ls: &[&SpokenLine]| {
+        ls.iter()
+            .map(|l| l.shot_number.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    // Speakers in order of first line.
+    let mut speakers: Vec<&str> = Vec::new();
+    for l in &known {
+        if !speakers.iter().any(|s| s.eq_ignore_ascii_case(&l.speaker)) {
+            speakers.push(&l.speaker);
+        }
+    }
+    // The voice each speaker mostly has (ties go to the earliest).
+    let mut main_voice: Vec<(&str, &str)> = Vec::new();
+    for sp in &speakers {
+        let mine: Vec<&SpokenLine> = known
+            .iter()
+            .copied()
+            .filter(|l| l.speaker.eq_ignore_ascii_case(sp))
+            .collect();
+        let by_model: Vec<&SpokenLine> =
+            mine.iter().copied().filter(|l| l.by_video_model).collect();
+        if !by_model.is_empty() {
+            findings.push((
+                None,
+                Severity::Medium,
+                format!(
+                    "{sp} is voiced by the video model in shot{} {}, not by a cast voice",
+                    if by_model.len() == 1 { "" } else { "s" },
+                    shots_of(&by_model)
+                ),
+                Some(
+                    "the shot is set to joint sync; the video model picks its own voice each take"
+                        .into(),
+                ),
+            ));
+            faulty.extend(by_model.iter().map(|l| l.shot_number));
+        }
+        let mut voices: Vec<(&str, Vec<&SpokenLine>)> = Vec::new();
+        for l in mine.iter().copied().filter(|l| !l.by_video_model) {
+            let v = l.voice.as_deref().unwrap_or_default();
+            match voices.iter_mut().find(|(k, _)| *k == v) {
+                Some((_, ls)) => ls.push(l),
+                None => voices.push((v, vec![l])),
+            }
+        }
+        let Some(top) = voices.iter().map(|(_, ls)| ls.len()).max() else {
+            continue;
+        };
+        let main = voices
+            .iter()
+            .find(|(_, ls)| ls.len() == top)
+            .map(|(v, _)| *v)
+            .unwrap_or_default();
+        main_voice.push((sp, main));
+        if voices.len() > 1 {
+            findings.push((
+                None,
+                Severity::High,
+                format!(
+                    "{sp} speaks in {} different voices: {}",
+                    voices.len(),
+                    voices
+                        .iter()
+                        .map(|(v, ls)| format!("{v} in shot{} {}", if ls.len() == 1 { "" } else { "s" }, shots_of(ls)))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ),
+                Some("lines were generated on different speech models or before the voice was cast: regenerate the odd ones".into()),
+            ));
+            for (v, ls) in &voices {
+                if *v != main {
+                    faulty.extend(ls.iter().map(|l| l.shot_number));
+                }
+            }
+        }
+    }
+    // Two characters, one voice.
+    for (i, (a, va)) in main_voice.iter().enumerate() {
+        let sharers: Vec<&str> = main_voice[i + 1..]
+            .iter()
+            .filter(|(_, vb)| vb == va)
+            .map(|(b, _)| *b)
+            .collect();
+        let first = !main_voice[..i].iter().any(|(_, v)| v == va);
+        if sharers.is_empty() || !first {
+            continue;
+        }
+        findings.push((
+            None,
+            Severity::High,
+            format!("{a} and {} share one voice ({va})", sharers.join(", ")),
+            Some("cast a different voice for each character".into()),
+        ));
+        // The first speaker keeps the voice; the others' lines are wrong.
+        for l in &known {
+            if !l.by_video_model
+                && l.voice.as_deref() == Some(*va)
+                && sharers.iter().any(|b| b.eq_ignore_ascii_case(&l.speaker))
+            {
+                faulty.push(l.shot_number);
+            }
+        }
+    }
+    faulty.sort_unstable();
+    faulty.dedup();
+    let score = 10.0 * (known.len().saturating_sub(faulty.len()) as f32) / (known.len() as f32);
+    (findings, Some(score.clamp(0.0, 10.0)))
+}
+
+/// What the pacing check needs to know about one shot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PacingInput {
+    pub shot_number: u32,
+    pub duration_ms: u32,
+    /// Last frame held because the take ended before the line.
+    pub held_ms: u32,
+    /// Length of the separately voiced line, when there is one.
+    pub speech_ms: Option<u32>,
+    pub speech_lead_ms: u32,
+    /// Words in the shot's line (0 = no line).
+    pub words: u32,
+}
+
+/// Slowest and fastest a line can be said and still sound spoken.
+pub const MIN_WORDS_PER_S: f32 = 1.2;
+pub const MAX_WORDS_PER_S: f32 = 4.5;
+/// Silence after a line beyond which the shot drags.
+pub const DEAD_AIR_MS: u32 = 1500;
+/// A shot shorter than this cannot be read.
+pub const FLASH_SHOT_MS: u32 = 700;
+
+/// Checks the rhythm of the cut from the edit's own numbers.
+///
+/// Per shot: a frame held because the take ran out, silence left after a
+/// line, a line said implausibly fast or slow, a shot too short to read.
+/// Over the film: every line shot running the same length. Returns findings
+/// and a 0-10 score: each shot loses a share by its worst finding (High 1,
+/// Medium 0.6, Low 0.3).
+pub fn check_pacing(shots: &[PacingInput]) -> (Vec<Finding>, Option<f32>) {
+    if shots.is_empty() {
+        return (Vec::new(), None);
+    }
+    let mut findings: Vec<Finding> = Vec::new();
+    let mut lost = 0.0f32;
+    for s in shots {
+        let mut worst: Option<Severity> = None;
+        let mut note = |sev: Severity, detail: String, cause: &str| {
+            findings.push((Some(s.shot_number), sev, detail, Some(cause.to_string())));
+            worst = Some(worst.map_or(sev, |w| w.max(sev)));
+        };
+        if s.held_ms > 0 {
+            note(
+                if s.held_ms >= 500 {
+                    Severity::High
+                } else {
+                    Severity::Medium
+                },
+                format!(
+                    "the last frame holds for {:.1}s: the take ends before the line does",
+                    f64::from(s.held_ms) / 1000.0
+                ),
+                "shoot a longer take, or shorten the line",
+            );
+        }
+        if let Some(speech) = s.speech_ms {
+            let after = s.duration_ms.saturating_sub(s.speech_lead_ms + speech);
+            if after > DEAD_AIR_MS {
+                note(
+                    Severity::Low,
+                    format!(
+                        "{:.1}s of nothing after the line",
+                        f64::from(after) / 1000.0
+                    ),
+                    "trim the take to the line",
+                );
+            }
+            if s.words >= 3 && speech > 0 {
+                let rate = s.words as f32 / (speech as f32 / 1000.0);
+                if rate > MAX_WORDS_PER_S {
+                    note(
+                        Severity::Medium,
+                        format!("the line is rushed: {rate:.1} words a second"),
+                        "the speech model cut the line short or sped it up: regenerate it",
+                    );
+                } else if rate < MIN_WORDS_PER_S {
+                    note(
+                        Severity::Low,
+                        format!("the line drags: {rate:.1} words a second"),
+                        "the speech take has long pauses or trailing silence",
+                    );
+                }
+            }
+        } else if s.duration_ms < FLASH_SHOT_MS {
+            note(
+                Severity::Low,
+                format!(
+                    "the shot lasts {:.1}s, too short to read",
+                    f64::from(s.duration_ms) / 1000.0
+                ),
+                "lengthen the shot or drop it",
+            );
+        }
+        lost += match worst {
+            Some(Severity::High) => 1.0,
+            Some(Severity::Medium) => 0.6,
+            Some(Severity::Low) => 0.3,
+            None => 0.0,
+        };
+    }
+    // A cut whose line shots all run the same length ticks like a clock.
+    let lines: Vec<f32> = shots
+        .iter()
+        .filter(|s| s.words > 0)
+        .map(|s| s.duration_ms as f32)
+        .collect();
+    if lines.len() >= 5 {
+        let mean = lines.iter().sum::<f32>() / lines.len() as f32;
+        let var = lines.iter().map(|d| (d - mean).powi(2)).sum::<f32>() / lines.len() as f32;
+        if mean > 0.0 && var.sqrt() / mean < 0.08 {
+            findings.push((
+                None,
+                Severity::Low,
+                format!(
+                    "all {} line shots run about {:.1}s: the cut has one rhythm",
+                    lines.len(),
+                    mean / 1000.0
+                ),
+                Some("shot length is not following the lines as spoken".into()),
+            ));
+            lost += 0.3 * lines.len() as f32;
+        }
+    }
+    let score = 10.0 * (1.0 - lost / shots.len() as f32);
+    (findings, Some(score.clamp(0.0, 10.0)))
+}
+
+/// Most appearance comparisons one review will pay for.
+pub const MAX_IDENTITY_COMPARISONS: usize = 60;
+/// The cross-shot judge's three answers.
+const IDENTITY_SAME: &str = "same person";
+const IDENTITY_DIFFERENT: &str = "different person";
+const IDENTITY_UNSEEN: &str = "cannot tell";
+const IDENTITY_ANSWERS: [&str; 3] = [IDENTITY_SAME, IDENTITY_DIFFERENT, IDENTITY_UNSEEN];
+
+/// 0-10: the share of checked shots in which the character matches.
+pub fn consistency_score(checked: usize, outliers: usize) -> f32 {
+    if checked == 0 {
+        return 10.0;
+    }
+    10.0 * (checked.saturating_sub(outliers) as f32) / (checked as f32)
+}
+
+/// Characters a shot calls for (those it names plus those linked to it) and
+/// the locations linked to it, by name.
+fn shot_calls_for(
+    shot: &Shot,
+    named: &[&LibraryElement],
+    element_by_id: &HashMap<&str, &LibraryElement>,
+) -> (Vec<String>, Vec<String>) {
+    let mut should: Vec<String> = named.iter().map(|e| e.name.clone()).collect();
+    let mut location: Vec<String> = Vec::new();
+    for id in &shot.linked_element_ids {
+        if let Some(e) = element_by_id.get(id.as_str()) {
+            match e.kind {
+                ElementKind::Character | ElementKind::Creature => {
+                    if !should.contains(&e.name) {
+                        should.push(e.name.clone());
+                    }
+                }
+                ElementKind::Location => location.push(e.name.clone()),
+                _ => {}
+            }
+        }
+    }
+    (should, location)
+}
+
+/// A character's first reference image.
+fn face_ref(e: &LibraryElement) -> Option<LabeledRef> {
+    e.assets
+        .iter()
+        .find(|a| a.asset.kind == MediaKind::Image)
+        .map(|a| LabeledRef {
+            asset_id: a.asset.id.clone(),
+            role: RefRole::Character,
+            label: e.name.clone(),
+        })
 }
 
 /// Whole-word, case-insensitive mention of `name` in `hay_lower`.
@@ -1086,8 +1951,13 @@ fn mentions(hay_lower: &str, name: &str) -> bool {
     false
 }
 
-/// Characters a shot calls for, from its description and on-screen speaker.
+/// Characters (and creatures) a shot calls for. Once the scene plan has
+/// decided who is on screen, the characters are those it linked: the action
+/// text a shot carries describes the whole beat, and names people the camera
+/// is not on. Until then, whoever the description and the on-screen speaker
+/// name.
 fn named_characters<'a>(shot: &Shot, characters: &'a [LibraryElement]) -> Vec<&'a LibraryElement> {
+    let planned = shot.plan_source == "scene_plan";
     let mut hay = format!("{} {}", shot.title, shot.description);
     if !shot.dialogue_speaker.trim().is_empty() && !is_off_screen_speaker(&shot.dialogue_speaker) {
         hay.push(' ');
@@ -1096,7 +1966,15 @@ fn named_characters<'a>(shot: &Shot, characters: &'a [LibraryElement]) -> Vec<&'
     let hay = hay.to_lowercase();
     characters
         .iter()
-        .filter(|c| mentions(&hay, &c.name))
+        .filter(|c| {
+            // The plan places characters only; anything else it had no say
+            // over (a creature) is still read out of the text.
+            if planned && c.kind == ElementKind::Character {
+                shot.linked_element_ids.contains(&c.id)
+            } else {
+                mentions(&hay, &c.name)
+            }
+        })
         .collect()
 }
 
@@ -1435,21 +2313,28 @@ fn path_str(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
-/// Transcription models in preference order (Whisper first). Providers with
-/// an open account alert go last: transcription is interchangeable, so a
-/// provider that's out of credits shouldn't block the review.
-fn rank_transcribers(models: &[ModelSpec], alerted: &[String]) -> Vec<ModelSpec> {
-    let mut usable: Vec<&ModelSpec> = models
-        .iter()
-        .filter(|m| m.has(Capability::Transcribe) && m.lifecycle.is_callable())
+/// Transcription models in preference order: the one routed for the task
+/// (`(provider, model)`), then the studio's default order
+/// ([`ai::ranked_for`]). Providers with an open account alert go last:
+/// transcription is interchangeable, so a provider that's out of credits
+/// shouldn't block the review.
+fn rank_transcribers(
+    models: &[ModelSpec],
+    alerted: &[String],
+    routed: Option<(&str, &str)>,
+) -> Vec<ModelSpec> {
+    // A stable sort keeps the default order within each group.
+    let mut usable: Vec<ModelSpec> = ai::ranked_for(models, ProductionTask::Transcribe)
+        .into_iter()
+        .map(|(m, _)| m)
         .collect();
     usable.sort_by_key(|m| {
         (
             alerted.contains(&m.provider_id),
-            !(m.provider_id == "openai" && m.model_id == "whisper-1"),
+            routed != Some((m.provider_id.as_str(), m.model_id.as_str())),
         )
     });
-    usable.into_iter().cloned().collect()
+    usable
 }
 
 fn usd_cents(usd: f64) -> u32 {
@@ -1542,7 +2427,12 @@ impl StudioStore {
             .shots
             .iter()
             .zip(&selected_video)
-            .map(|(s, t)| planned_shot_input(s, *t))
+            .map(|(s, t)| {
+                let speech = takes
+                    .iter()
+                    .find(|t| t.shot_id == s.id && t.modality == "speech" && t.is_selected);
+                planned_shot_input(s, *t, speech)
+            })
             .collect();
         let durations: Vec<u32> = planned.iter().map(|p| p.0).collect();
         let (windows, fade_ms, expected_ms) =
@@ -1594,13 +2484,26 @@ impl StudioStore {
 
         // Library context for likely causes and the critic prompt.
         let elements = self.list_library_elements(Some(&project_id), true, None)?;
+        // Whoever can be on screen as themselves: characters and creatures.
         let characters: Vec<LibraryElement> = elements
             .iter()
-            .filter(|e| e.kind == ElementKind::Character)
+            .filter(|e| matches!(e.kind, ElementKind::Character | ElementKind::Creature))
             .cloned()
             .collect();
         let element_by_id: HashMap<&str, &LibraryElement> =
             elements.iter().map(|e| (e.id.as_str(), e)).collect();
+        // This film's cast: every character a shot links or names. The
+        // critic is shown all of them for every shot, so it can tell a cast
+        // member in the wrong shot from a stranger.
+        let film_cast: Vec<&LibraryElement> = characters
+            .iter()
+            .filter(|c| {
+                detail.shots.iter().any(|s| {
+                    s.linked_element_ids.contains(&c.id)
+                        || named_characters(s, std::slice::from_ref(*c)).len() == 1
+                })
+            })
+            .collect();
 
         // Segment attribution.
         let mut work: Vec<ShotWork> = (0..windows.len())
@@ -1748,6 +2651,7 @@ impl StudioStore {
                                 &media.frames[i],
                                 max_images,
                                 &element_by_id,
+                                &film_cast,
                                 opts.confirm_paid,
                             )
                             .await
@@ -1778,11 +2682,14 @@ impl StudioStore {
                                         }
                                         vision[i] = Some(critique);
                                     }
-                                    Err(msg) => issues.push(ReviewIssue {
+                                    // A shot nobody looked at is not a
+                                    // footnote: its scores say nothing
+                                    // about its pictures.
+                                    Err(why) => issues.push(ReviewIssue {
                                         shot_number: Some(shot.shot_number),
                                         category: IssueCategory::Pipeline,
-                                        severity: Severity::Low,
-                                        detail: msg,
+                                        severity: Severity::High,
+                                        detail: format!("The pictures were not judged: {why}"),
                                         likely_cause: None,
                                         source: IssueSource::Pipeline,
                                     }),
@@ -1804,25 +2711,139 @@ impl StudioStore {
             }
         }
 
+        // 4b. Cross-shot identity: the same face in every shot.
+        let mut cast_consistency: Vec<CharacterConsistency> = Vec::new();
+        if opts.vision {
+            let calls_for: Vec<Vec<String>> = detail
+                .shots
+                .iter()
+                .map(|s| shot_calls_for(s, &named_characters(s, &characters), &element_by_id).0)
+                .collect();
+            match self
+                .cross_shot_identity(
+                    secrets,
+                    &project_id,
+                    &film_cast,
+                    &detail.shots,
+                    &calls_for,
+                    &media.frames,
+                    opts.confirm_paid,
+                    &mut cost,
+                    &mut notes,
+                )
+                .await
+            {
+                Ok(found) => cast_consistency = found,
+                Err(e) => notes.push(format!("cross-shot identity check unavailable: {e}")),
+            }
+            for c in &cast_consistency {
+                for o in &c.outliers {
+                    let Some(i) = detail
+                        .shots
+                        .iter()
+                        .position(|s| s.shot_number == o.shot_number)
+                    else {
+                        continue;
+                    };
+                    // The shot's own identity score cannot stand.
+                    if let Some(v) = vision[i].as_mut() {
+                        v.scores.identity = v.scores.identity.min(WRONG_PERSON_IDENTITY_CAP);
+                        v.composite = vision_composite(&v.scores);
+                    }
+                    let shot = &detail.shots[i];
+                    let facts = ShotFacts {
+                        shot,
+                        source: planned[i].1,
+                        named: named_characters(shot, &characters),
+                        linked_locations: linked_locations(shot, &element_by_id),
+                        refs_dropped: false,
+                    };
+                    issues.push(ReviewIssue {
+                        shot_number: Some(o.shot_number),
+                        category: IssueCategory::Identity,
+                        severity: Severity::High,
+                        detail: format!(
+                            "{} does not look like the same person as in {}: {}",
+                            c.character,
+                            if c.compared_with == "reference" {
+                                "their reference".to_string()
+                            } else {
+                                c.compared_with.clone()
+                            },
+                            o.reason
+                        ),
+                        likely_cause: likely_cause(IssueCategory::Identity, &facts)
+                            .or_else(|| Some("the face drifted between shots".into())),
+                        source: IssueSource::Vision,
+                    });
+                }
+            }
+        }
+
         // 5. Dialogue check.
         let mut transcript: Option<TranscriptInfo> = None;
         let mut words: Vec<TranscriptWord> = Vec::new();
-        if let Some(audio) = &media.audio {
+        // Only the shots with a line are listened to; a film with none is
+        // not transcribed at all.
+        let lines: Vec<(f64, f64, &str)> = detail
+            .shots
+            .iter()
+            .zip(&windows)
+            .map(|(shot, w)| {
+                (
+                    ms_to_secs(w.start_ms),
+                    ms_to_secs(w.end_ms),
+                    shot.dialogue_line.as_str(),
+                )
+            })
+            .collect();
+        let stretches = line_stretches(&lines, duration_s);
+        // The shots whose lines were listened for. A line nobody listened
+        // for is not reported as not heard.
+        let mut listened: Vec<usize> = Vec::new();
+        if let Some(audio) = media.audio.as_ref().filter(|_| !stretches.is_empty()) {
             match audio {
                 Err(e) => notes.push(format!("transcription unavailable: {e}")),
                 Ok(wav) => match self
-                    .transcribe_master(secrets, wav, duration_s, opts.confirm_paid)
+                    .transcribe_master(
+                        secrets,
+                        &project_id,
+                        video_id,
+                        wav,
+                        duration_s,
+                        &stretches,
+                        opts.confirm_paid,
+                    )
                     .await
                 {
                     Err(e) => notes.push(format!("transcription unavailable: {e}")),
-                    Ok((info, w, cents, unknown)) => {
-                        cost.transcription_cents = cents;
-                        cost.cents += cents;
-                        cost.unknown |= unknown;
-                        words = w;
-                        transcript = Some(info);
+                    Ok(heard) => {
+                        cost.transcription_cents = heard.cents;
+                        cost.cents += heard.cents;
+                        cost.unknown |= heard.cost_unknown;
+                        notes.extend(heard.note);
+                        words = heard.words;
+                        listened = heard.shots;
+                        transcript = Some(heard.info);
                     }
                 },
+            }
+        }
+        if media.audio.is_some() {
+            let past_the_end: Vec<String> = detail
+                .shots
+                .iter()
+                .enumerate()
+                .filter(|(i, shot)| {
+                    !shot.dialogue_line.trim().is_empty() && !stretches.iter().any(|s| s.shot == *i)
+                })
+                .map(|(_, shot)| shot.shot_number.to_string())
+                .collect();
+            if !past_the_end.is_empty() {
+                notes.push(format!(
+                    "the film ends before shot {}: its line was not listened for",
+                    past_the_end.join(", ")
+                ));
             }
         }
 
@@ -1941,7 +2962,7 @@ impl StudioStore {
             if has_dialogue {
                 let speaker = clean_speaker(&shot.dialogue_speaker);
                 let audio_source = dialogue_audio_source(shot, &takes, selected_video[i]);
-                if let Some(t) = &transcript {
+                if let Some(t) = transcript.as_ref().filter(|_| listened.contains(&i)) {
                     let check = check_dialogue_line(
                         &speaker,
                         &shot.dialogue_line,
@@ -2061,6 +3082,60 @@ impl StudioStore {
             });
         }
 
+        // 6b. Voice and pacing, from the edit's own records.
+        let mut spoken: Vec<SpokenLine> = Vec::new();
+        let mut pacing_in: Vec<PacingInput> = Vec::with_capacity(detail.shots.len());
+        for (i, shot) in detail.shots.iter().enumerate() {
+            let video = selected_video[i];
+            let speech = takes
+                .iter()
+                .find(|t| t.shot_id == shot.id && t.modality == "speech" && t.is_selected);
+            let timing = crate::assembly::shot_timing(shot, video, speech);
+            let has_line = !shot.dialogue_line.trim().is_empty();
+            let by_video_model = has_line
+                && video
+                    .is_some_and(|v| v.has_audio && v.use_take_audio && v.audio_role == "dialogue");
+            let speech = speech.filter(|_| has_line && !by_video_model);
+            pacing_in.push(PacingInput {
+                shot_number: shot.shot_number,
+                duration_ms: timing.duration_ms,
+                held_ms: timing.held_ms,
+                speech_ms: speech.map(|t| t.duration_ms),
+                speech_lead_ms: timing.speech_lead_ms,
+                words: shot.dialogue_line.split_whitespace().count() as u32,
+            });
+            if has_line && (by_video_model || speech.is_some()) {
+                let speaker = clean_speaker(&shot.dialogue_speaker);
+                let voice = match speech {
+                    Some(t) => self.spoken_voice(&project_id, &speaker, t)?,
+                    None => None,
+                };
+                spoken.push(SpokenLine {
+                    shot_number: shot.shot_number,
+                    speaker,
+                    voice,
+                    by_video_model,
+                });
+            }
+        }
+        let (voice_findings, voice_score) = check_voices(&spoken);
+        let (pacing_findings, pacing_score) = check_pacing(&pacing_in);
+        for (category, source, found) in [
+            (IssueCategory::Voice, IssueSource::Pipeline, voice_findings),
+            (IssueCategory::Pacing, IssueSource::Metrics, pacing_findings),
+        ] {
+            for (shot_number, severity, detail, likely_cause) in found {
+                issues.push(ReviewIssue {
+                    shot_number,
+                    category,
+                    severity,
+                    detail,
+                    likely_cause,
+                    source,
+                });
+            }
+        }
+
         // Order issues and count them per shot.
         issues.sort_by(|a, b| {
             b.severity
@@ -2081,14 +3156,48 @@ impl StudioStore {
                 .enumerate()
                 .filter_map(|(i, s)| s.vision.as_ref().filter(|v| !v.placeholder).map(|v| (i, v)))
         };
+        let cross_shot_identity = weighted_mean(
+            cast_consistency
+                .iter()
+                .map(|c| (c.score, c.shots_checked.len() as u64)),
+        );
+        let shots_mean = film_score(
+            &shots_out
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (s.score, dur(i)))
+                .collect::<Vec<_>>(),
+        );
+        // A stranger standing in for a character is never compared with
+        // that character across shots (the shot does not link them), so
+        // strangers count against how the film holds together directly.
+        let expected_cast = expected_cast_score(
+            critiqued().count(),
+            critiqued().filter(|(_, v)| v.unexpected_people > 0).count(),
+        );
+        let (overall, continuity) = overall_score(
+            shots_mean,
+            [
+                cross_shot_identity,
+                voice_score,
+                pacing_score,
+                expected_cast,
+            ],
+        );
         let scores = FilmScores {
-            overall: film_score(
-                &shots_out
-                    .iter()
-                    .enumerate()
-                    .map(|(i, s)| (s.score, dur(i)))
-                    .collect::<Vec<_>>(),
-            ),
+            overall,
+            cross_shot_identity,
+            voice: voice_score,
+            pacing: pacing_score,
+            continuity,
+            expected_cast,
+            shots_not_judged: opts
+                .vision
+                .then(|| (shots_out.len() - critiqued().count()) as u32),
+            unexpected_people: critiqued()
+                .next()
+                .is_some()
+                .then(|| critiqued().map(|(_, v)| v.unexpected_people).sum()),
             identity: weighted_mean(critiqued().map(|(i, v)| (v.scores.identity, dur(i)))),
             wardrobe: weighted_mean(critiqued().map(|(i, v)| (v.scores.wardrobe, dur(i)))),
             location: weighted_mean(critiqued().map(|(i, v)| (v.scores.location, dur(i)))),
@@ -2121,6 +3230,7 @@ impl StudioStore {
             out_dir: out_dir.as_deref().map(path_str),
             film_grid: media.grid.as_deref().map(path_str),
             reviewed_at_ms: unix_millis().to_string(),
+            cast_consistency,
         };
 
         // 7. Report files.
@@ -2270,6 +3380,242 @@ impl StudioStore {
         }
     }
 
+    /// The voice that spoke a speech take, as `"model/voice id"`. `None`
+    /// when it cannot be told (no job on record, or the offline demo, whose
+    /// placeholder tone is nobody's voice).
+    fn spoken_voice(
+        &self,
+        project_id: &str,
+        speaker: &str,
+        take: &Take,
+    ) -> Result<Option<String>, CoreError> {
+        let Some(job) = take.job_id.as_deref().and_then(|id| self.get_job(id).ok()) else {
+            return Ok(None);
+        };
+        if job.provider_id == "demo" {
+            return Ok(None);
+        }
+        let spec = self
+            .provider_models(&job.provider_id)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|m| m.model_id == job.model_id);
+        let model_default = || {
+            spec.as_ref()
+                .and_then(|m| m.constraints.voices.first())
+                .map_or_else(|| "default".to_string(), |v| v.id.clone())
+        };
+        let voice = match self.job_speech_voices(&job.id)? {
+            Some(asked) => asked
+                .into_iter()
+                .next()
+                .flatten()
+                .unwrap_or_else(model_default),
+            // A take from before jobs recorded their voice. Adapters then
+            // spoke the cast voice when the model had it and otherwise fell
+            // back, without a word, to the model's first voice.
+            None => {
+                let cast = self
+                    .cast_voice_for(project_id, speaker, Some((&job.provider_id, &job.model_id)))?
+                    .voice_id;
+                match (cast, &spec) {
+                    (Some(id), Some(m))
+                        if m.constraints.voices.is_empty() || m.offers_voice(&id) =>
+                    {
+                        id
+                    }
+                    (Some(id), None) => id,
+                    _ => model_default(),
+                }
+            }
+        };
+        Ok(Some(format!("{}/{voice}", job.model_id)))
+    }
+
+    /// Checks that each character looks like the same person in every shot
+    /// that calls for them.
+    ///
+    /// The per-shot critic judges one shot at a time, so a face that drifts
+    /// a little each shot passes every time. Here each appearance is put
+    /// beside the character's reference (or their first appearance when
+    /// there is none) and a judge answers one question: same person,
+    /// different person, or cannot tell. "Different" names the shot and what
+    /// differs; "cannot tell" (back to camera, too small) blames nobody.
+    ///
+    /// Every answer is paid for, so whatever stops the pass early (a failed
+    /// call, the comparison limit) the verdicts already in hand are kept.
+    #[allow(clippy::too_many_arguments)]
+    async fn cross_shot_identity(
+        &self,
+        secrets: &SecretStore,
+        project_id: &str,
+        film_cast: &[&LibraryElement],
+        shots: &[Shot],
+        calls_for: &[Vec<String>],
+        frames: &[Vec<(f64, PathBuf)>],
+        confirm_paid: bool,
+        cost: &mut ReviewCost,
+        notes: &mut Vec<String>,
+    ) -> Result<Vec<CharacterConsistency>, CoreError> {
+        let mut out = Vec::new();
+        let mut asked = 0usize;
+        let mut stopped: Option<String> = None;
+        // Only the offline demo is answering: it cannot see, so there is
+        // nothing to report and nothing more to ask.
+        let mut demo_only = false;
+        // One imported frame per shot, however many characters it is asked about.
+        let mut imported: HashMap<u32, String> = HashMap::new();
+        let mut frame_ref = |shot_number: u32, path: &Path| -> Result<LabeledRef, CoreError> {
+            let asset_id = match imported.get(&shot_number) {
+                Some(id) => id.clone(),
+                None => {
+                    let asset = self.import_media_file_as(
+                        path,
+                        &format!("review-shot{shot_number:03}-face.jpg"),
+                        Some(project_id),
+                        "review_frame",
+                        &json!({"kind": "review_frame", "shot_number": shot_number}).to_string(),
+                    )?;
+                    imported.insert(shot_number, asset.id.clone());
+                    asset.id
+                }
+            };
+            Ok(LabeledRef {
+                asset_id,
+                role: RefRole::Object,
+                label: format!("frame from shot {shot_number}"),
+            })
+        };
+        for who in film_cast {
+            if stopped.is_some() || demo_only {
+                break;
+            }
+            // One frame per shot that calls for them: the middle of the shot.
+            let mut appearances: Vec<(u32, &Path)> = shots
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| {
+                    calls_for[*i]
+                        .iter()
+                        .any(|n| n.eq_ignore_ascii_case(&who.name))
+                        && !frames[*i].is_empty()
+                })
+                .map(|(i, s)| (s.shot_number, frames[i][frames[i].len() / 2].1.as_path()))
+                .collect();
+            if appearances.len() < 2 {
+                continue;
+            }
+            if asked >= MAX_IDENTITY_COMPARISONS {
+                stopped = Some(format!("after {MAX_IDENTITY_COMPARISONS} comparisons"));
+                break;
+            }
+            let (anchor, compared_with, anchor_words) = match face_ref(who) {
+                Some(r) => (
+                    r,
+                    "reference".to_string(),
+                    format!("the reference image of {}", who.name),
+                ),
+                None => {
+                    let (n, path) = appearances.remove(0);
+                    (
+                        LabeledRef {
+                            role: RefRole::Character,
+                            label: who.name.clone(),
+                            ..frame_ref(n, path)?
+                        },
+                        format!("shot {n}"),
+                        format!("{} as first seen, in shot {n}", who.name),
+                    )
+                }
+            };
+            let written = if who.description.trim().is_empty() {
+                who.prompt_notes.trim()
+            } else {
+                who.description.trim()
+            };
+            let mut entry = CharacterConsistency {
+                character: who.name.clone(),
+                compared_with,
+                shots_checked: Vec::new(),
+                not_judged: Vec::new(),
+                outliers: Vec::new(),
+                score: 10.0,
+            };
+            for (n, path) in appearances {
+                if asked >= MAX_IDENTITY_COMPARISONS {
+                    stopped = Some(format!("after {MAX_IDENTITY_COMPARISONS} comparisons"));
+                    break;
+                }
+                asked += 1;
+                let name = &who.name;
+                let request = DecideRequest {
+                    project_id: Some(project_id.to_string()),
+                    context: if written.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{name} as written: {written}")
+                    },
+                    images: vec![anchor.clone(), frame_ref(n, path)?],
+                    target_kind: "review_identity".into(),
+                    target_id: Some(who.id.clone()),
+                    confirm_paid,
+                    ..DecideRequest::among(
+                        format!(
+                            "Image 1 is {anchor_words}. Image 2 is a frame from shot {n}, which should show {name}. \
+                             Is {name} in image 2 the same person as in image 1? Judge face shape, apparent age, \
+                             hair colour and style, and build. Ignore pose, expression, lighting and clothing. \
+                             Answer \"{IDENTITY_UNSEEN}\" when image 2 does not show them well enough to judge: \
+                             nobody in frame, back to the camera, too small or too dark. \
+                             If you answer \"{IDENTITY_DIFFERENT}\", the reason says what differs."
+                        ),
+                        IDENTITY_ANSWERS,
+                    )
+                };
+                let decision = match self.decide(secrets, request).await {
+                    Ok(d) => d,
+                    Err(e) => {
+                        stopped = Some(format!("({e})"));
+                        break;
+                    }
+                };
+                cost.job_ids.push(decision.job_id.clone());
+                cost.cents += decision.cents;
+                if decision.placeholder {
+                    // Its answer is no verdict. After real answers, it means
+                    // the judge gave out part-way.
+                    if asked > 1 {
+                        stopped = Some("(no connected model can judge images)".to_string());
+                    } else {
+                        demo_only = true;
+                    }
+                    break;
+                }
+                match decision.choice.as_str() {
+                    IDENTITY_UNSEEN => entry.not_judged.push(n),
+                    choice => {
+                        entry.shots_checked.push(n);
+                        if choice == IDENTITY_DIFFERENT {
+                            entry.outliers.push(IdentityOutlier {
+                                shot_number: n,
+                                reason: decision.reason,
+                            });
+                        }
+                    }
+                }
+            }
+            if !entry.shots_checked.is_empty() {
+                entry.score = consistency_score(entry.shots_checked.len(), entry.outliers.len());
+                out.push(entry);
+            }
+        }
+        if let Some(why) = stopped {
+            notes.push(format!(
+                "cross-shot identity check stopped early {why}; the verdicts so far are kept"
+            ));
+        }
+        Ok(out)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn critique_shot(
         &self,
@@ -2282,15 +3628,60 @@ impl StudioStore {
         frames: &[(f64, PathBuf)],
         max_images: usize,
         element_by_id: &HashMap<&str, &LibraryElement>,
+        film_cast: &[&LibraryElement],
         confirm_paid: bool,
     ) -> Result<CritiqueOutcome, CoreError> {
         let shot = facts.shot;
-        let frames = &frames[..frames.len().min(max_images.max(1))];
+        let max_images = max_images.max(1);
+        let frames = &frames[..frames.len().min(max_images)];
+
+        let (should, location) = shot_calls_for(shot, &facts.named, element_by_id);
+        let called_for =
+            |e: &LibraryElement| should.iter().any(|n| n.eq_ignore_ascii_case(&e.name));
+
+        // References, most useful first: the faces this shot calls for, the
+        // shot's other references (location, props), then the rest of the
+        // cast, so a cast member in the wrong shot is told from a stranger.
+        let face = face_ref;
+        let ctx = self.shot_generation_context(&shot.id)?;
+        let mut wanted: Vec<LabeledRef> = film_cast
+            .iter()
+            .filter(|e| called_for(e))
+            .filter_map(|e| face(e))
+            .collect();
+        // The cast's own images are chosen above and below; everything else
+        // the shot links (costume, location, props) is what it is judged
+        // against.
+        let cast_images: HashSet<&str> = film_cast
+            .iter()
+            .flat_map(|e| e.assets.iter().map(|a| a.asset.id.as_str()))
+            .collect();
+        wanted.extend(
+            ctx.references
+                .into_iter()
+                .filter(|r| !cast_images.contains(r.asset_id.as_str())),
+        );
+        wanted.extend(
+            film_cast
+                .iter()
+                .filter(|e| !called_for(e))
+                .filter_map(|e| face(e)),
+        );
+        wanted.dedup_by(|a, b| a.asset_id == b.asset_id);
+
+        // Frames go in separately while everything fits. When references
+        // would be cut to make room, the frames share one contact sheet
+        // instead: losing a face to compare against costs more than detail.
+        let as_sheet = frames.len() > 1 && frames.len() + wanted.len() > max_images;
         let mut refs: Vec<LabeledRef> = Vec::new();
-        for (k, (_, path)) in frames.iter().enumerate() {
+        if as_sheet {
+            let paths: Vec<PathBuf> = frames.iter().map(|(_, p)| p.clone()).collect();
+            let sheet =
+                paths[0].with_file_name(format!("shot-{:03}-critic-sheet.jpg", shot.shot_number));
+            contact_sheet(&paths, &sheet)?;
             let asset = self.import_media_file_as(
-                path,
-                &format!("review-shot{:03}-f{}.jpg", shot.shot_number, k + 1),
+                &sheet,
+                &format!("review-shot{:03}-sheet.jpg", shot.shot_number),
                 Some(project_id),
                 "review_frame",
                 &json!({"kind": "review_frame", "shot_id": shot.id}).to_string(),
@@ -2298,13 +3689,27 @@ impl StudioStore {
             refs.push(LabeledRef {
                 asset_id: asset.id,
                 role: RefRole::Object,
-                label: format!("frame {}", k + 1),
+                label: "frames".into(),
             });
+        } else {
+            for (k, (_, path)) in frames.iter().enumerate() {
+                let asset = self.import_media_file_as(
+                    path,
+                    &format!("review-shot{:03}-f{}.jpg", shot.shot_number, k + 1),
+                    Some(project_id),
+                    "review_frame",
+                    &json!({"kind": "review_frame", "shot_id": shot.id}).to_string(),
+                )?;
+                refs.push(LabeledRef {
+                    asset_id: asset.id,
+                    role: RefRole::Object,
+                    label: format!("frame {}", k + 1),
+                });
+            }
         }
-        let ctx = self.shot_generation_context(&shot.id)?;
         let budget = max_images.saturating_sub(refs.len());
-        let refs_dropped = ctx.references.len() > budget;
-        let shot_refs: Vec<LabeledRef> = ctx.references.into_iter().take(budget).collect();
+        let refs_dropped = wanted.len() > budget;
+        let shot_refs: Vec<LabeledRef> = wanted.into_iter().take(budget).collect();
 
         // Prompt.
         let mut p = format!(
@@ -2335,21 +3740,6 @@ impl StudioStore {
                 }
             ));
         }
-        let mut should: Vec<String> = facts.named.iter().map(|e| e.name.clone()).collect();
-        let mut location: Vec<String> = Vec::new();
-        for id in &shot.linked_element_ids {
-            if let Some(e) = element_by_id.get(id.as_str()) {
-                match e.kind {
-                    ElementKind::Character | ElementKind::Creature => {
-                        if !should.contains(&e.name) {
-                            should.push(e.name.clone());
-                        }
-                    }
-                    ElementKind::Location => location.push(e.name.clone()),
-                    _ => {}
-                }
-            }
-        }
         p.push_str(&format!(
             "Who should be on screen: {}.\n",
             if should.is_empty() {
@@ -2362,14 +3752,20 @@ impl StudioStore {
         // character even when no reference image reached this shot (the
         // first review scored a dark-haired stranger 8/10 as "MARA" because
         // it had nothing to compare against).
-        let described: Vec<String> = should
+        // The whole cast is described, not only who this shot calls for.
+        let mut cast_members: Vec<&LibraryElement> = film_cast.to_vec();
+        for name in &should {
+            if let Some(e) = element_by_id.values().find(|e| {
+                matches!(e.kind, ElementKind::Character | ElementKind::Creature)
+                    && e.name.eq_ignore_ascii_case(name)
+            }) && !cast_members.iter().any(|c| c.id == e.id)
+            {
+                cast_members.push(e);
+            }
+        }
+        let cast_names: Vec<String> = cast_members.iter().map(|e| e.name.clone()).collect();
+        let described: Vec<String> = cast_members
             .iter()
-            .filter_map(|name| {
-                element_by_id.values().find(|e| {
-                    matches!(e.kind, ElementKind::Character | ElementKind::Creature)
-                        && e.name.eq_ignore_ascii_case(name)
-                })
-            })
             .filter_map(|e| {
                 let d = if e.description.trim().is_empty() {
                     e.prompt_notes.trim()
@@ -2381,25 +3777,40 @@ impl StudioStore {
             .collect();
         if !described.is_empty() {
             p.push_str(&format!(
-                "Cast as written: {}. Judge identity and wardrobe against these descriptions even without a reference image: a person whose age, hair or clothing contradicts them is the wrong person (identity 4 or lower).\n",
+                "The film's cast as written: {}. Judge identity and wardrobe against these descriptions even without a reference image: a person whose age, hair or clothing contradicts them is the wrong person (identity 4 or lower).\n",
                 described.join("; ")
+            ));
+        }
+        if !cast_names.is_empty() {
+            p.push_str(&format!(
+                "In `people`, name each person as one of: {}, extra, unknown.\n",
+                cast_names.join(", ")
             ));
         }
         if !location.is_empty() {
             p.push_str(&format!("Location: {}.\n", location.join(", ")));
         }
         let (cs, ce) = win.clean();
-        p.push_str(&format!(
-            "Images 1-{}: frames sampled from the cut at {} (shot runs {:.2}-{:.2}s).\n",
-            refs.len(),
-            frames
-                .iter()
-                .map(|(t, _)| format!("{t:.2}s"))
-                .collect::<Vec<_>>()
-                .join(", "),
-            ms_to_secs(cs),
-            ms_to_secs(ce)
-        ));
+        let times = frames
+            .iter()
+            .map(|(t, _)| format!("{t:.2}s"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if as_sheet {
+            p.push_str(&format!(
+                "Image 1: {} frames sampled from the cut at {times}, side by side in time order (shot runs {:.2}-{:.2}s).\n",
+                frames.len(),
+                ms_to_secs(cs),
+                ms_to_secs(ce)
+            ));
+        } else {
+            p.push_str(&format!(
+                "Images 1-{}: frames sampled from the cut at {times} (shot runs {:.2}-{:.2}s).\n",
+                refs.len(),
+                ms_to_secs(cs),
+                ms_to_secs(ce)
+            ));
+        }
         if shot_refs.is_empty() {
             p.push_str("No reference images are linked to this shot.\n");
         } else {
@@ -2421,7 +3832,7 @@ impl StudioStore {
                 ));
             }
         }
-        p.push_str("Review the frames: who appears versus who should, wardrobe, location, whether the action matches the description, composition and artifacts.");
+        p.push_str("Review the frames: account for every person on screen, then who appears versus who should, wardrobe, location, whether the action matches the description, composition and artifacts.");
         refs.extend(shot_refs);
 
         let req = SubmitJobRequest {
@@ -2439,35 +3850,64 @@ impl StudioStore {
                 JobExtras {
                     references: refs,
                     system: Some(CRITIC_SYSTEM.to_string()),
-                    json_schema: Some(critic_schema()),
+                    json_schema: Some(critic_schema(&cast_names)),
                     ..JobExtras::default()
                 },
             )
             .await?;
         let job = res.job;
         let result = if job.status != JobStatus::Completed {
-            Err(format!(
-                "vision critique failed: {}",
-                job.error_message
-                    .as_deref()
-                    .unwrap_or("job did not complete")
-            ))
+            Err(job
+                .error_message
+                .clone()
+                .unwrap_or_else(|| "the critic did not finish".to_string()))
         } else {
-            match job.output_text.as_deref().and_then(parse_critic_json) {
-                None => Err("critic returned invalid JSON".to_string()),
-                Some(parsed) => Ok((
-                    VisionCritique {
-                        composite: vision_composite(&parsed.scores),
-                        scores: parsed.scores,
-                        people_seen: parsed.people_seen,
-                        summary: parsed.summary,
-                        provider: job.provider_id.clone(),
-                        model: job.model_id.clone(),
-                        job_id: job.id.clone(),
-                        placeholder: job.provider_id == "demo",
-                    },
-                    parsed.issues,
-                )),
+            match job
+                .output_text
+                .as_deref()
+                .and_then(|raw| parse_critic_json(raw, &cast_names))
+            {
+                None => Err("the critic's answer could not be read".to_string()),
+                Some(mut parsed) => {
+                    let placeholder = job.provider_id == "demo";
+                    // Every person must be someone. A placeholder answer
+                    // saw nothing, so there is nobody to account for.
+                    let account = if placeholder {
+                        PeopleAccount::default()
+                    } else {
+                        let expected: Vec<ExpectedPerson> = should
+                            .iter()
+                            .map(|name| ExpectedPerson {
+                                name: name.clone(),
+                                speaks: !shot.dialogue_line.trim().is_empty()
+                                    && !is_off_screen_speaker(&shot.dialogue_speaker)
+                                    && clean_speaker(&shot.dialogue_speaker)
+                                        .eq_ignore_ascii_case(name),
+                            })
+                            .collect();
+                        account_for_people(&expected, &parsed.people)
+                    };
+                    if let Some(cap) = account.identity_cap {
+                        parsed.scores.identity = parsed.scores.identity.min(cap);
+                    }
+                    let mut issues = account.issues;
+                    issues.extend(parsed.issues);
+                    Ok((
+                        VisionCritique {
+                            composite: vision_composite(&parsed.scores),
+                            scores: parsed.scores,
+                            people: parsed.people,
+                            unexpected_people: account.unexpected,
+                            people_seen: parsed.people_seen,
+                            summary: parsed.summary,
+                            provider: job.provider_id.clone(),
+                            model: job.model_id.clone(),
+                            job_id: job.id.clone(),
+                            placeholder,
+                        },
+                        issues,
+                    ))
+                }
             }
         };
         Ok(CritiqueOutcome {
@@ -2479,15 +3919,42 @@ impl StudioStore {
         })
     }
 
+    /// Listens for the film's lines, shot by shot (see [`line_stretches`]),
+    /// as one job on the ledger ([`ProductionTask::Transcribe`],
+    /// `target_kind` `review_transcript`). The words come back on the film's
+    /// clock. With no stretches, or audio that cannot be cut up, the film is
+    /// heard whole.
+    ///
+    /// A service with an account problem is passed over for the next one,
+    /// as long as nothing has been heard yet. Once listening is under way a
+    /// failure ends it: what was heard is kept and paid for, and the result
+    /// says which shots were not listened to.
+    #[allow(clippy::too_many_arguments)]
     async fn transcribe_master(
         &self,
         secrets: &SecretStore,
+        project_id: &str,
+        video_id: &str,
         wav: &[u8],
         duration_s: f64,
+        stretches: &[LineStretch],
         confirm_paid: bool,
-    ) -> Result<(TranscriptInfo, Vec<TranscriptWord>, u32, bool), CoreError> {
+    ) -> Result<Listening, CoreError> {
+        if wav.len() > MAX_TRANSCRIBE_BYTES {
+            return Err(CoreError::InvalidInput(format!(
+                "film audio is {} MB, over the transcription upload limit",
+                wav.len() / (1024 * 1024)
+            )));
+        }
         let models = self.connected_models(secrets)?;
-        let ranked = rank_transcribers(&models, &self.alerted_providers()?);
+        let routed = self
+            .stored_route(ProductionTask::Transcribe)?
+            .map(|(provider, model, _)| (provider, model));
+        let ranked = rank_transcribers(
+            &models,
+            &self.alerted_providers()?,
+            routed.as_ref().map(|(p, m)| (p.as_str(), m.as_str())),
+        );
         if ranked.is_empty() {
             return Err(CoreError::NotFound(
                 "no connected model offers transcription".into(),
@@ -2500,7 +3967,15 @@ impl StudioStore {
                 continue;
             }
             match self
-                .transcribe_with(secrets, &spec, wav, duration_s, confirm_paid)
+                .listen_with(
+                    secrets,
+                    &spec,
+                    (project_id, video_id),
+                    wav,
+                    duration_s,
+                    stretches,
+                    confirm_paid,
+                )
                 .await
             {
                 Ok(done) => return Ok(done),
@@ -2522,67 +3997,224 @@ impl StudioStore {
         Err(last_err.unwrap_or_else(|| CoreError::NotFound("no transcription model left".into())))
     }
 
-    async fn transcribe_with(
+    /// Listens with one model. An error means nothing was heard.
+    #[allow(clippy::too_many_arguments)]
+    async fn listen_with(
         &self,
         secrets: &SecretStore,
         spec: &ModelSpec,
+        (project_id, video_id): (&str, &str),
         wav: &[u8],
         duration_s: f64,
+        stretches: &[LineStretch],
         confirm_paid: bool,
-    ) -> Result<(TranscriptInfo, Vec<TranscriptWord>, u32, bool), CoreError> {
-        if wav.len() > MAX_TRANSCRIBE_BYTES {
-            return Err(CoreError::InvalidInput(format!(
-                "film audio is {} MB, over the transcription upload limit",
-                wav.len() / (1024 * 1024)
-            )));
-        }
-        let est = ai::estimate_cents(
-            spec,
-            EstimateUnits {
-                seconds: duration_s as f32,
-                ..EstimateUnits::default()
-            },
-        );
-        let budget = self.get_budget_summary()?;
-        if est > budget.remaining_cents {
-            return Err(CoreError::BudgetExceeded(format!(
-                "transcription needs about {est}¢, {}¢ left",
-                budget.remaining_cents
-            )));
-        }
-        if est > CONFIRM_PAID_THRESHOLD_CENTS && !confirm_paid {
-            return Err(CoreError::BudgetExceeded(format!(
-                "transcription costs about {est}¢; pass confirm_paid"
-            )));
-        }
+    ) -> Result<Listening, CoreError> {
+        let cuts_up = !stretches.is_empty() && wav_span(wav, 0.0, duration_s).is_some();
+        let seconds: f64 = if cuts_up {
+            stretches.iter().map(|s| s.span.1 - s.span.0).sum()
+        } else {
+            duration_s
+        };
+        let estimate = |seconds: f64| {
+            ai::estimate_cents(
+                spec,
+                EstimateUnits {
+                    seconds: seconds as f32,
+                    ..EstimateUnits::default()
+                },
+            )
+        };
         let ctx = self.provider_ctx(&spec.provider_id, secrets)?;
-        let out = ai::transcribe(
-            &ctx,
-            spec,
-            &TranscribeRequest {
-                audio: wav.to_vec(),
-                mime_type: "audio/wav".into(),
-                filename: "film.wav".into(),
-                language: None,
-                // No vocabulary hint: Whisper treats the prompt as preceding
-                // speech and echoed "JONAS, MARA." into pauses (first live
-                // review), which polluted the dialogue match.
-                prompt: None,
+        // The job row is where the budget is checked and the spend recorded.
+        let job_id = self.begin_ledgered_job(
+            &SubmitJobRequest {
+                project_id: Some(project_id.to_string()),
+                target_kind: "review_transcript".into(),
+                target_id: Some(video_id.to_string()),
+                confirm_paid,
+                ..SubmitJobRequest::new(
+                    ProductionTask::Transcribe,
+                    if cuts_up {
+                        format!(
+                            "Listen for the film's lines ({} shots, {seconds:.1} s)",
+                            stretches.len()
+                        )
+                    } else {
+                        format!("Transcribe the film's audio ({duration_s:.1} s)")
+                    },
+                )
             },
-        )
-        .await?;
-        let (cents, unknown) = match out.cost_usd {
-            Some(usd) => (usd_cents(usd), false),
-            None => (est, est > 0),
+            ProductionTask::Transcribe,
+            spec,
+            estimate(seconds),
+        )?;
+        let hear = async |audio: Vec<u8>| {
+            ai::transcribe(
+                &ctx,
+                spec,
+                &TranscribeRequest {
+                    audio,
+                    mime_type: "audio/wav".into(),
+                    filename: "film.wav".into(),
+                    language: None,
+                    // No vocabulary hint: Whisper treats the prompt as
+                    // preceding speech and echoed "JONAS, MARA." into pauses
+                    // (first live review), which polluted the dialogue match.
+                    prompt: None,
+                },
+            )
+            .await
         };
-        let info = TranscriptInfo {
-            provider: spec.provider_id.clone(),
-            model: out.model.clone(),
-            text: out.text.trim().to_string(),
-            word_count: out.words.len() as u32,
-            has_word_timings: !out.words.is_empty(),
-        };
-        Ok((info, out.words, cents, unknown))
+
+        let mut ear = Ear::default();
+        let mut shots: Vec<usize> = Vec::new();
+        let mut failed: Option<CoreError> = None;
+        if cuts_up {
+            // Shots without a line already listened to, for a line before.
+            let mut around: Vec<(f64, f64)> = Vec::new();
+            'lines: for s in stretches {
+                let Some(piece) = wav_span(wav, s.span.0, s.span.1) else {
+                    continue;
+                };
+                let own = match hear(piece).await {
+                    Ok(out) => ear.take(out, s.span, true),
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                };
+                shots.push(s.shot);
+                let there = check_dialogue_line("", &s.line, &own, "", s.window.0, s.window.1);
+                if there.verdict == DialogueVerdict::Ok {
+                    continue;
+                }
+                // Not in its own shot: out of place, or not there at all?
+                for span in [s.before, s.after].into_iter().flatten() {
+                    if around.contains(&span) {
+                        continue;
+                    }
+                    let Some(piece) = wav_span(wav, span.0, span.1) else {
+                        continue;
+                    };
+                    match hear(piece).await {
+                        // Kept out of the transcript: over music alone a
+                        // speech model makes words up.
+                        Ok(out) => {
+                            ear.take(out, span, false);
+                            around.push(span);
+                        }
+                        Err(e) => {
+                            failed = Some(e);
+                            break 'lines;
+                        }
+                    }
+                }
+            }
+        } else {
+            match hear(wav.to_vec()).await {
+                Ok(out) => {
+                    ear.take(out, (0.0, duration_s), true);
+                    shots.extend(stretches.iter().map(|s| s.shot));
+                }
+                Err(e) => failed = Some(e),
+            }
+        }
+
+        if ear.pieces == 0
+            && let Some(err) = failed
+        {
+            self.finish_ledgered_job(&job_id, Err(&err), ctx.api_key.as_deref())?;
+            return Err(err);
+        }
+        // What the service said it cost, plus its list price for whatever
+        // it did not put a figure on. Summed before rounding: a few seconds
+        // of speech is a small fraction of a cent.
+        let unpriced = estimate(ear.unpriced_s);
+        let cents = usd_cents(ear.usd) + unpriced;
+        let cost_unknown = unpriced > 0;
+        let text = ear.text.trim().to_string();
+        self.finish_ledgered_job(&job_id, Ok((&text, cents, cost_unknown)), None)?;
+        let note = failed.map(|err| {
+            format!(
+                "the lines of {} of {} shots were listened for before the speech service stopped: {err}",
+                shots.len(),
+                stretches.len(),
+            )
+        });
+        Ok(Listening {
+            info: TranscriptInfo {
+                provider: spec.provider_id.clone(),
+                model: ear.model.unwrap_or_else(|| spec.model_id.clone()),
+                text,
+                word_count: ear.words.len() as u32,
+                has_word_timings: ear.timed,
+                pieces: ear.pieces,
+            },
+            words: ear.words,
+            cents,
+            cost_unknown,
+            shots,
+            note,
+        })
+    }
+}
+
+/// What listening to a film came to.
+#[derive(Debug)]
+struct Listening {
+    info: TranscriptInfo,
+    /// Every word heard, on the film's clock.
+    words: Vec<TranscriptWord>,
+    cents: u32,
+    /// Part of `cents` is the list price, not a figure from the service.
+    cost_unknown: bool,
+    /// The shots, by their place in the film, whose lines were listened for.
+    shots: Vec<usize>,
+    /// Set when the service stopped part way: what was not listened to.
+    note: Option<String>,
+}
+
+/// Collects what is heard, stretch by stretch.
+#[derive(Default)]
+struct Ear {
+    text: String,
+    words: Vec<TranscriptWord>,
+    model: Option<String>,
+    timed: bool,
+    pieces: u32,
+    usd: f64,
+    /// Seconds the service put no price on.
+    unpriced_s: f64,
+}
+
+impl Ear {
+    /// Takes in one stretch. Returns its words on the film's clock.
+    /// `scripted` is false for a stretch no line belongs to: its words can
+    /// be searched but stay out of the transcript.
+    fn take(
+        &mut self,
+        out: TranscribeOutput,
+        span: (f64, f64),
+        scripted: bool,
+    ) -> Vec<TranscriptWord> {
+        self.pieces += 1;
+        self.timed |= !out.words.is_empty();
+        self.model.get_or_insert(out.model);
+        match out.cost_usd {
+            Some(usd) if usd.is_finite() && usd > 0.0 => self.usd += usd,
+            Some(_) => {}
+            None => self.unpriced_s += span.1 - span.0,
+        }
+        let said = out.text.trim();
+        if scripted && !said.is_empty() {
+            if !self.text.is_empty() {
+                self.text.push(' ');
+            }
+            self.text.push_str(said);
+        }
+        let placed = place_words(span, said, out.words);
+        self.words.extend(placed.iter().cloned());
+        placed
     }
 }
 
@@ -2643,6 +4275,25 @@ pub fn render_markdown(r: &FilmReview) -> String {
         fmt_opt(r.scores.artifacts),
         fmt_opt(r.scores.dialogue),
     ));
+    if let Some(n) = r.scores.shots_not_judged.filter(|n| *n > 0) {
+        s.push_str(&format!(
+            "**The pictures in {n} of {} shots were not judged.** The picture scores cover only the rest, and the overall score leans on what could be measured without looking.\n\n",
+            r.shots.len(),
+        ));
+    }
+    if r.scores.continuity.is_some() {
+        s.push_str(&format!(
+            "**Holds together {}/10** — same face across shots {}, one voice per character {}, pacing {}, only the cast on screen {}, people nobody called for {}\n\n",
+            fmt_opt(r.scores.continuity),
+            fmt_opt(r.scores.cross_shot_identity),
+            fmt_opt(r.scores.voice),
+            fmt_opt(r.scores.pacing),
+            fmt_opt(r.scores.expected_cast),
+            r.scores
+                .unexpected_people
+                .map_or_else(|| "–".to_string(), |n| n.to_string()),
+        ));
+    }
     s.push_str(&format!(
         "Master: `{}` ({})",
         r.master_asset_id, r.master_path
@@ -2754,6 +4405,30 @@ pub fn render_markdown(r: &FilmReview) -> String {
         s.push_str(&format!("- Analysis error: {}\n", md_cell(e)));
     }
 
+    if !r.cast_consistency.is_empty() {
+        s.push_str("\n## Cast across shots\n\n| Character | Compared with | Shots checked | Not seen well enough | Looks different in | Score |\n|---|---|---|---|---|---|\n");
+        for c in &r.cast_consistency {
+            let odd = if c.outliers.is_empty() {
+                "none".to_string()
+            } else {
+                c.outliers
+                    .iter()
+                    .map(|o| format!("shot {} ({})", o.shot_number, md_cell(&o.reason)))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            };
+            s.push_str(&format!(
+                "| {} | {} | {} | {} | {} | {:.1} |\n",
+                md_cell(&c.character),
+                md_cell(&c.compared_with),
+                c.shots_checked.len(),
+                c.not_judged.len(),
+                odd,
+                c.score
+            ));
+        }
+    }
+
     s.push_str(&format!("\n## Issues ({})\n\n", r.issues.len()));
     for i in r.issues.iter().take(40) {
         let shot = i
@@ -2779,13 +4454,18 @@ pub fn render_markdown(r: &FilmReview) -> String {
     }
     if let Some(t) = &r.transcript {
         s.push_str(&format!(
-            "\n## Transcript ({} {}, {})\n\n> {}\n",
+            "\n## Transcript ({} {}, {}, heard in {})\n\n> {}\n",
             t.provider,
             t.model,
             if t.has_word_timings {
                 "word timings"
             } else {
                 "no word timings"
+            },
+            if t.pieces == 1 {
+                "one piece".to_string()
+            } else {
+                format!("{} pieces", t.pieces)
             },
             md_cell(&t.text)
         ));
@@ -2892,6 +4572,8 @@ mod tests {
             created_at_ms: "0".into(),
             updated_at_ms: "0".into(),
             sync_strategy: "auto".into(),
+            delivery: String::new(),
+            plan_source: "parser".into(),
         }
     }
 
@@ -2924,28 +4606,41 @@ mod tests {
     #[test]
     fn planned_durations_follow_assembler_rules() {
         let s = shot(3000, false);
-        assert_eq!(planned_shot_input(&s, None), (3000, ShotSource::Slate));
         assert_eq!(
-            planned_shot_input(&shot(3000, true), None),
+            planned_shot_input(&s, None, None),
+            (3000, ShotSource::Slate)
+        );
+        assert_eq!(
+            planned_shot_input(&shot(3000, true), None, None),
             (3000, ShotSource::Still)
         );
         // Untrimmed take: the shot's planned duration.
         assert_eq!(
-            planned_shot_input(&s, Some(&take(5000, 0, None))),
+            planned_shot_input(&s, Some(&take(5000, 0, None)), None),
             (3000, ShotSource::VideoTake)
         );
         // Trim-in only: rest of the take.
         assert_eq!(
-            planned_shot_input(&s, Some(&take(5000, 1000, None))).0,
+            planned_shot_input(&s, Some(&take(5000, 1000, None)), None).0,
             4000
         );
         // Trim-out: the trimmed range.
         assert_eq!(
-            planned_shot_input(&s, Some(&take(5000, 500, Some(2500)))).0,
+            planned_shot_input(&s, Some(&take(5000, 500, Some(2500))), None).0,
             2000
         );
         // Trim-in clamped to leave 200 ms.
-        assert_eq!(planned_shot_input(&s, Some(&take(1000, 5000, None))).0, 200);
+        assert_eq!(
+            planned_shot_input(&s, Some(&take(1000, 5000, None)), None).0,
+            200
+        );
+        // A separately voiced line sets the length (the assembler's rule).
+        let mut line = take(4000, 0, None);
+        line.modality = "speech".into();
+        assert_eq!(
+            planned_shot_input(&s, Some(&take(8000, 0, None)), Some(&line)).0,
+            crate::assembly::LINE_LEAD_MS + 4000 + crate::assembly::LINE_TAIL_MS
+        );
     }
 
     // Captured from `ffmpeg 9.1` running the analysis graph on a clip with
@@ -3106,7 +4801,8 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
     #[test]
     fn critic_json_parsing() {
         let raw = "```json\n{\"scores\":{\"identity\":3,\"wardrobe\":\"7\",\"location\":12,\"adherence\":6.5,\"composition\":8,\"artifacts\":9},\"people_seen\":[\"older man, grey beard\"],\"issues\":[{\"category\":\"identity\",\"severity\":\"high\",\"detail\":\"Man shown instead of MARA\"},{\"category\":\"weird\",\"severity\":\"?\",\"detail\":\"x\"}],\"summary\":\"Wrong actor.\"}\n```";
-        let p = parse_critic_json(raw).expect("parsed");
+        let p = parse_critic_json(raw, &[]).expect("parsed");
+        assert!(p.people.is_empty(), "the older shape names nobody");
         assert_eq!(p.scores.identity, 3.0);
         assert_eq!(p.scores.wardrobe, 7.0);
         assert_eq!(p.scores.location, 10.0);
@@ -3121,8 +4817,117 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
         );
         assert_eq!(p.issues[1].0, IssueCategory::Other);
         assert_eq!(p.issues[1].1, Severity::Medium);
-        assert!(parse_critic_json("not json").is_none());
-        assert!(parse_critic_json("{\"scores\":{\"identity\":1}}").is_none());
+        assert!(parse_critic_json("not json", &[]).is_none());
+        assert!(parse_critic_json("{\"scores\":{\"identity\":1}}", &[]).is_none());
+
+        // People are accounted for by name; anything off the list is unknown.
+        let cast = vec!["MARA".to_string(), "JONAS".to_string()];
+        let raw = json!({
+            "scores": {"identity": 9, "wardrobe": 9, "location": 9, "adherence": 9,
+                       "composition": 9, "artifacts": 9},
+            "people": [
+                {"who": "mara", "description": "woman, 40s, grey coat", "matches_reference": "yes"},
+                {"who": "Extra", "description": "dock worker", "matches_reference": "no_reference"},
+                {"who": "the janitor", "description": "man with a mop", "matches_reference": "?"}
+            ],
+            "issues": [], "summary": ""
+        })
+        .to_string();
+        let p = parse_critic_json(&raw, &cast).expect("parsed");
+        let who: Vec<&str> = p.people.iter().map(|x| x.who.as_str()).collect();
+        assert_eq!(who, vec!["MARA", PERSON_EXTRA, PERSON_UNKNOWN]);
+        assert_eq!(p.people[0].matches_reference, RefMatch::Yes);
+        assert_eq!(p.people[2].matches_reference, RefMatch::NoReference);
+        assert_eq!(p.people_seen[0], "MARA: woman, 40s, grey coat");
+    }
+
+    fn seen(who: &str, description: &str, m: RefMatch) -> PersonSeen {
+        PersonSeen {
+            who: who.into(),
+            description: description.into(),
+            matches_reference: m,
+        }
+    }
+
+    fn expects(name: &str, speaks: bool) -> ExpectedPerson {
+        ExpectedPerson {
+            name: name.into(),
+            speaks,
+        }
+    }
+
+    /// Modelled on shots 7 and 8 of the 2026-12-17 render: MARA's close-ups
+    /// showed a different woman, and the critic scored identity 9.8.
+    #[test]
+    fn a_stranger_in_the_leads_place_is_a_high_issue_whatever_the_score() {
+        let acct = account_for_people(
+            &[expects("MARA", true)],
+            &[seen(
+                PERSON_UNKNOWN,
+                "woman, 20s, blonde bob",
+                RefMatch::NoReference,
+            )],
+        );
+        assert_eq!(acct.unexpected, 1);
+        assert_eq!(acct.identity_cap, Some(WRONG_PERSON_IDENTITY_CAP));
+        assert_eq!(acct.issues.len(), 1, "{:?}", acct.issues);
+        let (cat, sev, detail) = &acct.issues[0];
+        assert_eq!((*cat, *sev), (IssueCategory::Identity, Severity::High));
+        assert!(
+            detail.contains("MARA") && detail.contains("blonde bob"),
+            "{detail}"
+        );
+
+        // Named as the lead, but not matching her reference: just as wrong.
+        let acct = account_for_people(
+            &[expects("MARA", true)],
+            &[seen("MARA", "woman, 20s, blonde bob", RefMatch::No)],
+        );
+        assert_eq!(acct.unexpected, 0);
+        assert_eq!(acct.identity_cap, Some(WRONG_PERSON_IDENTITY_CAP));
+        assert_eq!(acct.issues[0].1, Severity::High);
+        assert!(acct.issues[0].2.contains("does not match"));
+    }
+
+    #[test]
+    fn people_accounting_rules() {
+        // The right people, and a scripted extra: nothing to report.
+        let ok = account_for_people(
+            &[expects("MARA", true), expects("JONAS", false)],
+            &[
+                seen("MARA", "", RefMatch::Yes),
+                seen("jonas", "", RefMatch::NoReference),
+                seen(PERSON_EXTRA, "dock worker", RefMatch::NoReference),
+            ],
+        );
+        assert_eq!(ok, PeopleAccount::default());
+
+        // A cast member the shot did not ask for.
+        let extra_cast = account_for_people(
+            &[expects("MARA", false)],
+            &[
+                seen("MARA", "", RefMatch::Yes),
+                seen("JONAS", "", RefMatch::Yes),
+            ],
+        );
+        assert_eq!(extra_cast.unexpected, 1);
+        assert_eq!(extra_cast.identity_cap, None);
+        assert_eq!(extra_cast.issues[0].1, Severity::Medium);
+        assert!(extra_cast.issues[0].2.contains("JONAS"));
+
+        // A stranger in an empty establishing shot.
+        let stranger = account_for_people(&[], &[seen(PERSON_UNKNOWN, "", RefMatch::NoReference)]);
+        assert_eq!(stranger.unexpected, 1);
+        assert_eq!(stranger.issues[0].1, Severity::High);
+        assert!(stranger.issues[0].2.contains("nobody called for"));
+
+        // Nobody on screen at all: the speaker missing is worse than a
+        // bystander missing.
+        let empty = account_for_people(&[expects("MARA", true), expects("JONAS", false)], &[]);
+        assert_eq!(empty.identity_cap, Some(MISSING_PERSON_IDENTITY_CAP));
+        let sev: Vec<Severity> = empty.issues.iter().map(|i| i.1).collect();
+        assert_eq!(sev, vec![Severity::High, Severity::Medium]);
+        assert!(empty.issues.iter().all(|i| i.0 == IssueCategory::Adherence));
     }
 
     #[test]
@@ -3146,7 +4951,83 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
                 check(items);
             }
         }
-        check(&critic_schema());
+        let schema = critic_schema(&["MARA".to_string(), "JONAS".to_string()]);
+        check(&schema);
+        assert_eq!(
+            schema["properties"]["people"]["items"]["properties"]["who"]["enum"],
+            json!(["MARA", "JONAS", "extra", "unknown"])
+        );
+    }
+
+    /// Live render 2026-12-22: the scene plan put MARA alone in her
+    /// close-up, the action text it carried still named JONAS, and the
+    /// cross-shot check compared Jonas's reference with Mara's face and
+    /// reported that Jonas had changed.
+    #[test]
+    fn a_planned_shot_calls_for_who_the_plan_put_in_it() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = StudioStore::open_in_dir(dir.path().join("studio")).expect("store");
+        let proj = store.create_project("Harbor Light").expect("project");
+        let character = |name: &str| {
+            store
+                .create_library_element(crate::library::CreateElementRequest {
+                    project_id: Some(proj.id.clone()),
+                    kind: ElementKind::Character,
+                    name: name.into(),
+                    description: String::new(),
+                    prompt_notes: String::new(),
+                    initial_asset_ids: Vec::new(),
+                })
+                .expect("element")
+        };
+        let cast = vec![character("MARA"), character("JONAS")];
+        let by_id: HashMap<&str, &LibraryElement> =
+            cast.iter().map(|e| (e.id.as_str(), e)).collect();
+        let calls_for = |s: &Shot| shot_calls_for(s, &named_characters(s, &cast), &by_id).0;
+
+        let mut close_up = shot(2000, true);
+        close_up.description =
+            "Mara speaks. A weathered hand stops her pencil. JONAS, 70s, stares at the letters."
+                .into();
+        close_up.dialogue_speaker = "Mara".into();
+        close_up.linked_element_ids = vec![cast[0].id.clone()];
+
+        // As the parser left it, the text is all there is to go on.
+        assert_eq!(calls_for(&close_up), ["MARA", "JONAS"]);
+
+        // Once the scene plan has said who is on screen, that is the answer.
+        close_up.plan_source = "scene_plan".into();
+        assert_eq!(calls_for(&close_up), ["MARA"]);
+        let facts = ShotFacts {
+            shot: &close_up,
+            source: ShotSource::VideoTake,
+            named: named_characters(&close_up, &cast),
+            linked_locations: 0,
+            refs_dropped: false,
+        };
+        let cause = likely_cause(IssueCategory::Identity, &facts).unwrap_or_default();
+        assert!(!cause.contains("not linked"), "{cause}");
+
+        // The plan places characters only. A creature the text names is
+        // still called for.
+        let hound = store
+            .create_library_element(crate::library::CreateElementRequest {
+                project_id: Some(proj.id.clone()),
+                kind: ElementKind::Creature,
+                name: "THE HOUND".into(),
+                description: String::new(),
+                prompt_notes: String::new(),
+                initial_asset_ids: Vec::new(),
+            })
+            .expect("element");
+        let mut everyone = cast.clone();
+        everyone.push(hound);
+        close_up.description = "Mara speaks. The hound lifts its head.".into();
+        let named: Vec<&str> = named_characters(&close_up, &everyone)
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(named, ["MARA", "THE HOUND"]);
     }
 
     #[test]
@@ -3155,6 +5036,1327 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
         assert!(mentions("we see mara.", "Mara"));
         assert!(!mentions("tamara walks in", "Mara"));
         assert!(mentions("tamara and mara", "Mara"));
+    }
+
+    /// A transcript used to be paid for outside the ledger: no job row, its
+    /// spend missing from the budget, nothing to see in the Production Office.
+    #[tokio::test]
+    async fn a_transcript_is_a_job_on_the_ledger() {
+        use crate::ai::mock::{MockProvider, MockRoute};
+        use crate::generation::JobStatus;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = StudioStore::open_in_dir(dir.path().join("studio")).expect("store");
+        store.set_demo_providers(false);
+        let secrets = SecretStore::isolated_file(dir.path().join("secrets.env"));
+        let openai = MockProvider::start(vec![
+            MockRoute::json(
+                "GET",
+                "/v1/models",
+                200,
+                json!({"object": "list", "data": [
+                    {"id": "whisper-1", "object": "model", "owned_by": "openai"},
+                    {"id": "gpt-6.2-sol", "object": "model", "owned_by": "openai"}
+                ]}),
+            ),
+            MockRoute::json(
+                "POST",
+                "/v1/audio/transcriptions",
+                200,
+                json!({"task": "transcribe", "language": "english", "duration": 100.0,
+                       "text": " We're late. ",
+                       "words": [{"word": "We're", "start": 0.1, "end": 0.42},
+                                 {"word": "late.", "start": 0.5, "end": 0.9}]}),
+            ),
+        ])
+        .await;
+        store
+            .set_base_url_override("openai", &format!("{}/v1", openai.base_url))
+            .unwrap();
+        store
+            .connect_key(&secrets, "sk-proj-test-key", None)
+            .await
+            .expect("connects");
+        let proj = store.create_project("Harbor Light").expect("project");
+        let before = store.get_budget_summary().expect("budget");
+
+        let heard = store
+            .transcribe_master(
+                &secrets,
+                &proj.id,
+                "video_1",
+                b"RIFF-not-really",
+                100.0,
+                &[],
+                false,
+            )
+            .await
+            .expect("transcript");
+        assert_eq!(heard.info.text, "We're late.");
+        assert_eq!(heard.words.len(), 2);
+        // whisper-1 is $0.006 a minute: 100 seconds is one cent.
+        assert_eq!((heard.cents, heard.cost_unknown), (1, false));
+
+        let jobs = store.list_jobs(Some(&proj.id), 10).expect("jobs");
+        assert_eq!(jobs.len(), 1, "{jobs:#?}");
+        let job = &jobs[0];
+        assert_eq!(job.task, Some(ProductionTask::Transcribe));
+        assert_eq!(job.status, JobStatus::Completed);
+        assert_eq!(
+            (job.provider_id.as_str(), job.model_id.as_str()),
+            ("openai", "whisper-1")
+        );
+        assert_eq!(job.target_kind, "review_transcript");
+        assert_eq!(job.actual_cost_cents, Some(1));
+        assert_eq!(job.output_text.as_deref(), Some("We're late."));
+        let after = store.get_budget_summary().expect("budget");
+        assert_eq!(after.total_spent_cents, before.total_spent_cents + 1);
+        assert_eq!(after.active_jobs, 0);
+
+        // With no money left it is refused before anything is sent.
+        store
+            .update_budget_limit(after.total_spent_cents)
+            .expect("limit");
+        let err = store
+            .transcribe_master(
+                &secrets,
+                &proj.id,
+                "video_1",
+                b"RIFF-not-really",
+                100.0,
+                &[],
+                false,
+            )
+            .await
+            .expect_err("over budget");
+        assert!(matches!(err, CoreError::BudgetExceeded(_)), "{err}");
+        assert_eq!(openai.requests_to("/v1/audio/transcriptions").len(), 1);
+        assert_eq!(store.list_jobs(Some(&proj.id), 10).expect("jobs").len(), 1);
+    }
+
+    /// One second of silence per second asked for, as 16 kHz mono PCM.
+    fn silent_wav(seconds: usize) -> Vec<u8> {
+        let data = vec![0u8; seconds * 16_000 * 2];
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&((36 + data.len()) as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&16_000u32.to_le_bytes());
+        wav.extend_from_slice(&32_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+        wav
+    }
+
+    /// Live review 2026-12-22: the script says "Forty years ago tonight."
+    /// and the transcriber wrote "40 years ago tonight."; the line scored
+    /// 75% and, because the search for it elsewhere began one word early,
+    /// in the shot before, it was reported misplaced.
+    #[test]
+    fn a_number_is_the_same_spelled_or_in_figures() {
+        assert_eq!(
+            normalize_tokens("Forty years ago tonight."),
+            normalize_tokens("40 years ago tonight.")
+        );
+        assert_eq!(
+            normalize_tokens("Pier twenty-one, at seven."),
+            normalize_tokens("Pier 21 at 7")
+        );
+        assert_eq!(
+            normalize_tokens("a well-known reef"),
+            normalize_tokens("a well known reef")
+        );
+        // Not everything with a number in it is a number.
+        assert_eq!(normalize_tokens("someone"), ["someone"]);
+        // A full stop ends the number.
+        assert_eq!(
+            normalize_tokens("I said forty. Two of them left."),
+            ["i", "said", "40", "2", "of", "them", "left"]
+        );
+    }
+
+    #[test]
+    fn a_line_is_not_misplaced_by_the_word_before_it() {
+        let w = words(&[
+            ("reef?", 3.5),
+            ("Forty", 4.2),
+            ("years", 4.5),
+            ("ago", 4.8),
+            ("tonight.", 5.1),
+        ]);
+        // Three words of four heard, in the shot: garbled, and where it is.
+        let c = check_dialogue_line(
+            "JONAS",
+            "Forty winters ago tonight.",
+            &w,
+            "reef? Forty years ago tonight.",
+            4.0,
+            6.0,
+        );
+        assert_eq!(c.verdict, DialogueVerdict::Garbled, "{c:?}");
+        assert_eq!(c.found_at_s, None);
+
+        // Nor when that word happens to be one of the line's own.
+        let w = words(&[("you", 3.0), ("go", 4.2), ("ahead", 4.5), ("now.", 4.8)]);
+        let c = check_dialogue_line("JONAS", "You go ahead now.", &w, "", 4.0, 6.0);
+        assert_eq!(c.verdict, DialogueVerdict::Garbled, "{c:?}");
+        assert_eq!(c.found_at_s, None);
+    }
+
+    #[test]
+    fn the_film_is_heard_shot_by_shot() {
+        // Harbor Light's first six shots: lines in the third and the fifth.
+        let shots = [
+            (0.0, 2.5, ""),
+            (2.5, 4.5, ""),
+            (4.5, 6.5, "Nothing out there, Jonas."),
+            (6.5, 8.5, ""),
+            (8.5, 12.0, "That's a K."),
+            (12.0, 14.5, ""),
+        ];
+        let near =
+            |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6;
+        let got = line_stretches(&shots, 14.5);
+        // Only the shots with a line: over music alone a speech model makes
+        // words up.
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!((got[0].shot, got[1].shot), (2, 4));
+        assert_eq!(got[0].line, "Nothing out there, Jonas.");
+        assert!(
+            near(got[0].window, (4.5, 6.5)) && near(got[0].span, (4.2, 6.8)),
+            "{got:?}"
+        );
+        assert!(near(got[1].span, (8.2, 12.3)), "{got:?}");
+        // The shots without a line either side are where a line that is not
+        // in its own shot is looked for.
+        assert!(near(got[0].before.unwrap(), (0.0, 4.5)), "{got:?}");
+        assert!(near(got[0].after.unwrap(), (6.5, 8.5)), "{got:?}");
+        assert!(near(got[1].before.unwrap(), (6.5, 8.5)), "{got:?}");
+        assert!(near(got[1].after.unwrap(), (12.0, 14.5)), "{got:?}");
+        // Lines back to back keep a stretch each, with nothing between;
+        // nothing spills past the film.
+        let talk = line_stretches(&[(0.0, 2.0, "Yes."), (2.0, 4.0, "No.")], 4.0);
+        assert_eq!(talk.len(), 2);
+        assert_eq!((talk[0].span.0, talk[1].span.1), (0.0, 4.0));
+        assert!(talk[0].before.is_none() && talk[0].after.is_none() && talk[1].before.is_none());
+        // With no lines there is nothing to listen for.
+        assert!(line_stretches(&[(0.0, 9.0, " ")], 9.0).is_empty());
+        assert!(line_stretches(&[], 9.0).is_empty());
+        // A shot the film ends before cannot be listened to.
+        let cut_short = line_stretches(&[(0.0, 4.0, "Yes."), (4.0, 6.0, "No.")], 3.9);
+        assert_eq!(cut_short.len(), 1, "{cut_short:?}");
+
+        // A stretch is cut out as a WAV of its own, of the right length.
+        let wav = silent_wav(10);
+        let piece = wav_span(&wav, 4.2, 6.8).expect("a piece");
+        assert_eq!(&piece[0..4], b"RIFF");
+        assert_eq!(piece.len(), 44 + (2.6f64 * 32_000.0).round() as usize);
+        assert_eq!(
+            wav_span(&piece, 0.0, 99.0).expect("whole").len(),
+            piece.len()
+        );
+        assert!(wav_span(b"RIFF-not-really", 0.0, 1.0).is_none());
+
+        // Words keep their place inside the stretch and cannot leave it,
+        // however far off the transcriber's clock is: a word timed past the
+        // end still counts for the shot.
+        let said = |w: &str, a: f32, b: f32| TranscriptWord {
+            word: w.into(),
+            start_s: a,
+            end_s: b,
+        };
+        for span in [(8.2, 12.3), (4.2, 6.8), (1.7, 4.3), (0.0, 3.8)] {
+            let placed = place_words(
+                span,
+                "That's a K.",
+                vec![
+                    said("That's", 0.0, 0.0),
+                    said("a", 0.4, 0.7),
+                    said("K.", 30.0, 31.0),
+                ],
+            );
+            let c = check_dialogue_line(
+                "MARA",
+                "That's a K.",
+                &placed,
+                "That's a K.",
+                span.0 + 0.3,
+                span.1 - 0.3,
+            );
+            assert_eq!(c.verdict, DialogueVerdict::Ok, "{span:?} {placed:?}");
+            assert!((c.similarity - 1.0).abs() < 1e-6, "{span:?} {c:?}");
+        }
+        // With no timings, they are spread across it.
+        let spread = place_words((4.0, 6.0), "Nothing out there, Jonas.", Vec::new());
+        assert_eq!(spread.len(), 4);
+        assert!(
+            spread[0].start_s >= 4.0 && spread[3].end_s <= 6.0,
+            "{spread:?}"
+        );
+        assert!(spread[1].start_s > spread[0].start_s);
+    }
+
+    /// A speech service that hears each request's words in turn, every word
+    /// "at" one second in: its clock is no use.
+    async fn hearing(
+        answers: Vec<Result<&str, u16>>,
+    ) -> (
+        tempfile::TempDir,
+        StudioStore,
+        SecretStore,
+        String,
+        crate::ai::mock::MockProvider,
+    ) {
+        use crate::ai::mock::{MockProvider, MockRoute};
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = StudioStore::open_in_dir(dir.path().join("studio")).expect("store");
+        store.set_demo_providers(false);
+        let secrets = SecretStore::isolated_file(dir.path().join("secrets.env"));
+        let mut routes = vec![MockRoute::json(
+            "GET",
+            "/v1/models",
+            200,
+            json!({"object": "list", "data": [
+                {"id": "whisper-1", "object": "model", "owned_by": "openai"},
+                {"id": "gpt-6.2-sol", "object": "model", "owned_by": "openai"}
+            ]}),
+        )];
+        for answer in answers {
+            routes.push(match answer {
+                Ok(text) => {
+                    let words: Vec<serde_json::Value> = text
+                        .split_whitespace()
+                        .map(|w| json!({"word": w, "start": 1.0, "end": 1.1}))
+                        .collect();
+                    MockRoute::json(
+                        "POST",
+                        "/v1/audio/transcriptions",
+                        200,
+                        json!({"task": "transcribe", "duration": 3.0, "text": text, "words": words}),
+                    )
+                    .times(1)
+                }
+                Err(status) => MockRoute::json(
+                    "POST",
+                    "/v1/audio/transcriptions",
+                    status,
+                    json!({"error": {"message": "The server had an error."}}),
+                ),
+            });
+        }
+        let openai = MockProvider::start(routes).await;
+        store
+            .set_base_url_override("openai", &format!("{}/v1", openai.base_url))
+            .unwrap();
+        store
+            .connect_key(&secrets, "sk-proj-test-key", None)
+            .await
+            .expect("connects");
+        let proj = store.create_project("Harbor Light").expect("project");
+        (dir, store, secrets, proj.id, openai)
+    }
+
+    const FIRST_LINE: &str = "Nothing out there, Jonas.";
+    const SECOND_LINE: &str = "That's a K. The light's telling her to go ahead.";
+
+    fn two_lines() -> Vec<LineStretch> {
+        line_stretches(
+            &[
+                (0.0, 4.5, ""),
+                (4.5, 6.5, FIRST_LINE),
+                (6.5, 8.5, ""),
+                (8.5, 12.0, SECOND_LINE),
+            ],
+            12.0,
+        )
+    }
+
+    /// Live render 2026-12-22: one transcript of the whole film put the
+    /// second line right after the first, three seconds before its shot, and
+    /// the review called a correctly placed line misplaced. Heard shot by
+    /// shot, a line is where its audio is.
+    #[tokio::test]
+    async fn a_line_is_placed_by_the_stretch_it_was_heard_in() {
+        let (_dir, store, secrets, project, openai) =
+            hearing(vec![Ok(FIRST_LINE), Ok(SECOND_LINE)]).await;
+        let heard = store
+            .transcribe_master(
+                &secrets,
+                &project,
+                "video_1",
+                &silent_wav(12),
+                12.0,
+                &two_lines(),
+                false,
+            )
+            .await
+            .expect("transcript");
+        assert_eq!(heard.info.pieces, 2);
+        assert_eq!(heard.info.text, format!("{FIRST_LINE} {SECOND_LINE}"));
+        assert_eq!(heard.shots, [1, 3]);
+        assert_eq!(heard.note, None);
+        assert_eq!(openai.requests_to("/v1/audio/transcriptions").len(), 2);
+        // One job, and one cent, for the film: whisper-1 is $0.006 a minute
+        // and under seven seconds were sent.
+        let jobs = store.list_jobs(Some(&project), 10).expect("jobs");
+        assert_eq!(jobs.len(), 1, "{jobs:#?}");
+        assert_eq!(jobs[0].actual_cost_cents, Some(1));
+        assert_eq!((heard.cents, heard.cost_unknown), (1, false));
+
+        let check = |line: &str, a: f64, b: f64| {
+            check_dialogue_line("MARA", line, &heard.words, &heard.info.text, a, b)
+        };
+        let first = check(FIRST_LINE, 4.5, 6.5);
+        assert_eq!(first.verdict, DialogueVerdict::Ok, "{first:?}");
+        let second = check(SECOND_LINE, 8.5, 12.0);
+        assert_eq!(second.verdict, DialogueVerdict::Ok, "{second:?}");
+        // A line that really is in another shot is still caught.
+        let elsewhere = check(FIRST_LINE, 8.5, 12.0);
+        assert_eq!(
+            elsewhere.verdict,
+            DialogueVerdict::Misplaced,
+            "{elsewhere:?}"
+        );
+    }
+
+    /// A line that plays over the shot after its own, one with no line, is
+    /// out of place and not missing: when a line is not in its shot, the
+    /// shots either side are listened to as well.
+    #[tokio::test]
+    async fn a_line_not_in_its_shot_is_looked_for_either_side() {
+        let (_dir, store, secrets, project, openai) = hearing(vec![
+            Ok(""),          // the first line's own shot
+            Ok(""),          // the shots before it
+            Ok(FIRST_LINE),  // the shot after it
+            Ok(SECOND_LINE), // the second line's own shot
+        ])
+        .await;
+        let heard = store
+            .transcribe_master(
+                &secrets,
+                &project,
+                "video_1",
+                &silent_wav(12),
+                12.0,
+                &two_lines(),
+                false,
+            )
+            .await
+            .expect("transcript");
+        assert_eq!(openai.requests_to("/v1/audio/transcriptions").len(), 4);
+        assert_eq!(store.list_jobs(Some(&project), 10).expect("jobs").len(), 1);
+        let first =
+            check_dialogue_line("MARA", FIRST_LINE, &heard.words, &heard.info.text, 4.5, 6.5);
+        assert_eq!(first.verdict, DialogueVerdict::Misplaced, "{first:?}");
+        let at = first.found_at_s.expect("where it was heard");
+        assert!((6.5..8.5).contains(&at), "{at}");
+    }
+
+    /// The service gives out part way through. What was heard is kept and
+    /// paid for, and the shots that were not listened to are named, not
+    /// judged.
+    #[tokio::test]
+    async fn listening_cut_short_keeps_what_was_heard() {
+        let (_dir, store, secrets, project, _openai) =
+            hearing(vec![Ok(FIRST_LINE), Err(500)]).await;
+        let heard = store
+            .transcribe_master(
+                &secrets,
+                &project,
+                "video_1",
+                &silent_wav(12),
+                12.0,
+                &two_lines(),
+                false,
+            )
+            .await
+            .expect("what was heard");
+        assert_eq!(heard.shots, [1]);
+        assert_eq!(heard.info.text, FIRST_LINE);
+        let note = heard.note.clone().expect("a note");
+        assert!(note.contains("1 of 2"), "{note}");
+        let jobs = store.list_jobs(Some(&project), 10).expect("jobs");
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].status, crate::generation::JobStatus::Completed);
+        assert_eq!(jobs[0].actual_cost_cents, Some(heard.cents));
+        assert!(heard.cents >= 1);
+
+        // With nothing heard at all it is an error, as before.
+        let (_dir, store, secrets, project, _openai) = hearing(vec![Err(500)]).await;
+        let err = store
+            .transcribe_master(
+                &secrets,
+                &project,
+                "video_1",
+                &silent_wav(12),
+                12.0,
+                &two_lines(),
+                false,
+            )
+            .await
+            .expect_err("nothing heard");
+        assert!(matches!(err, CoreError::Provider(_)), "{err}");
+        let jobs = store.list_jobs(Some(&project), 10).expect("jobs");
+        assert_eq!(jobs[0].status, crate::generation::JobStatus::Failed);
+    }
+
+    /// The transcriber the filmmaker routed comes first, then one that
+    /// declares word timings, and a service with an account problem goes
+    /// last.
+    #[test]
+    fn transcribers_rank_by_route_then_what_they_declare() {
+        let model = |provider: &str, id: &str| ModelSpec {
+            capabilities: vec![ai::Capability::Transcribe],
+            ..ModelSpec::new(provider, id, id)
+        };
+        let mut timed = model("openai", "whisper-1");
+        timed.capabilities.push(ai::Capability::TranscribeWordTimes);
+        let models = vec![
+            model("openai", "gpt-transcribe"),
+            model("venice", "some-transcriber"),
+            timed,
+        ];
+        let ids = |v: Vec<ModelSpec>| v.into_iter().map(|m| m.model_id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(rank_transcribers(&models, &[], None)),
+            ["whisper-1", "gpt-transcribe", "some-transcriber"]
+        );
+        assert_eq!(
+            ids(rank_transcribers(
+                &models,
+                &[],
+                Some(("venice", "some-transcriber"))
+            )),
+            ["some-transcriber", "whisper-1", "gpt-transcribe"]
+        );
+        assert_eq!(
+            ids(rank_transcribers(&models, &["openai".to_string()], None)),
+            ["some-transcriber", "whisper-1", "gpt-transcribe"]
+        );
+    }
+
+    /// Reproduces the 2026-12-22 Venice baseline: every critique came back
+    /// HTTP 413, and the review still printed "overall 8.3/10" with one Low
+    /// note. A review that could not look at the pictures has to say so
+    /// where nobody can miss it.
+    #[tokio::test]
+    async fn a_review_whose_critic_failed_says_the_pictures_were_not_judged() {
+        use crate::ai::mock::{MockProvider, MockRoute};
+        use crate::production::CreateVideoRequest;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = StudioStore::open_in_dir(dir.path().join("studio")).expect("store");
+        store.set_demo_providers(false);
+        let secrets = SecretStore::isolated_file(dir.path().join("secrets.env"));
+        let critic = MockProvider::start(vec![
+            MockRoute::json(
+                "GET",
+                "/v1/models",
+                200,
+                json!({"data": [{"id": "claude-opus-5-5", "type": "model", "display_name": "Claude Opus 5.5",
+                                 "capabilities": {"structured_outputs": {"supported": true},
+                                                  "image_input": {"supported": true}}}],
+                       "has_more": false}),
+            ),
+            MockRoute {
+                status: 413,
+                ..MockRoute::bytes(
+                    "POST",
+                    "/v1/messages",
+                    "text/html",
+                    b"<html><head>\n<title>413 Request Entity Too Large</title>\n</head>\n<body>\n<h1>Error: Request Entity Too Large</h1>\n</body></html>".to_vec(),
+                )
+            },
+        ])
+        .await;
+        store
+            .set_base_url_override("anthropic", &critic.base_url)
+            .unwrap();
+        store
+            .connect_key(&secrets, "sk-ant-api03-test-key", None)
+            .await
+            .expect("critic connects");
+        let proj = store.create_project("Harbor Light").expect("project");
+        let video = store
+            .create_video(CreateVideoRequest {
+                project_id: proj.id.clone(),
+                title: "Harbor Light".to_string(),
+                synopsis: String::new(),
+                script_text:
+                    "INT. HARBOR OFFICE - NIGHT\n\nRain on the glass.\n\nMARA\nNothing out there.\n\nJONAS\nLook again.\n"
+                        .to_string(),
+            })
+            .expect("video");
+        let detail = store
+            .analyze_and_populate_video(&video.id, true)
+            .expect("analyze")
+            .detail;
+        let n = detail.shots.len() as u32;
+        assert!(n >= 2);
+
+        let review = store
+            .review_video(
+                &secrets,
+                &video.id,
+                ReviewOptions {
+                    out_dir: Some(dir.path().join("out")),
+                    ..ReviewOptions::default()
+                },
+            )
+            .await
+            .expect("review");
+
+        assert_eq!(review.scores.shots_not_judged, Some(n));
+        assert!(review.scores.identity.is_none());
+        let unjudged: Vec<&ReviewIssue> = review
+            .issues
+            .iter()
+            .filter(|i| i.category == IssueCategory::Pipeline && i.severity == Severity::High)
+            .collect();
+        assert_eq!(unjudged.len(), n as usize, "{:#?}", review.issues);
+        for issue in &unjudged {
+            assert!(
+                issue.detail.starts_with("The pictures were not judged: "),
+                "{}",
+                issue.detail
+            );
+            assert!(issue.detail.contains("413 Request Entity Too Large"));
+            assert!(!issue.detail.contains('<') && !issue.detail.contains('\n'));
+        }
+        let md = render_markdown(&review);
+        assert!(
+            md.contains(&format!("The pictures in {n} of {n} shots were not judged")),
+            "{md}"
+        );
+    }
+
+    /// The critic is shown the whole cast, must name every person, and a
+    /// stranger in the lead's close-up is a High issue even when the critic
+    /// itself scores identity 10 (as it did for the 2026-12-17 render).
+    #[tokio::test]
+    async fn a_generous_critic_cannot_pass_a_stranger_as_the_lead() {
+        use crate::production::CreateVideoRequest;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = StudioStore::open_in_dir(dir.path().join("studio")).expect("store");
+        store.set_demo_providers(true);
+        let secrets = SecretStore::isolated_file(dir.path().join("secrets.env"));
+        let answer = json!({
+            "scores": {"identity": 10, "wardrobe": 9, "location": 9, "adherence": 9,
+                       "composition": 8, "artifacts": 9},
+            "people": [{"who": "unknown", "description": "woman, 20s, blonde bob",
+                        "matches_reference": "no_reference"}],
+            "issues": [],
+            "summary": "Clean close-up."
+        })
+        .to_string();
+        let critic = crate::generation::tests::anthropic_mock(&answer).await;
+        store
+            .set_base_url_override("anthropic", &critic.base_url)
+            .unwrap();
+        store
+            .connect_key(&secrets, "sk-ant-api03-test-key", None)
+            .await
+            .expect("critic connects");
+
+        let proj = store.create_project("Harbor Light").expect("project");
+        let video = store
+            .create_video(CreateVideoRequest {
+                project_id: proj.id.clone(),
+                title: "Harbor Light".to_string(),
+                synopsis: String::new(),
+                script_text: "INT. HARBOR OFFICE - NIGHT\n\nRain on the glass.\n\nMARA\nNothing out there.\n\nJONAS\nLook again.\n\nILYA\nShe is right.\n\nTOMAS\nQuiet.\n"
+                    .to_string(),
+            })
+            .expect("video");
+        let detail = store
+            .analyze_and_populate_video(&video.id, true)
+            .expect("analyze")
+            .detail;
+        // Every cast member has a face on file.
+        let png = dir.path().join("face.png");
+        for (i, e) in store
+            .list_library_elements(Some(&proj.id), true, None)
+            .unwrap()
+            .iter()
+            .filter(|e| e.kind == ElementKind::Character)
+            .enumerate()
+        {
+            media::generate_demo_image(
+                &png,
+                ["#aa3311", "#11aa33", "#3311aa", "#aaaa11"][i % 4],
+                320,
+                320,
+            )
+            .expect("face");
+            let asset = store
+                .import_media_file(&png, Some(&proj.id), "test", "{}")
+                .expect("import");
+            store
+                .add_element_asset(&e.id, &asset.id, "Headshot", true)
+                .expect("attach");
+        }
+
+        let review = store
+            .review_video(
+                &secrets,
+                &video.id,
+                ReviewOptions {
+                    out_dir: Some(dir.path().join("out")),
+                    ..ReviewOptions::default()
+                },
+            )
+            .await
+            .expect("review");
+
+        let mara_shot = detail
+            .shots
+            .iter()
+            .position(|s| s.dialogue_speaker == "Mara")
+            .expect("MARA's close-up");
+        let v = review.shots[mara_shot].vision.as_ref().expect("critique");
+        assert!(!v.placeholder);
+        assert!(
+            v.scores.identity <= WRONG_PERSON_IDENTITY_CAP,
+            "the critic said 10, the account says otherwise: {}",
+            v.scores.identity
+        );
+        assert_eq!(v.unexpected_people, 1);
+        assert_eq!(v.people[0].who, PERSON_UNKNOWN);
+        let n = detail.shots[mara_shot].shot_number;
+        assert!(
+            review.issues.iter().any(|i| i.shot_number == Some(n)
+                && i.category == IssueCategory::Identity
+                && i.severity == Severity::High
+                && i.detail.contains("Mara")
+                && i.detail.contains("blonde bob")),
+            "{:#?}",
+            review.issues
+        );
+
+        // What the critic was sent for that shot.
+        let sent = critic
+            .requests_to("/v1/messages")
+            .into_iter()
+            .map(|r| r.json())
+            .find(|b| b.to_string().contains("Mara Close-Up"))
+            .expect("MARA's critique");
+        let body = sent.to_string();
+        // The whole cast is named and offered, not only who the shot calls for.
+        for name in ["Mara", "Jonas", "Ilya", "Tomas"] {
+            assert!(
+                body.contains(&format!("reference for character {name}.")),
+                "{name}: {body}"
+            );
+        }
+        assert!(body.contains("name each person as one of:"), "{body}");
+        let who = &sent["output_config"]["format"]["schema"]["properties"]["people"]["items"]["properties"]
+            ["who"]["enum"];
+        assert_eq!(who.as_array().map(Vec::len), Some(6), "{who}");
+        // Three frames and four faces do not fit in six images: the frames
+        // share one sheet so that no face is dropped.
+        assert_eq!(body.matches("\"type\":\"image\"").count(), 5, "{body}");
+        assert!(body.contains("side by side in time order"), "{body}");
+        assert!(
+            body.contains("Image 2: reference for character Mara."),
+            "{body}"
+        );
+    }
+
+    fn line(shot: u32, speaker: &str, voice: Option<&str>) -> SpokenLine {
+        SpokenLine {
+            shot_number: shot,
+            speaker: speaker.into(),
+            voice: voice.map(str::to_string),
+            by_video_model: false,
+        }
+    }
+
+    /// The 2026-12-17 render: every character spoke as "Aiden".
+    #[test]
+    fn characters_sharing_a_voice_is_a_high_issue() {
+        let (found, score) = check_voices(&[
+            line(2, "MARA", Some("tts-qwen3/Aiden")),
+            line(3, "JONAS", Some("tts-qwen3/Aiden")),
+            line(4, "MARA", Some("tts-qwen3/Aiden")),
+            line(5, "JONAS", Some("tts-qwen3/Aiden")),
+        ]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        let (shot, sev, detail, _) = &found[0];
+        assert_eq!((*shot, *sev), (None, Severity::High));
+        assert!(
+            detail.contains("MARA and JONAS share one voice"),
+            "{detail}"
+        );
+        // MARA keeps the voice; both of JONAS's lines are wrong.
+        assert_eq!(score, Some(5.0));
+    }
+
+    #[test]
+    fn voice_check_rules() {
+        // One voice each, different voices: clean.
+        let (found, score) = check_voices(&[
+            line(1, "MARA", Some("kokoro/af_bella")),
+            line(2, "JONAS", Some("kokoro/am_adam")),
+            line(3, "mara", Some("kokoro/af_bella")),
+        ]);
+        assert!(found.is_empty(), "{found:?}");
+        assert_eq!(score, Some(10.0));
+
+        // A character whose voice changes: the odd line is named.
+        let (found, score) = check_voices(&[
+            line(1, "MARA", Some("kokoro/af_bella")),
+            line(2, "MARA", Some("kokoro/af_bella")),
+            line(3, "MARA", Some("qwen3/Vivian")),
+            line(4, "JONAS", Some("kokoro/am_adam")),
+        ]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1, Severity::High);
+        assert!(found[0].2.contains("MARA speaks in 2 different voices"));
+        assert!(
+            found[0].2.contains("qwen3/Vivian in shot 3"),
+            "{}",
+            found[0].2
+        );
+        assert_eq!(score, Some(7.5));
+
+        // A line the video model voiced is not the cast voice.
+        let mut joint = line(2, "MARA", None);
+        joint.by_video_model = true;
+        let (found, score) = check_voices(&[line(1, "MARA", Some("kokoro/af_bella")), joint]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1, Severity::Medium);
+        assert!(found[0].2.contains("voiced by the video model in shot 2"));
+        assert_eq!(score, Some(5.0));
+
+        // Nothing known: nothing claimed.
+        assert_eq!(check_voices(&[line(1, "MARA", None)]), (Vec::new(), None));
+        assert_eq!(check_voices(&[]), (Vec::new(), None));
+    }
+
+    /// How the film holds together counts for a fifth of the overall score
+    /// when all three of its dimensions were measured, and for
+    /// proportionally less when fewer were: one clean dimension is thin
+    /// evidence and must not lift a film of bad shots.
+    #[test]
+    fn overall_leans_on_continuity_only_as_far_as_it_was_measured() {
+        // Nothing measured across shots: the shots' mean stands.
+        assert_eq!(overall_score(3.0, [None, None, None]), (3.0, None));
+        // Pacing alone, spotless: a third of the weight, not all of it.
+        let (overall, continuity) = overall_score(3.0, [None, None, Some(10.0)]);
+        assert_eq!(continuity, Some(10.0));
+        assert!(
+            (overall - (3.0 + (10.0 - 3.0) * 0.2 / 3.0)).abs() < 1e-4,
+            "{overall}"
+        );
+        assert!(overall < 3.5);
+        // All three: the full fifth.
+        let (overall, continuity) = overall_score(9.0, [Some(4.0), Some(5.0), Some(9.0)]);
+        assert_eq!(continuity, Some(6.0));
+        assert!(
+            (overall - (0.8 * 9.0 + 0.2 * 6.0)).abs() < 1e-4,
+            "{overall}"
+        );
+    }
+
+    #[test]
+    fn pacing_check_rules() {
+        let shot = |n, duration_ms, held_ms, speech_ms: Option<u32>, words| PacingInput {
+            shot_number: n,
+            duration_ms,
+            held_ms,
+            speech_ms,
+            speech_lead_ms: if speech_ms.is_some() { 200 } else { 0 },
+            words,
+        };
+        // A well-cut scene: nothing to say.
+        let (found, score) = check_pacing(&[
+            shot(1, 2500, 0, None, 0),
+            shot(2, 2600, 0, Some(2100), 6),
+            shot(3, 4100, 0, Some(3600), 9),
+        ]);
+        assert!(found.is_empty(), "{found:?}");
+        assert_eq!(score, Some(10.0));
+
+        let (found, score) = check_pacing(&[
+            // The take ran out a second before the line did.
+            shot(1, 4000, 1000, Some(4000), 9),
+            // Three seconds of nothing after a short line.
+            shot(2, 5000, 0, Some(1500), 4),
+            // Twelve words in a second and a half.
+            shot(3, 2000, 0, Some(1500), 12),
+            // A flash of a shot.
+            shot(4, 400, 0, None, 0),
+        ]);
+        let by_shot =
+            |n: u32| -> Vec<&Finding> { found.iter().filter(|f| f.0 == Some(n)).collect() };
+        assert_eq!(by_shot(1)[0].1, Severity::High);
+        assert!(by_shot(1)[0].2.contains("holds for 1.0s"));
+        assert_eq!(by_shot(2)[0].1, Severity::Low);
+        assert!(by_shot(2)[0].2.contains("3.3s of nothing"));
+        assert_eq!(by_shot(3)[0].1, Severity::Medium);
+        assert!(by_shot(3)[0].2.contains("rushed"));
+        assert!(by_shot(4)[0].2.contains("too short to read"));
+        // 1 + 0.3 + 0.6 + 0.3 of four shots lost.
+        assert!((score.unwrap() - 10.0 * (1.0 - 2.2 / 4.0)).abs() < 1e-3);
+
+        // Five line shots of one length: the metronome.
+        let even: Vec<PacingInput> = (1..=5).map(|n| shot(n, 3000, 0, Some(2500), 7)).collect();
+        let (found, _) = check_pacing(&even);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].0.is_none() && found[0].2.contains("one rhythm"));
+        assert_eq!(check_pacing(&[]), (Vec::new(), None));
+    }
+
+    #[test]
+    fn consistency_is_the_share_of_matching_shots() {
+        assert_eq!(consistency_score(0, 0), 10.0);
+        assert_eq!(consistency_score(4, 0), 10.0);
+        assert_eq!(consistency_score(4, 1), 7.5);
+        assert_eq!(consistency_score(2, 2), 0.0);
+    }
+
+    /// Each shot passes the critic alone; only putting the appearances side
+    /// by side shows that one of them is a different woman.
+    #[tokio::test]
+    async fn cross_shot_pass_names_the_shot_where_the_lead_changes_face() {
+        use crate::ai::mock::{MockProvider, MockRoute};
+        use crate::production::CreateVideoRequest;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = StudioStore::open_in_dir(dir.path().join("studio")).expect("store");
+        store.set_demo_providers(true);
+        let secrets = SecretStore::isolated_file(dir.path().join("secrets.env"));
+        let message = |text: String| {
+            MockRoute::json(
+                "POST",
+                "/v1/messages",
+                200,
+                json!({"model": "claude-opus-5-5", "stop_reason": "end_turn",
+                       "content": [{"type": "text", "text": text}],
+                       "usage": {"input_tokens": 40, "output_tokens": 25}}),
+            )
+        };
+        // The per-shot critic is content with every shot.
+        let content = json!({
+            "scores": {"identity": 9, "wardrobe": 9, "location": 9, "adherence": 9,
+                       "composition": 8, "artifacts": 9},
+            "people": [{"who": "Mara", "description": "woman, 40s", "matches_reference": "yes"}],
+            "issues": [],
+            "summary": "Fine."
+        })
+        .to_string();
+        let same = json!({"choice": "same person", "reason": "Same face and hair."}).to_string();
+        let different = json!({"choice": "different person",
+            "reason": "The woman in image 2 is blonde and about twenty years younger."})
+        .to_string();
+        let judge = MockProvider::start(vec![
+            MockRoute::json(
+                "GET",
+                "/v1/models",
+                200,
+                json!({"data": [{"id": "claude-opus-5-5", "type": "model", "display_name": "Claude Opus 5.5",
+                                 "capabilities": {"structured_outputs": {"supported": true},
+                                                  "image_input": {"supported": true}}}],
+                       "has_more": false}),
+            ),
+            // Five shots critiqued, then MARA's three appearances compared.
+            message(content).times(5),
+            message(same.clone()).times(1),
+            message(different).times(1),
+            message(same),
+        ])
+        .await;
+        store
+            .set_base_url_override("anthropic", &judge.base_url)
+            .unwrap();
+        store
+            .connect_key(&secrets, "sk-ant-api03-test-key", None)
+            .await
+            .expect("judge connects");
+
+        let proj = store.create_project("Harbor Light").expect("project");
+        let video = store
+            .create_video(CreateVideoRequest {
+                project_id: proj.id.clone(),
+                title: "Harbor Light".to_string(),
+                synopsis: String::new(),
+                script_text: "INT. HARBOR OFFICE - NIGHT\n\nRain on the glass.\n\nMARA\nNothing out there.\n\nJONAS\nLook again.\n\nMARA\nI did.\n\nMARA\nTwice.\n"
+                    .to_string(),
+            })
+            .expect("video");
+        let detail = store
+            .analyze_and_populate_video(&video.id, true)
+            .expect("analyze")
+            .detail;
+        assert_eq!(detail.shots.len(), 5);
+        let mara = store
+            .list_library_elements(Some(&proj.id), true, None)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "Mara")
+            .expect("MARA");
+        let png = dir.path().join("face.png");
+        media::generate_demo_image(&png, "#aa3311", 320, 320).expect("face");
+        let asset = store
+            .import_media_file(&png, Some(&proj.id), "test", "{}")
+            .expect("import");
+        store
+            .add_element_asset(&mara.id, &asset.id, "Headshot", true)
+            .expect("attach");
+
+        let review = store
+            .review_video(&secrets, &video.id, ReviewOptions::default())
+            .await
+            .expect("review");
+
+        let mara_shots: Vec<u32> = detail
+            .shots
+            .iter()
+            .filter(|s| s.dialogue_speaker == "Mara")
+            .map(|s| s.shot_number)
+            .collect();
+        assert_eq!(mara_shots.len(), 3);
+        // JONAS appears once: nothing to compare.
+        assert_eq!(
+            review.cast_consistency.len(),
+            1,
+            "{:?}",
+            review.cast_consistency
+        );
+        let c = &review.cast_consistency[0];
+        assert_eq!(c.character, "Mara");
+        assert_eq!(c.compared_with, "reference");
+        assert_eq!(c.shots_checked, mara_shots);
+        assert_eq!(c.outliers.len(), 1);
+        assert_eq!(c.outliers[0].shot_number, mara_shots[1]);
+        assert!((c.score - 10.0 * 2.0 / 3.0).abs() < 1e-3);
+
+        // The outlier is a High issue that says what differs, and the shot's
+        // own identity score no longer stands.
+        assert!(
+            review
+                .issues
+                .iter()
+                .any(|i| i.shot_number == Some(mara_shots[1])
+                    && i.category == IssueCategory::Identity
+                    && i.severity == Severity::High
+                    && i.detail.contains("blonde")
+                    && i.detail.contains("their reference")),
+            "{:#?}",
+            review.issues
+        );
+        let by_number = |n: u32| {
+            review
+                .shots
+                .iter()
+                .find(|s| s.shot_number == n)
+                .and_then(|s| s.vision.as_ref())
+                .expect("critique")
+        };
+        assert!(by_number(mara_shots[1]).scores.identity <= WRONG_PERSON_IDENTITY_CAP);
+        assert_eq!(by_number(mara_shots[0]).scores.identity, 9.0);
+
+        // Each comparison is one judgement call on two images.
+        let asked: Vec<_> = judge
+            .requests_to("/v1/messages")
+            .into_iter()
+            .map(|r| r.json().to_string())
+            .filter(|b| b.contains("the same person as in image 1?"))
+            .collect();
+        assert_eq!(asked.len(), 3);
+        assert!(
+            asked
+                .iter()
+                .all(|b| b.matches("\"type\":\"image\"").count() == 2)
+        );
+        let calls = review
+            .cost
+            .job_ids
+            .iter()
+            .filter(|id| store.get_job(id).unwrap().task == Some(ProductionTask::Decide))
+            .count();
+        assert_eq!(calls, 3, "judgement calls are on the ledger");
+
+        // The scorecard carries it.
+        let cross = review.scores.cross_shot_identity.expect("cross-shot score");
+        assert!((cross - 10.0 * 2.0 / 3.0).abs() < 1e-3);
+        assert!(review.scores.continuity.is_some());
+        // The mock critic sees MARA in all five shots; two do not call for her.
+        assert_eq!(review.scores.unexpected_people, Some(2));
+        // Two of five shots show somebody extra, and that counts against
+        // how the film holds together.
+        assert_eq!(review.scores.expected_cast, Some(6.0));
+        assert_eq!(expected_cast_score(11, 3), Some(10.0 * 8.0 / 11.0));
+        assert_eq!(expected_cast_score(0, 0), None);
+        let md = render_markdown(&review);
+        assert!(md.contains("only the cast on screen 6.0"), "{md}");
+        assert!(md.contains("## Cast across shots"), "{md}");
+        assert!(md.contains("Holds together"), "{md}");
+    }
+
+    /// A costume linked to a shot is what wardrobe is judged against, and a
+    /// creature is cast like anyone else: both reach the critic.
+    #[tokio::test]
+    async fn the_critic_sees_the_costume_and_counts_a_creature_as_cast() {
+        use crate::library::CreateElementRequest;
+        use crate::production::{CreateVideoRequest, UpdateShotRequest};
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = StudioStore::open_in_dir(dir.path().join("studio")).expect("store");
+        store.set_demo_providers(true);
+        let secrets = SecretStore::isolated_file(dir.path().join("secrets.env"));
+        let answer = json!({
+            "scores": {"identity": 9, "wardrobe": 9, "location": 9, "adherence": 9,
+                       "composition": 8, "artifacts": 9},
+            "people": [
+                {"who": "Mara", "description": "woman, 40s", "matches_reference": "yes"},
+                {"who": "The Hound", "description": "grey wolfhound", "matches_reference": "yes"}
+            ],
+            "issues": [],
+            "summary": "Fine."
+        })
+        .to_string();
+        let critic = crate::generation::tests::anthropic_mock(&answer).await;
+        store
+            .set_base_url_override("anthropic", &critic.base_url)
+            .unwrap();
+        store
+            .connect_key(&secrets, "sk-ant-api03-test-key", None)
+            .await
+            .expect("critic connects");
+
+        let proj = store.create_project("Harbor Light").expect("project");
+        let video = store
+            .create_video(CreateVideoRequest {
+                project_id: proj.id.clone(),
+                title: "Harbor Light".to_string(),
+                synopsis: String::new(),
+                script_text: "INT. HARBOR OFFICE - NIGHT\n\nMARA\nNothing out there.\n".to_string(),
+            })
+            .expect("video");
+        let detail = store
+            .analyze_and_populate_video(&video.id, true)
+            .expect("analyze")
+            .detail;
+        let png = dir.path().join("ref.png");
+        let with_image = |kind, name: &str, colour: &str| {
+            let el = store
+                .create_library_element(CreateElementRequest {
+                    project_id: Some(proj.id.clone()),
+                    kind,
+                    name: name.into(),
+                    description: String::new(),
+                    prompt_notes: String::new(),
+                    initial_asset_ids: Vec::new(),
+                })
+                .expect("element");
+            media::generate_demo_image(&png, colour, 320, 320).expect("image");
+            let asset = store
+                .import_media_file(&png, Some(&proj.id), "test", "{}")
+                .expect("import");
+            store
+                .add_element_asset(&el.id, &asset.id, "Reference", true)
+                .expect("attach");
+            el.id
+        };
+        let coat = with_image(ElementKind::Costume, "Yellow raincoat", "#ddcc11");
+        let hound = with_image(ElementKind::Creature, "The Hound", "#777777");
+        let shot = detail
+            .shots
+            .iter()
+            .find(|s| s.dialogue_speaker == "Mara")
+            .expect("MARA's shot");
+        let mut linked = shot.linked_element_ids.clone();
+        linked.extend([coat, hound]);
+        store
+            .update_shot(UpdateShotRequest {
+                sync_strategy: None,
+                shot_id: shot.id.clone(),
+                title: shot.title.clone(),
+                description: shot.description.clone(),
+                dialogue_speaker: shot.dialogue_speaker.clone(),
+                dialogue_line: shot.dialogue_line.clone(),
+                framing: shot.framing.clone(),
+                camera_movement: shot.camera_movement.clone(),
+                lens_mm: shot.lens_mm,
+                lighting_note: shot.lighting_note.clone(),
+                duration_ms: shot.duration_ms,
+                linked_element_ids: linked,
+                linked_collection_ids: shot.linked_collection_ids.clone(),
+            })
+            .expect("link costume and creature");
+
+        let review = store
+            .review_video(
+                &secrets,
+                &video.id,
+                ReviewOptions {
+                    transcribe: false,
+                    ..ReviewOptions::default()
+                },
+            )
+            .await
+            .expect("review");
+
+        let sent = critic.requests_to("/v1/messages")[0].json();
+        let body = sent.to_string();
+        assert!(
+            body.contains("Yellow raincoat"),
+            "the costume reference was not sent"
+        );
+        let who = sent["output_config"]["format"]["schema"]["properties"]["people"]["items"]
+            ["properties"]["who"]["enum"]
+            .to_string();
+        assert!(who.contains("The Hound"), "{who}");
+        assert!(
+            !review
+                .issues
+                .iter()
+                .any(|i| i.detail.contains("The Hound") || i.detail.contains("Mara")),
+            "{:#?}",
+            review.issues
+        );
+    }
+
+    /// The cross-shot pass pays per comparison, so it keeps what it has
+    /// learned when a later call fails, and a shot where the character
+    /// cannot be seen well enough is left out instead of called an impostor.
+    #[tokio::test]
+    async fn cross_shot_pass_keeps_its_verdicts_and_skips_what_it_cannot_see() {
+        use crate::ai::mock::{MockProvider, MockRoute};
+        use crate::production::CreateVideoRequest;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = StudioStore::open_in_dir(dir.path().join("studio")).expect("store");
+        store.set_demo_providers(true);
+        let secrets = SecretStore::isolated_file(dir.path().join("secrets.env"));
+        let message = |text: String| {
+            MockRoute::json(
+                "POST",
+                "/v1/messages",
+                200,
+                json!({"model": "claude-opus-5-5", "stop_reason": "end_turn",
+                       "content": [{"type": "text", "text": text}],
+                       "usage": {"input_tokens": 40, "output_tokens": 25}}),
+            )
+        };
+        let answer =
+            |choice: &str, reason: &str| json!({"choice": choice, "reason": reason}).to_string();
+        let judge = MockProvider::start(vec![
+            MockRoute::json(
+                "GET",
+                "/v1/models",
+                200,
+                json!({"data": [{"id": "claude-opus-5-5", "type": "model", "display_name": "Claude Opus 5.5",
+                                 "capabilities": {"structured_outputs": {"supported": true},
+                                                  "image_input": {"supported": true}}}],
+                       "has_more": false}),
+            ),
+            // Four shots critiqued, then MARA's four appearances compared.
+            message(
+                json!({
+                    "scores": {"identity": 9, "wardrobe": 9, "location": 9, "adherence": 9,
+                               "composition": 8, "artifacts": 9},
+                    "people": [{"who": "Mara", "description": "woman, 40s",
+                                "matches_reference": "yes"}],
+                    "issues": [],
+                    "summary": "Fine."
+                })
+                .to_string(),
+            )
+            .times(4),
+            message(answer("same person", "Same face and hair.")).times(1),
+            message(answer("cannot tell", "She has her back to the camera.")).times(1),
+            message(answer("different person", "The woman in image 2 is blonde.")).times(1),
+            // The account gives out before the fourth comparison.
+            MockRoute::json(
+                "POST",
+                "/v1/messages",
+                400,
+                json!({"type": "error", "error": {"type": "invalid_request_error",
+                       "message": "Your credit balance is too low to access the Anthropic API."}}),
+            ),
+        ])
+        .await;
+        store
+            .set_base_url_override("anthropic", &judge.base_url)
+            .unwrap();
+        store
+            .connect_key(&secrets, "sk-ant-api03-test-key", None)
+            .await
+            .expect("judge connects");
+
+        let proj = store.create_project("Harbor Light").expect("project");
+        let video = store
+            .create_video(CreateVideoRequest {
+                project_id: proj.id.clone(),
+                title: "Harbor Light".to_string(),
+                synopsis: String::new(),
+                script_text: "INT. HARBOR OFFICE - NIGHT\n\nMARA\nNothing out there.\n\nMARA\nI looked.\n\nMARA\nTwice.\n\nMARA\nGo home.\n"
+                    .to_string(),
+            })
+            .expect("video");
+        let detail = store
+            .analyze_and_populate_video(&video.id, true)
+            .expect("analyze")
+            .detail;
+        let mara = store
+            .list_library_elements(Some(&proj.id), true, None)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "Mara")
+            .expect("MARA");
+        let png = dir.path().join("face.png");
+        media::generate_demo_image(&png, "#aa3311", 320, 320).expect("face");
+        let asset = store
+            .import_media_file(&png, Some(&proj.id), "test", "{}")
+            .expect("import");
+        store
+            .add_element_asset(&mara.id, &asset.id, "Headshot", true)
+            .expect("attach");
+        let shots: Vec<u32> = detail
+            .shots
+            .iter()
+            .filter(|s| s.dialogue_speaker == "Mara")
+            .map(|s| s.shot_number)
+            .collect();
+        assert_eq!(shots.len(), 4);
+
+        let review = store
+            .review_video(
+                &secrets,
+                &video.id,
+                ReviewOptions {
+                    transcribe: false,
+                    ..ReviewOptions::default()
+                },
+            )
+            .await
+            .expect("review");
+
+        assert_eq!(review.cast_consistency.len(), 1, "{:?}", review.notes);
+        let c = &review.cast_consistency[0];
+        assert_eq!(c.shots_checked, vec![shots[0], shots[2]]);
+        assert_eq!(c.not_judged, vec![shots[1]]);
+        assert_eq!(c.outliers.len(), 1);
+        assert_eq!(c.outliers[0].shot_number, shots[2]);
+        assert!((c.score - 5.0).abs() < 1e-3);
+        // The unseen shot is not blamed.
+        assert!(
+            !review
+                .issues
+                .iter()
+                .any(|i| i.shot_number == Some(shots[1]) && i.category == IssueCategory::Identity),
+            "{:#?}",
+            review.issues
+        );
+        let stopped: Vec<&String> = review
+            .notes
+            .iter()
+            .filter(|n| n.contains("cross-shot identity check stopped early"))
+            .collect();
+        assert_eq!(stopped.len(), 1, "{:?}", review.notes);
     }
 
     #[tokio::test]

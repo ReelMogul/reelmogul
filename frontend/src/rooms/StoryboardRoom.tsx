@@ -26,11 +26,14 @@ import type {
   Video,
   VideoDetail,
 } from "../api/types";
+import { CastNotice } from "../components/character/CastNotice";
 import { authorizeGenerationSpend } from "../lib/confirmSpend";
+import type { RoomId } from "../lib/rooms";
 import { blobMediaUrl, fileToBase64 } from "../lib/mediaUrl";
 
 interface StoryboardRoomProps {
   activeProject: Project | null;
+  onNavigate: (room: RoomId) => void;
   onProjectMutated: () => Promise<void>;
 }
 
@@ -54,6 +57,7 @@ const MAX_UPLOAD_BYTES = 48 * 1024 * 1024;
 
 export function StoryboardRoom({
   activeProject,
+  onNavigate,
   onProjectMutated,
 }: StoryboardRoomProps) {
   const [videos, setVideos] = useState<Video[]>([]);
@@ -506,6 +510,12 @@ export function StoryboardRoom({
           </button>
         </div>
       </div>
+
+      <CastNotice
+        videoId={detail?.video.id ?? null}
+        refreshKey={detail}
+        onOpenStudio={() => onNavigate("character-studio")}
+      />
 
       {error && (
         <div

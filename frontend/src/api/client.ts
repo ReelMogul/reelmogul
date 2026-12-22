@@ -5,6 +5,21 @@ import { invoke } from "@tauri-apps/api/core";
 import { setMediaBaseUrl } from "../lib/mediaUrl";
 import type {
   ApplyDirectorProposalResult,
+  AutoCastPlan,
+  AutoCastResult,
+  FilmCallSheet,
+  CandidateState,
+  CastMember,
+  CastWarning,
+  CastingCandidate,
+  CastingRound,
+  CharacterCasting,
+  CharacterSheet,
+  CharacterTraits,
+  ViewRole,
+  VoiceAudition,
+  VoiceChoice,
+  VoicePick,
   AssembleMasterResult,
   AssemblyConfig,
   AssemblyTrackResult,
@@ -23,6 +38,7 @@ import type {
   GeneratedTakeResult,
   GenerationJob,
   GenerationJobResult,
+  StudioNeed,
   ImportLibraryResult,
   ImportProjectResult,
   LibraryElement,
@@ -50,6 +66,7 @@ import type {
   StylePreset,
   SubmitJobRequest,
   Take,
+  TakeProblem,
   TaskRoute,
   UpdateAssemblyRequest,
   UpdateElementRequest,
@@ -262,14 +279,88 @@ export const api = {
       characterElementId,
       ...(voiceElementId ? { voiceElementId } : {}),
     }),
-  setVoiceCasting: (voiceElementId: string, providerId: string, voiceId: string) =>
+  setVoiceCasting: (
+    voiceElementId: string,
+    providerId: string,
+    modelId: string,
+    voiceId: string,
+  ) =>
     callApi<VoiceCasting>("set_voice_casting", {
       voiceElementId,
       providerId,
+      modelId,
       voiceId,
     }),
   getVoiceCasting: (voiceElementId: string) =>
     callApi<VoiceCasting>("get_voice_casting", { voiceElementId }),
+
+  // Character Studio
+  getCastList: (projectId: string) =>
+    callApi<CastMember[]>("get_cast_list", { projectId }),
+  getCastWarnings: (videoId: string) =>
+    callApi<CastWarning[]>("get_cast_warnings", { videoId }),
+  getCharacterCasting: (elementId: string) =>
+    callApi<CharacterCasting>("get_character_casting", { elementId }),
+  setCharacterTraits: (elementId: string, traits: CharacterTraits) =>
+    callApi<CharacterSheet>("set_character_traits", { elementId, traits }),
+  draftCharacterBrief: (elementId: string, confirmPaid = false) =>
+    callApi<CharacterTraits>("draft_character_brief", { elementId, confirmPaid }),
+  /** Returns at once; the headshots land on the round as each finishes. */
+  openCastingRound: (
+    elementId: string,
+    opts: { note?: string; count?: number; callBack?: string[]; confirmPaid?: boolean } = {},
+  ) =>
+    callApi<CastingRound>("open_casting_round", {
+      elementId,
+      note: opts.note ?? "",
+      count: opts.count ?? null,
+      callBack: opts.callBack ?? [],
+      confirmPaid: opts.confirmPaid ?? false,
+    }),
+  retryCastingCandidate: (candidateId: string, confirmPaid = false) =>
+    callApi<CastingCandidate>("retry_casting_candidate", { candidateId, confirmPaid }),
+  markCastingCandidate: (candidateId: string, state: CandidateState) =>
+    callApi<CastingCandidate>("mark_casting_candidate", { candidateId, state }),
+  castCandidate: (candidateId: string) =>
+    callApi<CharacterCasting>("cast_candidate", { candidateId }),
+  generateIdentityView: (elementId: string, view: ViewRole, confirmPaid = false) =>
+    callApi<CharacterCasting>("generate_identity_view", { elementId, view, confirmPaid }),
+  getVoiceChoices: (elementId: string) =>
+    callApi<VoiceChoice[]>("get_voice_choices", { elementId }),
+  auditionVoice: (
+    elementId: string,
+    voice: VoicePick,
+    line: string | null = null,
+    confirmPaid = false,
+  ) => callApi<VoiceAudition>("audition_voice", { elementId, voice, line, confirmPaid }),
+  castVoice: (elementId: string, voice: VoicePick) =>
+    callApi<CharacterCasting>("cast_voice", { elementId, voice }),
+  confirmCast: (elementId: string) =>
+    callApi<CharacterCasting>("confirm_cast", { elementId }),
+  lockCast: (elementId: string) => callApi<CharacterCasting>("lock_cast", { elementId }),
+  /** What `autoCast` would do now and about what it would cost. Spends nothing. */
+  autoCastPlan: (projectId: string, allowPlaceholder = false) =>
+    callApi<AutoCastPlan>("auto_cast_plan", { projectId, allowPlaceholder }),
+  /**
+   * `approvedCents`: what the filmmaker said yes to after seeing the plan's
+   * estimate. A pass estimated above it does nothing.
+   * `allowPlaceholder`: the filmmaker asked, so the demo's pictures will do.
+   */
+  autoCast: (
+    projectId: string,
+    opts: { approvedCents?: number; allowPlaceholder?: boolean } = {},
+  ) =>
+    callApi<AutoCastResult>("auto_cast", {
+      projectId,
+      approvedCents: opts.approvedCents ?? 0,
+      allowPlaceholder: opts.allowPlaceholder ?? false,
+    }),
+  /** The call sheet for a project: what the film asks of each need. */
+  getFilmCallSheet: (projectId: string | null) =>
+    callApi<FilmCallSheet>("get_film_call_sheet", { projectId }),
+  /** One small real job for a need, as proof its service works. */
+  testNeed: (need: StudioNeed, confirmPaid = false) =>
+    callApi<GenerationJobResult>("test_need", { need, confirmPaid }),
   getBudgetSummary: () => callApi<BudgetSummary>("get_budget_summary"),
   updateBudgetLimit: (limitCents: number) =>
     callApi<BudgetSummary>("update_budget_limit", { limitCents }),
@@ -469,6 +560,9 @@ export const api = {
     callApi<MediaAsset>("render_video_animatic", { videoId }),
   getProductionGuide: (projectId: string) =>
     callApi<ProductionGuide>("get_production_guide", { projectId }),
+  /** Shots whose latest video take failed, with why. */
+  listTakeProblems: (videoId: string) =>
+    callApi<TakeProblem[]>("list_take_problems", { videoId }),
   listVideoTakes: (videoId: string) =>
     callApi<Take[]>("list_video_takes", { videoId }),
   listShotTakes: (shotId: string) =>

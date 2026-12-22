@@ -206,9 +206,8 @@ pub fn catalog() -> Vec<ModelSpec> {
             note: format!("Basic voices, no delivery direction. {speech_note}"),
             ..ModelSpec::new(PROVIDER, "tts-1", "TTS-1")
         },
-        // Listed before `gpt-transcribe` so routing prefers word timings.
         ModelSpec {
-            capabilities: vec![Capability::Transcribe],
+            capabilities: vec![Capability::Transcribe, Capability::TranscribeWordTimes],
             // $0.006 per minute.
             pricing: Pricing::PerSecond { usd: 0.0001 },
             lifecycle: deprecated(WHISPER_RETIRES),
@@ -682,15 +681,9 @@ fn speech_body(spec: &ModelSpec, req: &SpeechRequest) -> Result<Value, CoreError
         )
         .into());
     }
-    let voices = &spec.constraints.voices;
-    let default_voice = voices.first().map_or("marin", |v| v.id.as_str());
-    // A voice cast for another provider/model falls back to this model's default.
-    let voice = first
-        .voice_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| voices.is_empty() || voices.iter().any(|o| o.id == *v))
-        .unwrap_or(default_voice);
+    let voice = spec
+        .voice_for(first.voice_id.as_deref())?
+        .unwrap_or_else(|| "marin".to_string());
     let mut body = json!({
         "model": spec.model_id,
         "input": input,
@@ -858,12 +851,13 @@ pub(crate) fn timed_items(items: Option<&Value>, text_key: &str) -> Vec<Transcri
         .collect()
 }
 
-/// Builds the `/audio/transcriptions` form. `whisper-1` gets `verbose_json`
-/// with word granularity; other models only support `json` (text only).
+/// Builds the `/audio/transcriptions` form. A model that declares word
+/// timings gets `verbose_json` with word granularity; the others only
+/// support `json` (text only).
 fn transcribe_form(spec: &ModelSpec, req: &TranscribeRequest) -> (String, Vec<u8>) {
     let mut form = Multipart::new();
     form.text("model", &spec.model_id);
-    if spec.model_id == WHISPER_MODEL {
+    if spec.has(Capability::TranscribeWordTimes) {
         form.text("response_format", "verbose_json");
         form.text("timestamp_granularities[]", "word");
     } else {
@@ -1196,7 +1190,7 @@ mod tests {
         let b = mock.requests_to("/v1/images/edits")[0].json();
         assert_eq!(
             b["prompt"],
-            "Mara on the pier.\nImage 1 is the character Mara. Image 2 is the location Pier."
+            "Mara on the pier.\nImage 1 is the character Mara. Image 2 is the location Pier, for the setting only: leave out anyone pictured in it."
         );
         assert_eq!(
             b["images"],
@@ -1292,8 +1286,14 @@ mod tests {
                    "instructions": "whispered urgently", "response_format": "wav", "speed": 1.0})
         );
 
-        // tts-1: no instructions; a voice it lacks falls back to its default.
-        speech(&c, &spec("tts-1"), &req).await.unwrap();
+        // tts-1 has no "cedar": an error, never another voice.
+        let err = speech(&c, &spec("tts-1"), &req).await.unwrap_err();
+        assert!(err.to_string().contains("cedar"), "{err}");
+        // tts-1: no instructions; an uncast line takes the model's default voice.
+        let uncast = SpeechRequest {
+            lines: vec![line("We're late.", None, "whispered urgently")],
+        };
+        speech(&c, &spec("tts-1"), &uncast).await.unwrap();
         let b = mock.requests_to("/v1/audio/speech")[1].json();
         assert_eq!(b["voice"], "alloy");
         assert!(b.get("instructions").is_none());

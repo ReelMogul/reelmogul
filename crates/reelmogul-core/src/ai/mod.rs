@@ -14,6 +14,7 @@ pub mod providers;
 pub mod request;
 pub mod routing;
 pub mod spec;
+pub mod verbs;
 
 use crate::CoreError;
 pub use request::{
@@ -24,12 +25,14 @@ pub use request::{
 };
 pub use routing::{
     ConnectSuggestion, NeedCoverage, ProductionTask, StudioNeed, TaskFit, best_model_for, coverage,
-    evaluate_fit, suggest_connections,
+    evaluate_fit, ranked_for, suggest_connections, suggest_connections_for,
 };
 pub use spec::{
     Capability, EstimateUnits, Lifecycle, ModelConstraints, ModelSpec, ModelVariant, NativeAudio,
-    PROVIDER_IDS, Pricing, ServiceCategory, VoiceOption, canonical_provider_id, estimate_cents,
+    PROVIDER_IDS, Pricing, ServiceCategory, VendorMark, VoiceOption, canonical_provider_id,
+    estimate_cents, published_usd,
 };
+pub use verbs::{Verb, VerbStatus};
 
 /// Researched baseline catalog for one provider (no network).
 pub fn catalog_for(provider_id: &str) -> Vec<ModelSpec> {

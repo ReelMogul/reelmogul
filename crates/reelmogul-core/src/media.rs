@@ -432,6 +432,74 @@ pub fn crop_image_to_aspect(bytes: &[u8], aspect: &str) -> Result<Option<Vec<u8>
     result
 }
 
+/// The most one picture may weigh when it is sent to a service. Image
+/// models hand back 2.7K PNGs of nine megabytes and more; three of those as
+/// references overran a service's request limit (HTTP 413).
+pub const WIRE_IMAGE_MAX_BYTES: usize = 1_500_000;
+
+/// A copy of a picture small enough to send to a service, or `None` when
+/// the picture already is.
+///
+/// The copy is a JPEG no longer than 2048 pixels on its long edge, which is
+/// more than any model reads from a reference; if that still weighs too much
+/// it is made smaller again. An error means the bytes could not be read as
+/// a picture (the caller sends the original and lets the service say so).
+pub fn fit_image_for_request(bytes: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
+    if bytes.len() <= WIRE_IMAGE_MAX_BYTES {
+        return Ok(None);
+    }
+    // Longest edge and JPEG quality (ffmpeg's -q:v, lower is finer). The
+    // first that fits is used.
+    const STEPS: [(u32, u32); 3] = [(2048, 3), (1536, 5), (1024, 8)];
+    let seq = CROP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let src = std::env::temp_dir().join(format!("reelmogul-fit-{}-{seq}.img", std::process::id()));
+    std::fs::write(&src, bytes)?;
+    let result = (|| -> Result<Option<Vec<u8>>, CoreError> {
+        let mut smallest: Option<Vec<u8>> = None;
+        for (edge, quality) in STEPS {
+            let scale = format!(
+                "scale='min({edge},iw)':'min({edge},ih)':force_original_aspect_ratio=decrease"
+            );
+            let output = Command::new(resolve_ffmpeg())
+                .args(["-v", "error", "-nostdin", "-i"])
+                .arg(&src)
+                .args([
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    &scale,
+                    "-q:v",
+                    &quality.to_string(),
+                ])
+                .args([
+                    "-pix_fmt",
+                    "yuvj420p",
+                    "-c:v",
+                    "mjpeg",
+                    "-f",
+                    "image2pipe",
+                    "pipe:1",
+                ])
+                .output()
+                .map_err(|e| CoreError::MediaTool(format!("failed to run ffmpeg: {e}")))?;
+            if !output.status.success() || output.stdout.is_empty() {
+                return Err(CoreError::MediaTool(format!(
+                    "could not shrink the picture: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )));
+            }
+            let fits = output.stdout.len() <= WIRE_IMAGE_MAX_BYTES;
+            smallest = Some(output.stdout);
+            if fits {
+                break;
+            }
+        }
+        Ok(smallest)
+    })();
+    let _ = std::fs::remove_file(&src);
+    result
+}
+
 /// Generates a deterministic cinema still PNG via FFmpeg.
 pub fn generate_demo_image(
     dst: &Path,
@@ -532,9 +600,62 @@ mod crop_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    /// A multi-megabyte PNG the size image models return (noise does not
+    /// compress).
+    pub(crate) fn huge_png(dst: &Path) {
+        let out = Command::new(resolve_ffmpeg())
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg("testsrc2=s=2720x1530,noise=alls=40:allf=t")
+            .args(["-frames:v", "1"])
+            .arg(dst)
+            .output()
+            .expect("ffmpeg runs");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Reproduces the 2026-12-22 Venice render: nine-megabyte reference
+    /// PNGs went out as they were, and every request carrying three of them
+    /// came back HTTP 413.
+    #[test]
+    fn oversize_pictures_are_shrunk_for_the_wire() {
+        let dir = TempDir::new().expect("temp dir");
+        let big = dir.path().join("big.png");
+        huge_png(&big);
+        let bytes = std::fs::read(&big).expect("read");
+        assert!(bytes.len() > 3 * WIRE_IMAGE_MAX_BYTES, "{}", bytes.len());
+
+        let small = fit_image_for_request(&bytes)
+            .expect("fit")
+            .expect("a big picture is shrunk");
+        assert!(small.len() <= WIRE_IMAGE_MAX_BYTES, "{}", small.len());
+        assert_eq!(&small[..3], &[0xFF, 0xD8, 0xFF], "a JPEG");
+        let out = dir.path().join("small.jpg");
+        std::fs::write(&out, &small).expect("write");
+        let probe = probe_media(&out, "small.jpg").expect("probe");
+        let (w, h) = (probe.width.expect("w"), probe.height.expect("h"));
+        assert!(w <= 2048 && h <= 2048, "{w}x{h}");
+        // Same shape as it went in.
+        assert!((f64::from(w) / f64::from(h) - 2720.0 / 1530.0).abs() < 0.01);
+
+        // A picture that already fits is left alone.
+        let fine = dir.path().join("fine.png");
+        generate_demo_image(&fine, "#336699", 640, 360).expect("demo image");
+        let fine_bytes = std::fs::read(&fine).expect("read");
+        assert!(fit_image_for_request(&fine_bytes).expect("fit").is_none());
+        // And something that is not a picture is not an error to trip on.
+        assert!(
+            fit_image_for_request(&vec![7u8; WIRE_IMAGE_MAX_BYTES + 1]).is_err(),
+            "unreadable bytes say so; the caller sends the original"
+        );
+    }
 
     #[test]
     fn infers_media_types_from_extensions() {

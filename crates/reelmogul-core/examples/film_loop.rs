@@ -12,6 +12,34 @@
 //!     --review-existing "<run dir>/studio" --label baseline
 //! # Next iterations: render through the shared replay cache, then review
 //! REELMOGUL_LIVE=1 cargo run -p reelmogul-core --example film_loop -- --label cast-links
+//! # One service only, with a spend cap for the run
+//! REELMOGUL_LIVE=1 cargo run -p reelmogul-core --example film_loop -- \
+//!     --providers venice --cap-usd 15 --label venice-only
+//! ```
+//!
+//! A run uses exactly the services in `--providers` (default
+//! `openai,venice`): every other service is switched off for that studio,
+//! whatever keys are in the keychain. `--review-existing` changes the studio
+//! it is pointed at (its database is upgraded and its services switched), so
+//! point it at a copy. It replays earlier answers from the shared cache and
+//! may spend up to `--cap-usd` on top of what the studio already spent. Add
+//! `--recut` to cut the film again from its existing takes first (free), so
+//! a studio rendered by an older version is reviewed as this version cuts it.
+//!
+//! The studio's own default for each kind of work is the cheapest model that
+//! qualifies, which is not what a benchmark wants: films are only comparable
+//! when the same models made them. `--pick task=provider:model` (repeatable)
+//! is the filmmaker's pick for one task, exactly as on the call sheet. The
+//! Harbor Light benchmark has been rendered on Venice with:
+//!
+//! ```text
+//! --pick screenplay=venice:gemini-4-carbon --pick director_notes=venice:gemini-4-carbon \
+//! --pick continuity_review=venice:gemini-4-carbon --pick breakdown=venice:gemini-4-carbon \
+//! --pick decide=venice:grok-4-3 --pick design_reference=venice:nano-banana-3 \
+//! --pick storyboard_still=venice:nano-banana-3 --pick shot_take=venice:seedance-2-0 \
+//! --pick dialogue=venice:tts-elevenlabs-turbo-v2-5 --pick score=venice:lyria-3-pro \
+//! --pick sound=venice:elevenlabs-sound-effects-v2 \
+//! --pick transcribe=venice:openai/whisper-large-v3
 //! ```
 //!
 //! Layout under `--out` (default `~/ReelMogul Film Loop`): `cache/` (replayed
@@ -32,12 +60,16 @@ struct Args {
     out: PathBuf,
     label: String,
     review_existing: Option<PathBuf>,
+    /// With `review_existing`: cut the film again from its takes first.
+    recut: bool,
     cap_usd: f64,
     providers: Vec<String>,
     no_vision: bool,
     no_transcribe: bool,
     /// Fixed screenplay so iterations compare the same story.
     script: Option<PathBuf>,
+    /// The filmmaker's picks: `(task, provider, model)`.
+    picks: Vec<(String, String, String)>,
 }
 
 fn parse_args() -> Args {
@@ -46,11 +78,13 @@ fn parse_args() -> Args {
             .join("ReelMogul Film Loop"),
         label: "run".into(),
         review_existing: None,
+        recut: false,
         cap_usd: 25.0,
         providers: vec!["openai".into(), "venice".into()],
         no_vision: false,
         no_transcribe: false,
         script: None,
+        picks: Vec::new(),
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -66,6 +100,23 @@ fn parse_args() -> Args {
                     .unwrap_or(a.providers)
             }
             "--script" => a.script = it.next().map(PathBuf::from),
+            "--pick" => {
+                let raw = it.next().unwrap_or_default();
+                let pick = raw.split_once('=').and_then(|(task, rest)| {
+                    let (provider, model) = rest.split_once(':')?;
+                    Some((task.trim(), provider.trim(), model.trim()))
+                });
+                match pick {
+                    Some((t, p, m)) if !t.is_empty() && !p.is_empty() && !m.is_empty() => {
+                        a.picks.push((t.to_string(), p.to_string(), m.to_string()));
+                    }
+                    _ => {
+                        eprintln!("--pick wants task=provider:model, got \"{raw}\"");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--recut" => a.recut = true,
             "--no-vision" => a.no_vision = true,
             "--no-transcribe" => a.no_transcribe = true,
             other => eprintln!("ignoring unknown argument {other}"),
@@ -83,6 +134,88 @@ fn parse_args() -> Args {
         })
         .collect();
     a
+}
+
+/// Turns off every service not named in `--providers` for this studio, so a
+/// run uses exactly the services asked for. Without this a key left in the
+/// keychain counts as connected, and work is routed to (and billed by) a
+/// service nobody listed. The keys themselves are not touched.
+/// Routes each picked task to its model, then prints every route. A pick
+/// that cannot be honoured stops the run before anything is spent: a film
+/// made by other models than the ones asked for compares with nothing.
+fn pick_models(store: &StudioStore, secrets: &SecretStore, picks: &[(String, String, String)]) {
+    for (task, provider, model) in picks {
+        let routed = reelmogul_core::ai::ProductionTask::parse(task)
+            .and_then(|t| store.update_task_route(secrets, t, provider, model));
+        if let Err(e) = routed {
+            eprintln!("cannot pick {provider}:{model} for {task}: {e}");
+            std::process::exit(2);
+        }
+    }
+    for r in store.list_task_routes(secrets).unwrap_or_default() {
+        let picked = picks.iter().any(|(t, _, _)| t == r.task.as_str());
+        println!(
+            "route {} -> {}:{} ({})",
+            r.task.as_str(),
+            r.provider_id,
+            r.model_id,
+            if picked { "picked" } else { "studio default" }
+        );
+    }
+}
+
+fn use_only(store: &StudioStore, providers: &[String]) {
+    for id in reelmogul_core::ai::PROVIDER_IDS {
+        if id == "demo" {
+            continue;
+        }
+        let Ok(cfg) = store.get_provider_config(id) else {
+            continue;
+        };
+        let wanted = providers.iter().any(|p| p == id);
+        if cfg.enabled != wanted
+            && let Err(e) = store.update_provider_config(id, &cfg.base_url, wanted)
+        {
+            eprintln!(
+                "could not switch {id} {}: {e}",
+                if wanted { "on" } else { "off" }
+            );
+        }
+    }
+}
+
+/// Checks each listed service and says which ones the run can use. With
+/// none, there is nothing to render or review with: the run stops and takes
+/// its empty iteration folder with it, so the next run does not compare
+/// itself against a review no model took part in.
+async fn connect(
+    store: &StudioStore,
+    secrets: &SecretStore,
+    providers: &[String],
+    iter_dir: &Path,
+) {
+    let mut connected = 0;
+    for pid in providers {
+        match store.verify_provider(pid, secrets).await {
+            Ok(st) if st.connected => {
+                connected += 1;
+                println!("connected {pid}");
+            }
+            Ok(st) => println!(
+                "skipping {pid}: {}",
+                st.check.map(|c| c.message).unwrap_or_default()
+            ),
+            Err(e) => println!("skipping {pid}: {e}"),
+        }
+    }
+    if connected == 0 {
+        eprintln!(
+            "none of the listed services ({}) is connected; add a key in the app's setup, in ~/.config/reelmogul/secrets.env, or in the environment",
+            providers.join(", ")
+        );
+        std::fs::remove_dir_all(iter_dir).ok();
+        std::process::exit(2);
+    }
 }
 
 /// Existing iteration directories, oldest first.
@@ -140,6 +273,15 @@ fn compare(prev: &FilmReview, cur: &FilmReview, prev_name: &str) -> String {
         ("Composition", p.composition, c.composition),
         ("Artifacts", p.artifacts, c.artifacts),
         ("Dialogue", p.dialogue, c.dialogue),
+        ("Holds together", p.continuity, c.continuity),
+        (
+            "Same face across shots",
+            p.cross_shot_identity,
+            c.cross_shot_identity,
+        ),
+        ("One voice per character", p.voice, c.voice),
+        ("Pacing", p.pacing, c.pacing),
+        ("Only the cast on screen", p.expected_cast, c.expected_cast),
     ] {
         let change = match (b, n) {
             (Some(b), Some(n)) => delta(n, b),
@@ -147,6 +289,27 @@ fn compare(prev: &FilmReview, cur: &FilmReview, prev_name: &str) -> String {
         };
         let _ = writeln!(md, "| {name} | {} | {} | {change} |", fmt(b), fmt(n));
     }
+    let people = |v: Option<u32>| v.map_or("n/a".to_string(), |n| n.to_string());
+    let _ = writeln!(
+        md,
+        "| People nobody called for | {} | {} | |",
+        people(p.unexpected_people),
+        people(c.unexpected_people)
+    );
+    let judged = |r: &FilmReview| match r.scores.shots_not_judged {
+        Some(n) => format!(
+            "{} of {}",
+            r.shots.len().saturating_sub(n as usize),
+            r.shots.len()
+        ),
+        None => "n/a".to_string(),
+    };
+    let _ = writeln!(
+        md,
+        "| Shots whose pictures were judged | {} | {} | |",
+        judged(prev),
+        judged(cur)
+    );
     let _ = writeln!(
         md,
         "\nIssues: {} before, {} now (high severity: {} before, {} now).\n",
@@ -203,11 +366,23 @@ async fn main() {
     let (store, video_id) = match &args.review_existing {
         Some(studio_dir) => {
             let store = StudioStore::open_in_dir(studio_dir).expect("open existing studio");
+            // Replay earlier answers for free, and let this review spend at
+            // most the cap on top of what the studio has already spent.
+            store
+                .set_generation_cache(Some(&args.out.join("cache")))
+                .expect("cache");
+            let spent = store
+                .get_budget_summary()
+                .expect("budget")
+                .total_spent_cents;
+            store
+                .update_budget_limit(spent + (args.cap_usd * 100.0).round() as u32)
+                .expect("budget");
+            use_only(&store, &args.providers);
             // Refresh what each provider offers (e.g. transcription models
             // added since this studio last verified).
-            for pid in &args.providers {
-                let _ = store.verify_provider(pid, &secrets).await;
-            }
+            connect(&store, &secrets, &args.providers, &iter_dir).await;
+            pick_models(&store, &secrets, &args.picks);
             let project = store
                 .list_projects()
                 .expect("projects")
@@ -225,6 +400,19 @@ async fn main() {
                 studio_dir.display().to_string(),
             )
             .ok();
+            if args.recut {
+                // Same takes, this version's cut: costs nothing, and the
+                // review then measures the film this software would make.
+                let (master, _) = store
+                    .assemble_video_master(&video.id)
+                    .unwrap_or_else(|e| panic!("recut failed: {e}"));
+                let outputs = iter_dir.join("outputs");
+                std::fs::create_dir_all(&outputs).expect("outputs");
+                if let Ok(src) = store.cas().blob_path(&master.blob_sha256) {
+                    std::fs::copy(src, outputs.join("Harbor Light.mp4")).ok();
+                }
+                println!("cut the film again from its existing takes");
+            }
             (store, video.id)
         }
         None => {
@@ -235,16 +423,9 @@ async fn main() {
             store
                 .update_budget_limit((args.cap_usd * 100.0).round() as u32)
                 .expect("budget");
-            for pid in &args.providers {
-                match store.verify_provider(pid, &secrets).await {
-                    Ok(st) if st.connected => println!("connected {pid}"),
-                    Ok(st) => println!(
-                        "skipping {pid}: {}",
-                        st.check.map(|c| c.message).unwrap_or_default()
-                    ),
-                    Err(e) => println!("skipping {pid}: {e}"),
-                }
-            }
+            use_only(&store, &args.providers);
+            connect(&store, &secrets, &args.providers, &iter_dir).await;
+            pick_models(&store, &secrets, &args.picks);
             let outputs = iter_dir.join("outputs");
             std::fs::create_dir_all(&outputs).expect("outputs");
             let mut report = Report::default();
@@ -285,6 +466,28 @@ async fn main() {
         review.issues.len(),
         f64::from(review.cost.cents) / 100.0
     );
+    if let Some(n) = review.scores.shots_not_judged.filter(|n| *n > 0) {
+        println!(
+            "THE PICTURES IN {n} OF {} SHOTS WERE NOT JUDGED: the scores cover only the rest.",
+            review.shots.len()
+        );
+    }
+    let score = |v: Option<f32>| v.map_or("n/a".to_string(), |x| format!("{x:.1}"));
+    println!(
+        "Holds together {}: same face across shots {}, one voice per character {}, pacing {}, only the cast on screen {}, people nobody called for {}",
+        score(review.scores.continuity),
+        score(review.scores.cross_shot_identity),
+        score(review.scores.voice),
+        score(review.scores.pacing),
+        score(review.scores.expected_cast),
+        review
+            .scores
+            .unexpected_people
+            .map_or("n/a".to_string(), |n| n.to_string()),
+    );
+    for note in &review.notes {
+        println!("  note: {note}");
+    }
     for issue in review.issues.iter().take(12) {
         println!(
             "  shot {:>2} {:?}/{:?}: {}{}",

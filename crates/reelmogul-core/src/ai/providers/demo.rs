@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::CoreError;
 use crate::ai::request::*;
-use crate::ai::spec::{Capability, ModelConstraints, ModelSpec, NativeAudio, Pricing};
+use crate::ai::spec::{Capability, ModelConstraints, ModelSpec, NativeAudio, Pricing, VoiceOption};
 use crate::media;
 
 static DEMO_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -56,12 +56,29 @@ pub fn catalog() -> Vec<ModelSpec> {
                 "Placeholder H.264 clips with a tone track",
             )
         },
-        demo_spec(
-            "demo-audio-v1",
-            "Demo audio",
-            &[C::Speech, C::Music, C::Sfx],
-            "Placeholder tones",
-        ),
+        ModelSpec {
+            constraints: ModelConstraints {
+                voices: [
+                    ("demo-low", "Low tone", "low"),
+                    ("demo-mid", "Middle tone", "even"),
+                    ("demo-high", "High tone", "bright"),
+                ]
+                .into_iter()
+                .map(|(id, label, description)| VoiceOption {
+                    id: id.to_string(),
+                    label: label.to_string(),
+                    description: description.to_string(),
+                })
+                .collect(),
+                ..ModelConstraints::default()
+            },
+            ..demo_spec(
+                "demo-audio-v1",
+                "Demo audio",
+                &[C::Speech, C::Music, C::Sfx],
+                "Placeholder tones",
+            )
+        },
     ]
 }
 
@@ -264,7 +281,14 @@ pub async fn speech(
         .join(" ");
     // ~14 characters per second of speech.
     let dur = (text.chars().count() as f32 / 14.0).max(1.0);
-    tone(spec, &text, 330, dur).await
+    // Each demo voice is a different pitch, so auditions can be told apart.
+    let voice = req.lines.first().and_then(|l| l.voice_id.as_deref());
+    let hz = match voice {
+        Some("demo-low") => 220,
+        Some("demo-high") => 494,
+        _ => 330,
+    };
+    tone(spec, &text, hz, dur).await
 }
 
 pub async fn music(

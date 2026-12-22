@@ -12,9 +12,10 @@ use rusqlite::params;
 
 use crate::error::CoreError;
 use crate::media;
+use crate::production::Shot;
 use crate::project::MediaAsset;
 use crate::storage::{StudioStore, next_staging_path, unix_millis};
-use crate::takes::{AssemblyConfig, load_assembly};
+use crate::takes::{AssemblyConfig, Take, load_assembly};
 
 /// Single shot input into the deterministic FFmpeg Animatic compiler.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,7 +32,14 @@ pub struct MasterShotInput {
     pub is_video: bool,
     pub duration_ms: u32,
     pub trim_in_ms: u32,
+    /// How much of a video take is shown from `trim_in_ms`. When shorter
+    /// than `duration_ms` the last frame shown is held for the rest.
+    pub source_ms: u32,
     pub speech_path: Option<PathBuf>,
+    /// Silence between the shot's start and the first word of `speech_path`.
+    pub speech_lead_ms: u32,
+    /// Length of the line in `speech_path`.
+    pub speech_ms: u32,
     /// Mix the video take's own audio stream at this gain (dB). `Some` only
     /// for video inputs known to carry audio (joint-AV dialogue or ambience).
     pub take_audio_gain_db: Option<f64>,
@@ -52,6 +60,145 @@ pub struct MasterAssemblyPlan {
     pub music_gain_db: f64,
     pub sfx_path: Option<PathBuf>,
     pub sfx_gain_db: f64,
+}
+
+/// Silence between a cut and the first word of a line.
+pub const LINE_LEAD_MS: u32 = 200;
+/// Silence after a line before the cut.
+pub const LINE_TAIL_MS: u32 = 300;
+/// Shortest shot given to a separately voiced line, however brief the line.
+pub const MIN_LINE_SHOT_MS: u32 = 1500;
+/// Least silence between one line ending and the next beginning.
+pub const LINE_GAP_MS: u32 = 100;
+const MIN_SHOT_MS: u32 = 200;
+const MAX_SHOT_MS: u32 = 60_000;
+
+/// What a selected video take contributes to a shot's timing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoSpan {
+    pub duration_ms: u32,
+    pub trim_in_ms: u32,
+    pub trim_out_ms: Option<u32>,
+    /// The take speaks the shot's line itself (joint sync).
+    pub speaks: bool,
+}
+
+/// How one shot sits in the cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShotTiming {
+    /// Length of the shot in the cut.
+    pub duration_ms: u32,
+    /// Where in the video take the shot starts.
+    pub trim_in_ms: u32,
+    /// How much of the take is shown from there: up to the editor's
+    /// trim-out or the end of the take. The whole shot when nothing is held.
+    pub source_ms: u32,
+    /// Silence between the cut and the first word of a separately voiced
+    /// line (0 when there is none).
+    pub speech_lead_ms: u32,
+    /// How long the last frame shown is held because the footage (to the
+    /// trim-out or the take's end) ran out before the line did. Anything
+    /// above 0 is a fault worth reshooting.
+    pub held_ms: u32,
+}
+
+/// One separately voiced line on the master timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinePlacement {
+    /// Where the line's shot starts in the cut.
+    pub shot_start_ms: u64,
+    /// Silence its shot gives it before the first word.
+    pub lead_ms: u32,
+    pub length_ms: u32,
+}
+
+/// When each line starts in the cut, in order.
+///
+/// A line starts after its shot's lead, but never before the previous line
+/// has ended and [`LINE_GAP_MS`] has passed. With hard cuts the two agree.
+/// Under a crossfade each shot starts before the last one ends, and a line
+/// that followed the picture into the overlap would be two voices at once.
+pub fn place_lines(lines: &[LinePlacement]) -> Vec<u64> {
+    let mut free_at: u64 = 0;
+    lines
+        .iter()
+        .map(|l| {
+            let start = (l.shot_start_ms + u64::from(l.lead_ms)).max(free_at);
+            free_at = start + u64::from(l.length_ms) + u64::from(LINE_GAP_MS);
+            start
+        })
+        .collect()
+}
+
+/// The one rule for how long a shot runs, shared by the assembler and the
+/// review so they cannot disagree.
+///
+/// - No line: the planned length, never past the end of the take.
+/// - The editor's trims are kept: footage before the trim-in or after the
+///   trim-out is never shown.
+/// - A separately voiced line (`speech_ms`): the line plus its handles, at
+///   least [`MIN_LINE_SHOT_MS`], never past the end of the take. The line
+///   itself always fits: handles give way first, then the last frame holds.
+///   It is never cut short and never runs into the next shot.
+/// - A take that speaks the line itself plays whole.
+pub fn effective_shot_timing(
+    planned_ms: u32,
+    video: Option<VideoSpan>,
+    speech_ms: Option<u32>,
+) -> ShotTiming {
+    // A speech take beside a take that speaks the line is not mixed.
+    let speech_ms = speech_ms.filter(|_| !video.is_some_and(|v| v.speaks));
+    let line_ms = speech_ms.map(|s| {
+        (LINE_LEAD_MS + s + LINE_TAIL_MS)
+            .max(MIN_LINE_SHOT_MS)
+            .max(MIN_SHOT_MS)
+    });
+    // `footage_ms`: what the take can show from the trim-in, to the
+    // editor's trim-out or its own end.
+    let (trim_in_ms, picture_ms, footage_ms) = match video {
+        Some(v) => {
+            let trim_in = v.trim_in_ms.min(v.duration_ms.saturating_sub(MIN_SHOT_MS));
+            let end = v
+                .trim_out_ms
+                .map_or(v.duration_ms, |out| out.min(v.duration_ms));
+            let footage = end.saturating_sub(trim_in).max(MIN_SHOT_MS);
+            let picture = match v.trim_out_ms {
+                Some(_) => footage,
+                None if v.speaks || trim_in > 0 => footage,
+                None => line_ms.unwrap_or(planned_ms).min(footage),
+            };
+            (trim_in, picture, Some(footage))
+        }
+        None => (0, line_ms.unwrap_or(planned_ms), None),
+    };
+    let duration_ms = picture_ms
+        .max(speech_ms.unwrap_or(0))
+        .clamp(MIN_SHOT_MS, MAX_SHOT_MS);
+    let speech_lead_ms =
+        speech_ms.map_or(0, |s| LINE_LEAD_MS.min(duration_ms.saturating_sub(s) / 2));
+    let source_ms = footage_ms.map_or(duration_ms, |f| f.min(duration_ms));
+    ShotTiming {
+        duration_ms,
+        trim_in_ms,
+        source_ms,
+        speech_lead_ms,
+        held_ms: duration_ms - source_ms,
+    }
+}
+
+/// [`effective_shot_timing`] for a shot and its selected takes. The take's
+/// own flags say whether it speaks; the assembler also checks the file.
+pub fn shot_timing(shot: &Shot, video: Option<&Take>, speech: Option<&Take>) -> ShotTiming {
+    effective_shot_timing(
+        shot.duration_ms,
+        video.map(|v| VideoSpan {
+            duration_ms: v.duration_ms,
+            trim_in_ms: v.trim_in_ms,
+            trim_out_ms: v.trim_out_ms,
+            speaks: v.has_audio && v.use_take_audio && v.audio_role == "dialogue",
+        }),
+        speech.map(|s| s.duration_ms),
+    )
 }
 
 /// Maximum shot count accepted in a single FFmpeg animatic filter graph.
@@ -301,8 +448,12 @@ pub fn compile_master_mp4(plan: &MasterAssemblyPlan, dst: &Path) -> Result<(), C
     for sh in &plan.shots {
         let dur_s = format!("{:.3}", f64::from(sh.duration_ms) / 1000.0);
         if sh.is_video {
+            // Read only the footage the shot may show; the filter below
+            // holds its last frame for whatever the shot runs beyond that.
             let trim_s = format!("{:.3}", f64::from(sh.trim_in_ms) / 1000.0);
-            cmd.args(["-ss", &trim_s, "-t", &dur_s, "-i"])
+            let source_ms = sh.source_ms.clamp(1, sh.duration_ms.max(1));
+            let source_s = format!("{:.3}", f64::from(source_ms) / 1000.0);
+            cmd.args(["-ss", &trim_s, "-t", &source_s, "-i"])
                 .arg(&sh.media_path);
         } else {
             cmd.args(["-loop", "1", "-t", &dur_s, "-i"])
@@ -327,12 +478,21 @@ pub fn compile_master_mp4(plan: &MasterAssemblyPlan, dst: &Path) -> Result<(), C
 
     // Optional per-shot speech takes
     let mut speech_inputs: Vec<(usize, u64)> = Vec::new();
+    let mut lines: Vec<LinePlacement> = Vec::new();
     for (idx, sh) in plan.shots.iter().enumerate() {
         if let Some(ref sp) = sh.speech_path {
             cmd.arg("-i").arg(sp);
-            speech_inputs.push((next_input_idx, shot_starts_ms[idx]));
+            speech_inputs.push((next_input_idx, 0));
+            lines.push(LinePlacement {
+                shot_start_ms: shot_starts_ms[idx],
+                lead_ms: sh.speech_lead_ms,
+                length_ms: sh.speech_ms,
+            });
             next_input_idx += 1;
         }
+    }
+    for (input, start_ms) in speech_inputs.iter_mut().zip(place_lines(&lines)) {
+        input.1 = start_ms;
     }
 
     // Optional looping background music track
@@ -665,46 +825,55 @@ impl StudioStore {
                     asm.sfx_gain_db
                 });
                 let speech_path = if take_is_dialogue { None } else { speech_path };
-                let safe_trim_in = vt.trim_in_ms.min(vt.duration_ms.saturating_sub(200));
-                let eff_dur = match vt.trim_out_ms {
-                    Some(out) => out.saturating_sub(safe_trim_in).max(200),
-                    None => {
-                        let base = if safe_trim_in > 0 {
-                            vt.duration_ms.saturating_sub(safe_trim_in)
-                        } else {
-                            shot.duration_ms
-                        };
-                        base.clamp(200, 60_000)
-                    }
-                };
+                let timing = effective_shot_timing(
+                    shot.duration_ms,
+                    Some(VideoSpan {
+                        duration_ms: vt.duration_ms,
+                        trim_in_ms: vt.trim_in_ms,
+                        trim_out_ms: vt.trim_out_ms,
+                        speaks: take_is_dialogue,
+                    }),
+                    selected_speech.map(|s| s.duration_ms),
+                );
                 shot_inputs.push(MasterShotInput {
                     media_path: path,
                     is_video: true,
-                    duration_ms: eff_dur,
-                    trim_in_ms: safe_trim_in,
+                    duration_ms: timing.duration_ms,
+                    trim_in_ms: timing.trim_in_ms,
+                    source_ms: timing.source_ms,
                     speech_path,
+                    speech_lead_ms: timing.speech_lead_ms,
+                    speech_ms: selected_speech.map_or(0, |s| s.duration_ms),
                     take_audio_gain_db,
                 });
             } else if let Some(ref still_sha) = shot.still_blob_sha256 {
                 let path = self.cas.blob_path(still_sha)?;
+                let timing = shot_timing(shot, None, selected_speech);
                 shot_inputs.push(MasterShotInput {
                     media_path: path,
                     is_video: false,
-                    duration_ms: shot.duration_ms.max(200),
+                    duration_ms: timing.duration_ms,
                     trim_in_ms: 0,
+                    source_ms: timing.duration_ms,
                     speech_path,
+                    speech_lead_ms: timing.speech_lead_ms,
+                    speech_ms: selected_speech.map_or(0, |s| s.duration_ms),
                     take_audio_gain_db: None,
                 });
             } else {
                 let slate = next_staging_path(&self.data_dir, "master-slate", "png");
                 temp_guard.0.push(slate.clone());
                 media::generate_demo_image(&slate, palette[idx % palette.len()], width, height)?;
+                let timing = shot_timing(shot, None, selected_speech);
                 shot_inputs.push(MasterShotInput {
                     media_path: slate,
                     is_video: false,
-                    duration_ms: shot.duration_ms.max(200),
+                    duration_ms: timing.duration_ms,
                     trim_in_ms: 0,
+                    source_ms: timing.duration_ms,
                     speech_path,
+                    speech_lead_ms: timing.speech_lead_ms,
+                    speech_ms: selected_speech.map_or(0, |s| s.duration_ms),
                     take_audio_gain_db: None,
                 });
             }
@@ -920,5 +1089,234 @@ mod tests {
         assert!(master.duration_ms.unwrap_or(0) >= 4_000);
         assert_eq!(asm.master_asset_id.as_deref(), Some(master.id.as_str()));
         assert!(!asm.is_stale);
+    }
+
+    /// Film-loop regression: shot length came from a word count, and each
+    /// line was laid in at its shot's start however long it ran. A line
+    /// longer than its shot kept playing over the next shot's line, so two
+    /// characters talked at once. A shot now lasts as long as its line needs.
+    #[tokio::test]
+    async fn a_line_longer_than_its_planned_shot_does_not_run_into_the_next() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = StudioStore::open_in_dir(dir.path()).expect("store");
+        store.set_demo_providers(true);
+        let proj = store.create_project("Two Lines").expect("project");
+        let video = store
+            .create_video(CreateVideoRequest {
+                project_id: proj.id.clone(),
+                title: "Two Lines".to_string(),
+                synopsis: String::new(),
+                script_text: "INT. BRIDGE - NIGHT\n\nMARA\nAll clear.\n\nJONAS\nCopy that.\n"
+                    .to_string(),
+            })
+            .expect("video");
+        let detail = store
+            .analyze_and_populate_video(&video.id, true)
+            .expect("analyze")
+            .detail;
+        let lines: Vec<_> = detail
+            .shots
+            .iter()
+            .filter(|s| !s.dialogue_line.is_empty())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        let planned_ms: u32 = detail.shots.iter().map(|s| s.duration_ms).sum();
+        assert!(planned_ms < 5_000, "the word count plans short shots");
+
+        // Each line, as actually spoken, runs four seconds.
+        let wav = dir.path().join("line.wav");
+        media::generate_demo_audio(&wav, 330, 4.0).expect("audio");
+        for shot in &lines {
+            let asset = store
+                .import_media_file(&wav, Some(&proj.id), "test", "{}")
+                .expect("import");
+            store
+                .create_take(&shot.id, "speech", &asset.id, None, "", true)
+                .expect("speech take");
+        }
+
+        let (master, _) = store.assemble_video_master(&video.id).expect("assemble");
+        let total = master.duration_ms.unwrap_or(0);
+        assert!(
+            total >= 8_000,
+            "two four-second lines need eight seconds, the cut is {total} ms"
+        );
+
+        // The same cut with a take trimmed to one second under the first
+        // line. A trimmed shot gives up its handles, so it runs the line's
+        // four seconds: one of footage, three held on the last kept frame.
+        let secrets = crate::secrets::SecretStore::isolated_file(dir.path().join("secrets.env"));
+        let take = store
+            .generate_shot_take(&secrets, &lines[0].id, "video", false)
+            .await
+            .expect("video take")
+            .take
+            .expect("take");
+        store
+            .update_take_trim(&take.id, 0, Some(1000), "")
+            .expect("trim");
+        let (held, _) = store
+            .assemble_video_master(&video.id)
+            .expect("assemble held");
+        let held_total = held.duration_ms.unwrap_or(0);
+        assert!(
+            held_total.abs_diff(total - LINE_LEAD_MS - LINE_TAIL_MS) <= 200,
+            "the line still fits over the trimmed take: {held_total} vs {total} ms"
+        );
+    }
+
+    /// The editor's trim-out ends the footage. A line that runs longer holds
+    /// the last kept frame; it does not bring back what was cut away.
+    #[test]
+    fn a_long_line_holds_at_the_trim_out_and_never_shows_cut_footage() {
+        let t = effective_shot_timing(
+            3000,
+            Some(VideoSpan {
+                duration_ms: 8000,
+                trim_in_ms: 500,
+                trim_out_ms: Some(2500),
+                speaks: false,
+            }),
+            Some(4000),
+        );
+        assert_eq!(t.duration_ms, 4000, "the line still fits");
+        assert_eq!(t.trim_in_ms, 500);
+        assert_eq!(t.source_ms, 2000, "footage stops at the trim-out");
+        assert_eq!(t.held_ms, 2000, "and the hold is reported");
+
+        // A take that simply runs out is the same rule.
+        let short = effective_shot_timing(
+            3000,
+            Some(VideoSpan {
+                duration_ms: 3000,
+                trim_in_ms: 0,
+                trim_out_ms: None,
+                speaks: false,
+            }),
+            Some(4000),
+        );
+        assert_eq!(
+            (short.duration_ms, short.source_ms, short.held_ms),
+            (4000, 3000, 1000)
+        );
+        // Nothing held: the footage shown is the whole shot.
+        let plain = effective_shot_timing(3000, None, None);
+        assert_eq!((plain.source_ms, plain.held_ms), (3000, 0));
+    }
+
+    /// Under a crossfade each shot starts before the last one ends. Lines
+    /// must not follow the picture into the overlap: two voices at once.
+    #[test]
+    fn lines_never_overlap_under_a_crossfade() {
+        // Two 4 s shots, 1 s crossfade: the second starts at 3.0 s. Each
+        // line is 3.5 s after a 200 ms lead, so the first ends at 3.7 s.
+        let starts = place_lines(&[
+            LinePlacement {
+                shot_start_ms: 0,
+                lead_ms: 200,
+                length_ms: 3500,
+            },
+            LinePlacement {
+                shot_start_ms: 3000,
+                lead_ms: 200,
+                length_ms: 3500,
+            },
+            LinePlacement {
+                shot_start_ms: 6000,
+                lead_ms: 200,
+                length_ms: 1000,
+            },
+        ]);
+        assert_eq!(starts[0], 200);
+        assert_eq!(
+            starts[1],
+            3700 + u64::from(LINE_GAP_MS),
+            "waits for the first line"
+        );
+        // The delay carries: the third waits for the second.
+        assert_eq!(starts[2], starts[1] + 3500 + u64::from(LINE_GAP_MS));
+        // Hard cuts with normal handles are untouched.
+        let cut = place_lines(&[
+            LinePlacement {
+                shot_start_ms: 0,
+                lead_ms: 200,
+                length_ms: 3500,
+            },
+            LinePlacement {
+                shot_start_ms: 4000,
+                lead_ms: 200,
+                length_ms: 3500,
+            },
+        ]);
+        assert_eq!(cut, vec![200, 4200]);
+    }
+
+    #[test]
+    fn shot_timing_follows_the_line_and_never_outruns_the_take() {
+        let take = |duration_ms, trim_in_ms, trim_out_ms, speaks| {
+            Some(VideoSpan {
+                duration_ms,
+                trim_in_ms,
+                trim_out_ms,
+                speaks,
+            })
+        };
+        let t = |planned, video, speech| effective_shot_timing(planned, video, speech);
+
+        // No line: the planned length, but never past the end of the take.
+        assert_eq!(t(3000, None, None).duration_ms, 3000);
+        assert_eq!(t(3000, take(5000, 0, None, false), None).duration_ms, 3000);
+        let short = t(6000, take(4000, 0, None, false), None);
+        assert_eq!((short.duration_ms, short.held_ms), (4000, 0));
+        // The editor's trims are kept.
+        assert_eq!(
+            t(3000, take(5000, 1000, None, false), None).duration_ms,
+            4000
+        );
+        let trimmed = t(3000, take(5000, 500, Some(2500), false), None);
+        assert_eq!((trimmed.duration_ms, trimmed.trim_in_ms), (2000, 500));
+        assert_eq!(
+            t(3000, take(1000, 5000, None, false), None).duration_ms,
+            200
+        );
+
+        // A separately voiced line: the line plus its handles.
+        let line = t(2000, None, Some(4000));
+        assert_eq!(line.duration_ms, LINE_LEAD_MS + 4000 + LINE_TAIL_MS);
+        assert_eq!(line.speech_lead_ms, LINE_LEAD_MS);
+        // The take is cut to the line, not left running.
+        let cut = t(5000, take(8000, 0, None, false), Some(2000));
+        assert_eq!(cut.duration_ms, LINE_LEAD_MS + 2000 + LINE_TAIL_MS);
+        // A one-word line still gets a shot long enough to read.
+        assert_eq!(t(2000, None, Some(400)).duration_ms, MIN_LINE_SHOT_MS);
+        // A take barely longer than the line: the handles give way first.
+        let tight = t(4000, take(4200, 0, None, false), Some(4000));
+        assert_eq!(
+            (tight.duration_ms, tight.speech_lead_ms, tight.held_ms),
+            (4200, 100, 0)
+        );
+        // A line longer than the take: the line is never cut short or left
+        // to run over the next shot; the last frame holds and says so.
+        let over = t(4000, take(3000, 0, None, false), Some(4000));
+        assert_eq!(
+            (over.duration_ms, over.speech_lead_ms, over.held_ms),
+            (4000, 0, 1000)
+        );
+        // The line always ends inside its shot.
+        for speech in [300, 1500, 4000, 9000] {
+            for video in [
+                None,
+                take(2500, 0, None, false),
+                take(6000, 800, Some(3000), false),
+            ] {
+                let x = t(3000, video, Some(speech));
+                assert!(x.speech_lead_ms + speech <= x.duration_ms, "{x:?}");
+            }
+        }
+
+        // A take that speaks the line itself plays whole; a speech take
+        // beside it is not used.
+        let joint = t(2000, take(5000, 0, None, true), Some(9000));
+        assert_eq!((joint.duration_ms, joint.speech_lead_ms), (5000, 0));
     }
 }

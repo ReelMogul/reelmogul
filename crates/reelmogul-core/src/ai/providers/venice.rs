@@ -24,6 +24,9 @@
 //!   capability to the upstream id. Sound comes from the listing's
 //!   `audio`/`audio_configurable` constraints. Lip sync is never claimed
 //!   because the listing does not state it. Jobs are queued and polled.
+//!   A take with cast references uses the reference shape when the family
+//!   has one, the storyboard still leading the references as the layout:
+//!   image-to-video carries no cast references, so faces drift.
 //! - **Speech**: `/audio/speech` returns audio directly. All lines of a
 //!   request are joined into one input spoken with the first line's voice
 //!   (Venice TTS has no multi-speaker mode).
@@ -44,7 +47,7 @@ use crate::ai::providers::openai::{Multipart, per_second_cost, timed_items, uplo
 use crate::ai::request::*;
 use crate::ai::spec::{
     Capability, Lifecycle, ModelConstraints, ModelSpec, ModelVariant, NativeAudio, Pricing,
-    ServiceCategory, VoiceOption,
+    ServiceCategory, VendorMark, VoiceOption,
 };
 
 pub const DEFAULT_BASE_URL: &str = "https://api.venice.ai/api/v1";
@@ -160,6 +163,25 @@ fn name_of(m: &Value, id: &str) -> String {
         .to_string()
 }
 
+/// What Venice's model list says about a model, in the studio's terms.
+/// Traits the studio has no use for are left out.
+fn marks_of(s: &Value) -> Vec<VendorMark> {
+    let mut marks: Vec<VendorMark> = str_list(&s["traits"])
+        .iter()
+        .filter_map(|t| match t.as_str() {
+            "default" => Some(VendorMark::Default),
+            "default_vision" => Some(VendorMark::DefaultVision),
+            "default_reasoning" => Some(VendorMark::DefaultReasoning),
+            "most_intelligent" => Some(VendorMark::MostCapable),
+            "fastest" => Some(VendorMark::Fastest),
+            _ => None,
+        })
+        .collect();
+    marks.sort();
+    marks.dedup();
+    marks
+}
+
 fn trait_note(s: &Value) -> Option<&'static str> {
     let traits = str_list(&s["traits"]);
     let has = |t: &str| traits.iter().any(|x| x == t);
@@ -216,6 +238,7 @@ fn text_spec(m: &Value) -> Option<ModelSpec> {
         pricing,
         lifecycle: lifecycle_of(s),
         note,
+        vendor_marks: marks_of(&m["model_spec"]),
         ..ModelSpec::new(PROVIDER, id, &name_of(m, id))
     })
 }
@@ -284,6 +307,7 @@ fn image_spec(m: &Value, edits: &BTreeMap<&str, &Value>) -> Option<ModelSpec> {
         lifecycle: lifecycle_of(s),
         variants,
         note,
+        vendor_marks: marks_of(&m["model_spec"]),
         ..ModelSpec::new(PROVIDER, id, &name_of(m, id))
     })
 }
@@ -418,6 +442,15 @@ fn video_family_spec(family: &str, members: &[(Capability, &Value)]) -> Option<M
             })
             .collect(),
         note: format!("Video from {}.{sound}", inputs.join(", ")),
+        vendor_marks: {
+            let mut marks: Vec<VendorMark> = members
+                .iter()
+                .flat_map(|(_, m)| marks_of(&m["model_spec"]))
+                .collect();
+            marks.sort();
+            marks.dedup();
+            marks
+        },
         ..ModelSpec::new(PROVIDER, family, &display)
     })
 }
@@ -494,6 +527,7 @@ fn tts_spec(m: &Value) -> Option<ModelSpec> {
             other => other,
         },
         note: format!("Dialogue in {n} voices."),
+        vendor_marks: marks_of(&m["model_spec"]),
         ..ModelSpec::new(PROVIDER, id, &name_of(m, id))
     })
 }
@@ -558,6 +592,7 @@ fn audio_spec(m: &Value) -> Option<ModelSpec> {
         pricing: audio_pricing(s),
         lifecycle: lifecycle_of(s),
         note: note.to_string(),
+        vendor_marks: marks_of(&m["model_spec"]),
         ..ModelSpec::new(PROVIDER, id, &name_of(m, id))
     })
 }
@@ -584,6 +619,7 @@ fn asr_spec(m: &Value) -> Option<ModelSpec> {
             .map_or(Pricing::Unknown, |usd| Pricing::PerSecond { usd }),
         lifecycle: lifecycle_of(s),
         note: "Speech to text; word timings when the model returns them.".to_string(),
+        vendor_marks: marks_of(&m["model_spec"]),
         ..ModelSpec::new(PROVIDER, id, &name_of(m, id))
     })
 }
@@ -1107,14 +1143,24 @@ struct VideoPlan {
     body: Value,
 }
 
+/// Picks the input shape for a take.
+///
+/// A shot with cast in it goes reference-to-video when the family has that
+/// shape, even with a storyboard still: image-to-video carries no cast
+/// references, so faces drift from the still's small figures. The still then
+/// leads the references as the layout (see [`video_references`]).
 fn plan_video(spec: &ModelSpec, req: &VideoRequest) -> Result<VideoPlan, CoreError> {
+    let can_reference = spec.has(Capability::VideoReference);
+    let has_cast = req.references.iter().any(|r| r.role == RefRole::Character);
     let shape = if req.start_frame.is_some() {
         if req.end_frame.is_some() && spec.has(Capability::VideoFirstLast) {
             Capability::VideoFirstLast
+        } else if has_cast && can_reference && req.end_frame.is_none() {
+            Capability::VideoReference
         } else {
             Capability::VideoImage
         }
-    } else if !req.references.is_empty() && spec.has(Capability::VideoReference) {
+    } else if !req.references.is_empty() && can_reference {
         Capability::VideoReference
     } else {
         Capability::VideoText
@@ -1147,6 +1193,37 @@ fn plan_video(spec: &ModelSpec, req: &VideoRequest) -> Result<VideoPlan, CoreErr
     Ok(VideoPlan { shape, model, body })
 }
 
+/// Images for a reference-to-video take, in the order sent, and the prompt
+/// text that says what each is. The storyboard still (when there is one and
+/// room for it beside a reference) leads as the layout. When the model takes
+/// fewer images than the shot has, faces are kept before anything else.
+fn video_references(spec: &ModelSpec, req: &VideoRequest) -> (Vec<ImageInput>, String) {
+    let max = spec.constraints.max_reference_images.max(1) as usize;
+    let layout = req.start_frame.as_ref().filter(|_| max >= 2);
+    let room = max - usize::from(layout.is_some());
+    let (cast, rest): (Vec<&ImageInput>, Vec<&ImageInput>) = req
+        .references
+        .iter()
+        .partition(|r| r.role == RefRole::Character);
+    let subjects: Vec<ImageInput> = cast.into_iter().chain(rest).take(room).cloned().collect();
+    let mut images = Vec::with_capacity(subjects.len() + 1);
+    let mut legend = String::new();
+    if let Some(still) = layout {
+        images.push(still.clone());
+        legend.push_str(
+            "Image 1 is the storyboard frame for this shot: match its composition, \
+             framing and setting.",
+        );
+    }
+    let subject_legend = reference_legend(&subjects, images.len() + 1);
+    if !legend.is_empty() && !subject_legend.is_empty() {
+        legend.push(' ');
+    }
+    legend.push_str(&subject_legend);
+    images.extend(subjects);
+    (images, legend)
+}
+
 pub async fn video(
     ctx: &ProviderCtx,
     spec: &ModelSpec,
@@ -1157,13 +1234,11 @@ pub async fn video(
         model,
         mut body,
     } = plan_video(spec, req)?;
-    let refs: &[ImageInput] = if shape == Capability::VideoReference {
-        let max = spec.constraints.max_reference_images.max(1) as usize;
-        &req.references[..req.references.len().min(max)]
+    let (refs, legend) = if shape == Capability::VideoReference {
+        video_references(spec, req)
     } else {
-        &[]
+        (Vec::new(), String::new())
     };
-    let legend = reference_legend(refs, 1);
     let sound = if spec.native_audio == NativeAudio::None {
         String::new()
     } else {
@@ -1177,7 +1252,9 @@ pub async fn video(
     {
         body["negative_prompt"] = json!(neg);
     }
-    if let Some(start) = &req.start_frame {
+    if shape != Capability::VideoReference
+        && let Some(start) = &req.start_frame
+    {
         body["image_url"] = json!(start.data_url());
     }
     if shape == Capability::VideoFirstLast
@@ -1260,14 +1337,7 @@ pub async fn speech(
             spec.display_name
         )));
     }
-    let voices = &spec.constraints.voices;
-    let voice = first
-        .voice_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty() && (voices.is_empty() || voices.iter().any(|o| o.id == *v)))
-        .map(str::to_string)
-        .or_else(|| voices.first().map(|v| v.id.clone()));
+    let voice = spec.voice_for(first.voice_id.as_deref())?;
     let mut body = json!({
         "model": spec.model_id,
         "input": input,
@@ -2127,7 +2197,7 @@ mod tests {
             "{prompt}"
         );
         assert!(
-            prompt.contains("Image 2 is the location Harbor."),
+            prompt.contains("Image 2 is the location Harbor, for the setting only"),
             "{prompt}"
         );
         assert!(prompt.contains("Avoid: text."), "{prompt}");
@@ -2164,7 +2234,8 @@ mod tests {
         let req = VideoRequest {
             prompt: "Mara turns to the sea.".into(),
             start_frame: Some(img(RefRole::Style, "")),
-            references: vec![img(RefRole::Character, "Mara")],
+            // No cast in the shot: the still alone drives the take.
+            references: vec![img(RefRole::Location, "Harbor office")],
             duration_s: 4.5,
             aspect_ratio: "16:9".into(),
             audio: AudioIntent::Dialogue {
@@ -2224,6 +2295,81 @@ mod tests {
         assert_eq!(retrieve["delete_media_on_completion"], false);
         assert!(retrieve.get("model").is_none());
         assert_bearer_only(&mock);
+    }
+
+    /// Film-loop regression (iter-001, shots 7 and 8): a shot with a
+    /// storyboard still was sent image-to-video, which carries no cast
+    /// references, so the lead came out as a different woman. A shot with
+    /// cast in it goes reference-to-video, the still leading as the layout.
+    #[tokio::test]
+    async fn video_with_cast_keeps_faces_by_sending_references() {
+        let mock = MockProvider::start(vec![
+            MockRoute::json("POST", "/api/v1/video/quote", 200, json!({"quote": 2.5})),
+            MockRoute::json(
+                "POST",
+                "/api/v1/video/queue",
+                200,
+                json!({"model": "seedance-2-0-reference-to-video-basic", "queue_id": "q3"}),
+            ),
+        ])
+        .await;
+        let c = ctx(&mock.base_url);
+        let sd = spec("seedance-2-0");
+        let still = ImageInput {
+            mime_type: "image/png".into(),
+            bytes: Arc::new(vec![9, 9, 9]),
+            role: RefRole::Style,
+            label: String::new(),
+        };
+        let req = VideoRequest {
+            prompt: "Mara turns to the sea.".into(),
+            start_frame: Some(still),
+            references: vec![
+                img(RefRole::Location, "Harbor office"),
+                img(RefRole::Character, "Mara"),
+                img(RefRole::Character, "Jonas"),
+                img(RefRole::Character, "Ilya"),
+                img(RefRole::Character, "Tomas"),
+            ],
+            duration_s: 5.0,
+            aspect_ratio: "16:9".into(),
+            ..VideoRequest::default()
+        };
+        // The quote prices the same model the take will use.
+        assert_eq!(quote(&c, &sd, &req).await.unwrap(), Some(2.5));
+        assert_eq!(
+            mock.requests_to("/api/v1/video/quote")[0].json()["model"],
+            "seedance-2-0-reference-to-video-basic"
+        );
+
+        video(&c, &sd, &req).await.unwrap();
+        let sent = mock.requests_to("/api/v1/video/queue")[0].json();
+        assert_eq!(sent["model"], "seedance-2-0-reference-to-video-basic");
+        assert!(sent.get("image_url").is_none(), "not image-to-video");
+        assert_eq!(sent["aspect_ratio"], "16:9");
+        let urls = sent["reference_image_urls"].as_array().unwrap();
+        // The model takes four images: the still, then faces before places.
+        assert_eq!(urls.len(), 4);
+        assert_eq!(urls[0], "data:image/png;base64,CQkJ");
+        let prompt = sent["prompt"].as_str().unwrap();
+        assert!(
+            prompt.contains("Image 1 is the storyboard frame"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("Image 2 is the character Mara."),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("Image 4 is the character Ilya."),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("Harbor office"), "{prompt}");
+        assert!(!prompt.contains("Tomas"), "{prompt}");
+
+        // A model with no reference-to-video shape still animates the still.
+        let plan = plan_video(&spec("veo3.1-fast"), &req).unwrap();
+        assert_eq!(plan.shape, Capability::VideoImage);
     }
 
     #[tokio::test]
@@ -2490,7 +2636,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn speech_joins_lines_in_first_voice() {
+    async fn speech_joins_lines_in_the_first_lines_voice() {
         let mock = MockProvider::start(vec![MockRoute::bytes(
             "POST",
             "/api/v1/audio/speech",
@@ -2516,15 +2662,22 @@ mod tests {
         };
         assert_eq!(out.ext, "wav");
         assert_eq!(out.bytes, b"RIFF");
+        // A voice the model does not offer is an error, never its first
+        // voice: that is how every character once spoke as one.
         let unknown_voice = SpeechRequest {
             lines: vec![line("Hello.", Some("nope"))],
         };
-        speech(&c, &spec("tts-kokoro"), &unknown_voice)
-            .await
-            .unwrap();
-        speech(&c, &spec("tts-qwen3-1-7b"), &unknown_voice)
-            .await
-            .unwrap();
+        for model in ["tts-kokoro", "tts-qwen3-1-7b"] {
+            let err = speech(&c, &spec(model), &unknown_voice).await.unwrap_err();
+            assert!(matches!(err, CoreError::InvalidInput(_)), "{err}");
+            assert!(err.to_string().contains("nope"), "{err}");
+        }
+        // An uncast line takes the model's default voice.
+        let uncast = SpeechRequest {
+            lines: vec![line("Hello.", None)],
+        };
+        speech(&c, &spec("tts-kokoro"), &uncast).await.unwrap();
+        speech(&c, &spec("tts-qwen3-1-7b"), &uncast).await.unwrap();
 
         let sent = mock.requests_to("/api/v1/audio/speech");
         let first = sent[0].json();

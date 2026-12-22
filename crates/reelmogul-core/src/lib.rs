@@ -9,8 +9,12 @@
 
 pub mod ai;
 pub mod assembly;
+pub mod auto_cast;
 pub mod batches;
+pub mod callsheet;
 pub mod cas;
+pub mod casting;
+pub mod decide;
 pub mod direction;
 pub mod director;
 pub mod error;
@@ -20,7 +24,9 @@ pub mod library;
 pub mod media;
 pub mod production;
 pub mod project;
+pub mod refpack;
 pub mod review;
+pub mod scene_plan;
 pub mod secrets;
 pub mod storage;
 pub mod takes;
@@ -30,11 +36,19 @@ pub use assembly::{
     AnimaticShotInput, MasterAssemblyPlan, MasterShotInput, compile_animatic_mp4,
     compile_master_mp4, validate_animatic_plan,
 };
+pub use auto_cast::{AutoCastOptions, AutoCastPlan, AutoCastResult};
 pub use batches::{BatchAction, BatchFallback, BatchHold, BatchStatus, RenderBatch};
+pub use callsheet::{FilmCallSheet, GapLine, NeedLine, ProofState};
 pub use cas::{
     BlobSlice, CasStore, ParsedRange, StoredBlob, parse_byte_range, parse_byte_range_rfc9110,
     read_blob_range, validate_sha256,
 };
+pub use casting::{
+    CandidateState, CastMember, CastState, CastWarning, CastingCandidate, CastingRound,
+    CharacterCasting, CharacterSheet, CharacterTraits, SideLine, VoiceAudition, VoiceChoice,
+    VoicePick,
+};
+pub use decide::{DecideRequest, Decision};
 pub use direction::{
     CreativeDirection, DirectionScope, EffectiveDirection, ProjectBible, StylePreset,
     UpsertCreativeDirectionRequest, UpsertProjectBibleRequest, compute_stale_targets,
@@ -65,6 +79,7 @@ pub use production::{
     UpdateShotRequest, Video, VideoDetail, evaluate_production_guide, parse_screenplay,
 };
 pub use project::{MediaAsset, PingInfo, Project, StudioSettings};
+pub use refpack::ViewRole;
 pub use review::{
     DialogueCheck, DialogueVerdict, FilmMetrics, FilmReview, FilmScores, IssueCategory,
     IssueSource, ReviewCost, ReviewIssue, ReviewOptions, Segment, Severity, ShotReview, ShotSource,
@@ -73,8 +88,8 @@ pub use review::{
 pub use secrets::{SECRETS_FILE_ENV, SecretStatus, SecretStore};
 pub use storage::{DATA_DIR_ENV, StudioStore};
 pub use takes::{
-    AssemblyConfig, GeneratedTakeResult, SyncPlan, Take, UpdateAssemblyRequest, clean_speaker,
-    is_off_screen_speaker, plan_shot_sync,
+    AssemblyConfig, GeneratedTakeResult, SyncPlan, Take, TakeProblem, UpdateAssemblyRequest,
+    clean_speaker, is_off_screen_speaker, plan_shot_sync,
 };
 pub use writing::{ScreenplayDraft, clean_screenplay_output};
 

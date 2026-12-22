@@ -1,0 +1,718 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://reelmogul.ai/specs/rmverbs.schema.json",
+  "title": "ReelMogul Verb Wire Form v1",
+  "description": "SPDX-License-Identifier: MIT OR Apache-2.0. The documents a client and a service exchange to do one verb. A verb is one thing a film studio asks an AI service to do. The client sends a request: the verb, what it requires of the model, and the model if it wants a certain one. The service picks a model that qualifies, runs the job and says what it cost. It answers with a response (a finished result or an accepted job), a job status or an error. This schema describes documents only. How they are carried, where they are sent and who may send them are not defined here. Never contains API keys or secrets.",
+  "type": "object",
+  "oneOf": [
+    { "$ref": "#/$defs/request" },
+    { "$ref": "#/$defs/response" },
+    { "$ref": "#/$defs/job_status" },
+    { "$ref": "#/$defs/error_document" }
+  ],
+  "$defs": {
+    "verb": {
+      "description": "What is asked for. The names and their order are the studio's own list of verbs.",
+      "type": "string",
+      "enum": [
+        "write",
+        "structure",
+        "decide",
+        "picture",
+        "repicture",
+        "shoot",
+        "lip_sync",
+        "speak",
+        "converse",
+        "make_voice",
+        "score",
+        "sound",
+        "transcribe"
+      ]
+    },
+    "capability": {
+      "description": "One thing a model can do. A model declares the flags it has, and a request lists the flags it needs.",
+      "type": "string",
+      "enum": [
+        "text_write",
+        "text_structured",
+        "vision_image",
+        "vision_video",
+        "image_generate",
+        "image_reference",
+        "video_text",
+        "video_image",
+        "video_first_last",
+        "video_reference",
+        "video_extend",
+        "video_native_audio",
+        "video_lip_sync",
+        "speech",
+        "speech_multi_speaker",
+        "speech_style",
+        "music",
+        "sfx",
+        "transcribe",
+        "transcribe_word_times"
+      ]
+    },
+    "model_ref": {
+      "description": "Names one model at one provider.",
+      "type": "object",
+      "required": ["provider_id", "model_id"],
+      "additionalProperties": false,
+      "properties": {
+        "provider_id": { "type": "string", "minLength": 1, "description": "Who runs the model." },
+        "model_id": { "type": "string", "minLength": 1, "description": "The provider's stable id for the model." }
+      }
+    },
+    "inline_media": {
+      "description": "Media carried in the document itself.",
+      "type": "object",
+      "required": ["mime_type", "base64"],
+      "additionalProperties": false,
+      "properties": {
+        "mime_type": { "$ref": "#/$defs/mime_type" },
+        "base64": { "type": "string", "contentEncoding": "base64", "description": "The bytes, in standard base64 with padding." }
+      }
+    },
+    "stored_media": {
+      "description": "Media named by the SHA-256 of its bytes. The studio stores every blob under that address. How the bytes are sent or fetched is not defined here.",
+      "type": "object",
+      "required": ["mime_type", "sha256"],
+      "additionalProperties": false,
+      "properties": {
+        "mime_type": { "$ref": "#/$defs/mime_type" },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "byte_len": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "media_ref": {
+      "description": "A picture, a video or audio: either the bytes themselves or their content address.",
+      "oneOf": [
+        { "$ref": "#/$defs/inline_media" },
+        { "$ref": "#/$defs/stored_media" }
+      ]
+    },
+    "mime_type": {
+      "description": "The media type, for example image/png, video/mp4 or audio/wav.",
+      "type": "string",
+      "pattern": "^[a-z]+/[A-Za-z0-9][A-Za-z0-9.+-]*$"
+    },
+    "ref_role": {
+      "description": "What a picture given to a model is for.",
+      "type": "string",
+      "enum": ["character", "location", "style", "object"]
+    },
+    "labeled_image": {
+      "description": "A picture given to a model, with what it is for and what it shows.",
+      "type": "object",
+      "required": ["media", "role"],
+      "additionalProperties": false,
+      "properties": {
+        "media": { "$ref": "#/$defs/media_ref" },
+        "role": { "$ref": "#/$defs/ref_role" },
+        "label": { "type": "string", "description": "A name a prompt can use for the picture, such as a character's name." }
+      }
+    },
+    "usage": {
+      "description": "Tokens a text model read and wrote.",
+      "type": "object",
+      "required": ["input_tokens", "output_tokens"],
+      "additionalProperties": false,
+      "properties": {
+        "input_tokens": { "type": "integer", "minimum": 0 },
+        "output_tokens": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "speech_line": {
+      "description": "One line to be spoken.",
+      "type": "object",
+      "required": ["speaker", "text"],
+      "additionalProperties": false,
+      "properties": {
+        "speaker": { "type": "string", "description": "Who says the line." },
+        "text": { "type": "string", "minLength": 1 },
+        "voice_id": { "type": "string", "description": "A voice the model offers. Left out, the model's default voice speaks. Voice ids belong to a model, so a request that names one usually names the model too." },
+        "style": { "type": "string", "description": "How the line is delivered, such as a tense whisper. Used by a model that declares `speech_style`." }
+      }
+    },
+    "dialogue_line": {
+      "description": "One line spoken on screen in a shot.",
+      "type": "object",
+      "required": ["speaker", "text"],
+      "additionalProperties": false,
+      "properties": {
+        "speaker": { "type": "string" },
+        "text": { "type": "string", "minLength": 1 },
+        "voice_description": { "type": "string", "description": "What the voice sounds like, in words." },
+        "delivery": { "type": "string", "description": "How the line is delivered." }
+      }
+    },
+    "audio_intent": {
+      "description": "The sound a shot should carry. It is always stated, because a model that always makes sound invents dialogue when it is told nothing.",
+      "oneOf": [
+        {
+          "description": "No sound.",
+          "type": "object",
+          "required": ["intent"],
+          "additionalProperties": false,
+          "properties": {
+            "intent": { "type": "string", "const": "silent" }
+          }
+        },
+        {
+          "description": "Ambience and effects, no speech.",
+          "type": "object",
+          "required": ["intent"],
+          "additionalProperties": false,
+          "properties": {
+            "intent": { "type": "string", "const": "ambient" },
+            "description": { "type": "string" }
+          }
+        },
+        {
+          "description": "Lines spoken on screen, lips moving to them, over ambience.",
+          "type": "object",
+          "required": ["intent", "lines"],
+          "additionalProperties": false,
+          "properties": {
+            "intent": { "type": "string", "const": "dialogue" },
+            "lines": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/dialogue_line" } },
+            "ambience": { "type": "string" }
+          }
+        }
+      ]
+    },
+    "voice": {
+      "description": "A voice a speech model offers.",
+      "type": "object",
+      "required": ["id", "label"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "description": "What a speech line gives as its `voice_id`." },
+        "label": { "type": "string" },
+        "description": { "type": "string", "description": "A short note on how the voice sounds." }
+      }
+    },
+    "transcript_word": {
+      "description": "One word heard, and when.",
+      "type": "object",
+      "required": ["word", "start_s", "end_s"],
+      "additionalProperties": false,
+      "properties": {
+        "word": { "type": "string" },
+        "start_s": { "type": "number", "minimum": 0 },
+        "end_s": { "type": "number", "minimum": 0 }
+      }
+    },
+    "line_time": {
+      "description": "When one line starts and ends in a recording, in seconds.",
+      "type": "object",
+      "required": ["start_s", "end_s"],
+      "additionalProperties": false,
+      "properties": {
+        "start_s": { "type": "number", "minimum": 0 },
+        "end_s": { "type": "number", "minimum": 0 }
+      }
+    },
+
+    "write_input": {
+      "description": "Text and pictures in, prose out: a screenplay, a logline. A model must declare `text_write`. Pictures are for a model that also declares `vision_image`.",
+      "type": "object",
+      "required": ["prompt"],
+      "additionalProperties": false,
+      "properties": {
+        "system": { "type": "string", "description": "Standing direction for the writer." },
+        "prompt": { "type": "string", "minLength": 1 },
+        "images": { "type": "array", "items": { "$ref": "#/$defs/labeled_image" } },
+        "max_output_tokens": { "type": "integer", "minimum": 1, "description": "The most tokens the answer may use. Left out, the service chooses." }
+      }
+    },
+    "write_output": {
+      "description": "The text written.",
+      "type": "object",
+      "required": ["text"],
+      "additionalProperties": false,
+      "properties": {
+        "text": { "type": "string" },
+        "usage": { "$ref": "#/$defs/usage" }
+      }
+    },
+    "structure_input": {
+      "description": "Text and pictures in, JSON to a schema out: a scene plan, a critique. A model must declare `text_structured`. Pictures are for a model that also declares `vision_image`.",
+      "type": "object",
+      "required": ["prompt", "json_schema"],
+      "additionalProperties": false,
+      "properties": {
+        "system": { "type": "string", "description": "Standing direction for the writer." },
+        "prompt": { "type": "string", "minLength": 1 },
+        "images": { "type": "array", "items": { "$ref": "#/$defs/labeled_image" } },
+        "json_schema": { "type": "object", "description": "The JSON Schema the answer must be valid against. Every object in it closes its properties and lists all of them as required, which is the strictest form models share." },
+        "max_output_tokens": { "type": "integer", "minimum": 1, "description": "The most tokens the answer may use. Left out, the service chooses." }
+      }
+    },
+    "structure_output": {
+      "description": "The answer as JSON.",
+      "type": "object",
+      "required": ["json"],
+      "additionalProperties": false,
+      "properties": {
+        "json": { "description": "A JSON value that is valid against the request's `json_schema`." },
+        "usage": { "$ref": "#/$defs/usage" }
+      }
+    },
+    "decide_input": {
+      "description": "A question, its choices and pictures to look at in, one of the choices out. A model must declare `vision_image` and `text_structured`. The studio asks for this verb only in part: it shows pictures only, so this version carries no audio or video to judge.",
+      "type": "object",
+      "required": ["question", "choices"],
+      "additionalProperties": false,
+      "properties": {
+        "question": { "type": "string", "minLength": 1, "description": "What is asked, in plain words." },
+        "choices": { "type": "array", "minItems": 2, "uniqueItems": true, "items": { "type": "string", "minLength": 1 }, "description": "The only answers allowed, in the order they are offered." },
+        "context": { "type": "string", "description": "Background the judge needs, such as the script line or who should be on screen." },
+        "images": { "type": "array", "items": { "$ref": "#/$defs/labeled_image" } }
+      }
+    },
+    "decide_output": {
+      "description": "One of the choices, with a reason.",
+      "type": "object",
+      "required": ["choice_index", "choice", "reason"],
+      "additionalProperties": false,
+      "properties": {
+        "choice_index": { "type": "integer", "minimum": 0, "description": "Where the answer sits in the request's `choices`, counting from 0." },
+        "choice": { "type": "string", "description": "The answer, copied exactly from `choices`." },
+        "reason": { "type": "string", "description": "Why, in one plain sentence." },
+        "usage": { "$ref": "#/$defs/usage" }
+      }
+    },
+    "picture_input": {
+      "description": "Text in, a picture out. A model must declare `image_generate`.",
+      "type": "object",
+      "required": ["prompt", "aspect_ratio"],
+      "additionalProperties": false,
+      "properties": {
+        "prompt": { "type": "string", "minLength": 1 },
+        "negative_prompt": { "type": "string", "description": "What the picture must not show." },
+        "aspect_ratio": { "$ref": "#/$defs/aspect_ratio" },
+        "long_edge_px": { "type": "integer", "minimum": 1, "description": "The longer side wanted, in pixels. The service uses the nearest size the model makes." }
+      }
+    },
+    "picture_output": {
+      "description": "A picture.",
+      "type": "object",
+      "required": ["image"],
+      "additionalProperties": false,
+      "properties": {
+        "image": { "$ref": "#/$defs/media_ref" }
+      }
+    },
+    "repicture_input": {
+      "description": "Pictures and text in, a picture out: the same face in a new frame. A model must declare `image_reference`.",
+      "type": "object",
+      "required": ["prompt", "references", "aspect_ratio"],
+      "additionalProperties": false,
+      "properties": {
+        "prompt": { "type": "string", "minLength": 1 },
+        "negative_prompt": { "type": "string", "description": "What the picture must not show." },
+        "references": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/labeled_image" }, "description": "The pictures the new one must agree with: the cast, the place, the look." },
+        "aspect_ratio": { "$ref": "#/$defs/aspect_ratio" },
+        "long_edge_px": { "type": "integer", "minimum": 1, "description": "The longer side wanted, in pixels. The service uses the nearest size the model makes." }
+      }
+    },
+    "repicture_output": {
+      "description": "A picture.",
+      "type": "object",
+      "required": ["image"],
+      "additionalProperties": false,
+      "properties": {
+        "image": { "$ref": "#/$defs/media_ref" }
+      }
+    },
+    "shoot_input": {
+      "description": "Text, an opening frame and reference pictures in, a moving shot out. A model must declare `video_text` or `video_image`. A request with a `start_frame` is for a model that declares `video_image`, one with an `end_frame` for a model that declares `video_first_last`, and one with `references` for a model that declares `video_reference`. The client lists those flags in `requires`.",
+      "type": "object",
+      "required": ["prompt", "duration_s", "aspect_ratio", "audio"],
+      "additionalProperties": false,
+      "properties": {
+        "prompt": { "type": "string", "minLength": 1 },
+        "negative_prompt": { "type": "string", "description": "What the shot must not show." },
+        "start_frame": { "$ref": "#/$defs/media_ref", "description": "The picture the shot opens on, usually the storyboard frame." },
+        "end_frame": { "$ref": "#/$defs/media_ref", "description": "The picture the shot ends on." },
+        "references": { "type": "array", "items": { "$ref": "#/$defs/labeled_image" }, "description": "Pictures of the cast, the props and the place." },
+        "duration_s": { "type": "number", "exclusiveMinimum": 0, "description": "Length wanted, in seconds. The service uses the nearest length the model makes." },
+        "aspect_ratio": { "$ref": "#/$defs/aspect_ratio" },
+        "resolution": { "type": "string", "description": "For example 720p or 1080p. Left out, the model's default." },
+        "audio": { "$ref": "#/$defs/audio_intent" }
+      }
+    },
+    "shoot_output": {
+      "description": "A video, with sound if the model makes it.",
+      "type": "object",
+      "required": ["video", "has_audio"],
+      "additionalProperties": false,
+      "properties": {
+        "video": { "$ref": "#/$defs/media_ref" },
+        "has_audio": { "type": "boolean", "description": "Whether the video carries a sound track." }
+      }
+    },
+    "lip_sync_input": {
+      "description": "A shot or a still and a spoken line in, the picture with the lips moving to the line out. A model must declare `video_lip_sync`. The studio does not ask for this verb yet.",
+      "type": "object",
+      "required": ["audio"],
+      "additionalProperties": false,
+      "properties": {
+        "video": { "$ref": "#/$defs/media_ref", "description": "The shot. Give this or `image`, not both." },
+        "image": { "$ref": "#/$defs/media_ref", "description": "The still. Give this or `video`, not both." },
+        "audio": { "$ref": "#/$defs/media_ref", "description": "The spoken line." }
+      },
+      "oneOf": [
+        { "required": ["video"] },
+        { "required": ["image"] }
+      ]
+    },
+    "lip_sync_output": {
+      "description": "A video.",
+      "type": "object",
+      "required": ["video"],
+      "additionalProperties": false,
+      "properties": {
+        "video": { "$ref": "#/$defs/media_ref" }
+      }
+    },
+    "speak_input": {
+      "description": "A line, a voice and a delivery in, the line spoken out. A model must declare `speech`.",
+      "type": "object",
+      "required": ["line"],
+      "additionalProperties": false,
+      "properties": {
+        "line": { "$ref": "#/$defs/speech_line" }
+      }
+    },
+    "speak_output": {
+      "description": "Audio of the line.",
+      "type": "object",
+      "required": ["audio"],
+      "additionalProperties": false,
+      "properties": {
+        "audio": { "$ref": "#/$defs/media_ref" }
+      }
+    },
+    "converse_input": {
+      "description": "A scene's lines and a voice for each speaker in, one recording out. A model must declare `speech_multi_speaker`. The studio asks for this verb only in part: it uses it where a model can voice several speakers in one request, but gets no line times back, so it still cuts dialogue from separately spoken lines.",
+      "type": "object",
+      "required": ["lines"],
+      "additionalProperties": false,
+      "properties": {
+        "lines": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/speech_line" }, "description": "The lines in the order they are spoken." }
+      }
+    },
+    "converse_output": {
+      "description": "Audio, with each line's time.",
+      "type": "object",
+      "required": ["audio", "line_times"],
+      "additionalProperties": false,
+      "properties": {
+        "audio": { "$ref": "#/$defs/media_ref" },
+        "line_times": { "type": "array", "items": { "$ref": "#/$defs/line_time" }, "description": "One entry for each of the request's `lines`, in the same order." }
+      }
+    },
+    "make_voice_input": {
+      "description": "A description or a sample in, a voice that can be cast out. No capability describes this verb yet, so no model qualifies. The studio does not ask for this verb yet.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "description": { "type": "string", "minLength": 1, "description": "What the voice should sound like, in words." },
+        "sample": { "$ref": "#/$defs/media_ref", "description": "A recording of the voice to match." },
+        "label": { "type": "string", "description": "A name for the new voice." }
+      },
+      "anyOf": [
+        { "required": ["description"] },
+        { "required": ["sample"] }
+      ]
+    },
+    "make_voice_output": {
+      "description": "A voice. It belongs to the model named in the result.",
+      "type": "object",
+      "required": ["voice"],
+      "additionalProperties": false,
+      "properties": {
+        "voice": { "$ref": "#/$defs/voice" }
+      }
+    },
+    "score_input": {
+      "description": "Text in, music out. A model must declare `music`.",
+      "type": "object",
+      "required": ["prompt", "duration_s"],
+      "additionalProperties": false,
+      "properties": {
+        "prompt": { "type": "string", "minLength": 1 },
+        "duration_s": { "type": "number", "exclusiveMinimum": 0, "description": "Length wanted, in seconds." },
+        "instrumental": { "type": "boolean", "description": "True for music with no singing." },
+        "lyrics": { "type": "string" }
+      }
+    },
+    "score_output": {
+      "description": "Music.",
+      "type": "object",
+      "required": ["audio"],
+      "additionalProperties": false,
+      "properties": {
+        "audio": { "$ref": "#/$defs/media_ref" }
+      }
+    },
+    "sound_input": {
+      "description": "Text in, sound effects out. A model must declare `sfx`.",
+      "type": "object",
+      "required": ["prompt", "duration_s"],
+      "additionalProperties": false,
+      "properties": {
+        "prompt": { "type": "string", "minLength": 1 },
+        "duration_s": { "type": "number", "exclusiveMinimum": 0, "description": "Length wanted, in seconds." }
+      }
+    },
+    "sound_output": {
+      "description": "Sound effects.",
+      "type": "object",
+      "required": ["audio"],
+      "additionalProperties": false,
+      "properties": {
+        "audio": { "$ref": "#/$defs/media_ref" }
+      }
+    },
+    "transcribe_input": {
+      "description": "Audio in, the words spoken and when out. A model must declare `transcribe`.",
+      "type": "object",
+      "required": ["audio"],
+      "additionalProperties": false,
+      "properties": {
+        "audio": { "$ref": "#/$defs/media_ref" },
+        "filename": { "type": "string", "description": "A file name with its extension, for models that tell the format from it." },
+        "language": { "type": "string", "description": "The language spoken, as a BCP 47 tag such as en." },
+        "prompt": { "type": "string", "description": "Words to expect: character names, places." }
+      }
+    },
+    "transcribe_output": {
+      "description": "Text, with each word's time.",
+      "type": "object",
+      "required": ["text", "words"],
+      "additionalProperties": false,
+      "properties": {
+        "text": { "type": "string" },
+        "words": { "type": "array", "items": { "$ref": "#/$defs/transcript_word" }, "description": "Each word and when it is spoken. A model that declares `transcribe_word_times` gives them, so a client that needs them lists that flag in `requires`. Empty when the model gives none." }
+      }
+    },
+
+    "aspect_ratio": {
+      "description": "Width to height, for example 16:9, 9:16 or 1:1.",
+      "type": "string",
+      "pattern": "^[1-9][0-9]*:[1-9][0-9]*$"
+    },
+    "request": {
+      "description": "Asks a service to do one verb.",
+      "type": "object",
+      "required": ["format_version", "kind", "verb", "requires", "idempotency_key", "input"],
+      "additionalProperties": false,
+      "properties": {
+        "format_version": { "type": "integer", "const": 1 },
+        "kind": { "type": "string", "const": "request" },
+        "verb": { "$ref": "#/$defs/verb" },
+        "requires": {
+          "description": "Flags the model must declare, all of them. They add to what the verb itself needs, which is stated with each verb's input. May be empty.",
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/capability" }
+        },
+        "model": {
+          "$ref": "#/$defs/model_ref",
+          "description": "The model to use. Left out, the service picks one that qualifies. A named model is never swapped for another."
+        },
+        "idempotency_key": {
+          "description": "A key the client makes up for this request. The same key sent again gets the first answer, and the job is not run or charged twice.",
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "max_cost_cents": {
+          "description": "The most the client will pay for this job, in USD cents. A job priced above it is refused with `over_budget` and not run.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "input": { "type": "object", "description": "What goes in. Its shape depends on the verb." }
+      },
+      "allOf": [
+        { "if": { "properties": { "verb": { "const": "write" } }, "required": ["verb"] }, "then": { "properties": { "input": { "$ref": "#/$defs/write_input" } } } },
+        { "if": { "properties": { "verb": { "const": "structure" } }, "required": ["verb"] }, "then": { "properties": { "input": { "$ref": "#/$defs/structure_input" } } } },
+        { "if": { "properties": { "verb": { "const": "decide" } }, "required": ["verb"] }, "then": { "properties": { "input": { "$ref": "#/$defs/decide_input" } } } },
+        { "if": { "properties": { "verb": { "const": "picture" } }, "required": ["verb"] }, "then": { "properties": { "input": { "$ref": "#/$defs/picture_input" } } } },
+        { "if": { "properties": { "verb": { "const": "repicture" } }, "required": ["verb"] }, "then": { "properties": { "input": { "$ref": "#/$defs/repicture_input" } } } },
+        { "if": { "properties": { "verb": { "const": "shoot" } }, "required": ["verb"] }, "then": { "properties": { "input": { "$ref": "#/$defs/shoot_input" } } } },
+        { "if": { "properties": { "verb": { "const": "lip_sync" } }, "required": ["verb"] }, "then": { "properties": { "input": { "$ref": "#/$defs/lip_sync_input" } } } },
+        { "if": { "properties": { "verb": { "const": "speak" } }, "required": ["verb"] }, "then": { "properties": { "input": { "$ref": "#/$defs/speak_input" } } } },
+        { "if": { "properties": { "verb": { "const": "converse" } }, "required": ["verb"] }, "then": { "properties": { "input": { "$ref": "#/$defs/converse_input" } } } },
+        { "if": { "properties": { "verb": { "const": "make_voice" } }, "required": ["verb"] }, "then": { "properties": { "input": { "$ref": "#/$defs/make_voice_input" } } } },
+        { "if": { "properties": { "verb": { "const": "score" } }, "required": ["verb"] }, "then": { "properties": { "input": { "$ref": "#/$defs/score_input" } } } },
+        { "if": { "properties": { "verb": { "const": "sound" } }, "required": ["verb"] }, "then": { "properties": { "input": { "$ref": "#/$defs/sound_input" } } } },
+        { "if": { "properties": { "verb": { "const": "transcribe" } }, "required": ["verb"] }, "then": { "properties": { "input": { "$ref": "#/$defs/transcribe_input" } } } }
+      ]
+    },
+    "output_for_verb": {
+      "description": "Ties a document's `output` to its `verb`.",
+      "allOf": [
+        { "if": { "properties": { "verb": { "const": "write" } }, "required": ["verb"] }, "then": { "properties": { "output": { "$ref": "#/$defs/write_output" } } } },
+        { "if": { "properties": { "verb": { "const": "structure" } }, "required": ["verb"] }, "then": { "properties": { "output": { "$ref": "#/$defs/structure_output" } } } },
+        { "if": { "properties": { "verb": { "const": "decide" } }, "required": ["verb"] }, "then": { "properties": { "output": { "$ref": "#/$defs/decide_output" } } } },
+        { "if": { "properties": { "verb": { "const": "picture" } }, "required": ["verb"] }, "then": { "properties": { "output": { "$ref": "#/$defs/picture_output" } } } },
+        { "if": { "properties": { "verb": { "const": "repicture" } }, "required": ["verb"] }, "then": { "properties": { "output": { "$ref": "#/$defs/repicture_output" } } } },
+        { "if": { "properties": { "verb": { "const": "shoot" } }, "required": ["verb"] }, "then": { "properties": { "output": { "$ref": "#/$defs/shoot_output" } } } },
+        { "if": { "properties": { "verb": { "const": "lip_sync" } }, "required": ["verb"] }, "then": { "properties": { "output": { "$ref": "#/$defs/lip_sync_output" } } } },
+        { "if": { "properties": { "verb": { "const": "speak" } }, "required": ["verb"] }, "then": { "properties": { "output": { "$ref": "#/$defs/speak_output" } } } },
+        { "if": { "properties": { "verb": { "const": "converse" } }, "required": ["verb"] }, "then": { "properties": { "output": { "$ref": "#/$defs/converse_output" } } } },
+        { "if": { "properties": { "verb": { "const": "make_voice" } }, "required": ["verb"] }, "then": { "properties": { "output": { "$ref": "#/$defs/make_voice_output" } } } },
+        { "if": { "properties": { "verb": { "const": "score" } }, "required": ["verb"] }, "then": { "properties": { "output": { "$ref": "#/$defs/score_output" } } } },
+        { "if": { "properties": { "verb": { "const": "sound" } }, "required": ["verb"] }, "then": { "properties": { "output": { "$ref": "#/$defs/sound_output" } } } },
+        { "if": { "properties": { "verb": { "const": "transcribe" } }, "required": ["verb"] }, "then": { "properties": { "output": { "$ref": "#/$defs/transcribe_output" } } } }
+      ]
+    },
+    "cost": {
+      "description": "What a job cost.",
+      "type": "object",
+      "required": ["cents", "basis"],
+      "additionalProperties": false,
+      "properties": {
+        "cents": { "type": "integer", "minimum": 0, "description": "USD cents. 0 when nothing is charged." },
+        "basis": {
+          "type": "string",
+          "enum": ["exact", "estimate"],
+          "description": "`exact` when the charge was reported for this job. `estimate` when it was worked out from the model's listed price because no charge was reported."
+        }
+      }
+    },
+    "quote": {
+      "description": "A price stated before a job runs.",
+      "type": "object",
+      "required": ["cents", "expires_at_ms"],
+      "additionalProperties": false,
+      "properties": {
+        "cents": { "type": "integer", "minimum": 0, "description": "USD cents." },
+        "expires_at_ms": { "type": "string", "pattern": "^[0-9]+$", "description": "When the price stops holding: Unix time in milliseconds, as a string of digits." }
+      }
+    },
+    "job_state": {
+      "description": "Where a job stands. `queued` and `running` are still going. `completed`, `failed` and `cancelled` are final.",
+      "type": "string",
+      "enum": ["queued", "running", "completed", "failed", "cancelled"]
+    },
+    "error_code": {
+      "description": "Why a request or a job failed. `invalid_request`: the document is not valid, or the model cannot take what was sent. `unsupported_verb`: the service does not do this verb. `no_qualifying_model`: the service does the verb, but no model it can use declares everything in `requires`. `model_unavailable`: the model named in `model` is unknown, retired or not open to the caller. `refused_by_moderation`: content rules refused the request or what was made. `over_budget`: the price is above `max_cost_cents` or above a spending limit that applies to the caller. `payment_required`: the job cannot be paid for. `rate_limited`: too many requests, try later. `upstream_failed`: the model failed, timed out or could not be reached. `not_found`: no job has that `job_id`. Sign-in failures belong to the transport and have no code here.",
+      "type": "string",
+      "enum": [
+        "invalid_request",
+        "unsupported_verb",
+        "no_qualifying_model",
+        "model_unavailable",
+        "refused_by_moderation",
+        "over_budget",
+        "payment_required",
+        "rate_limited",
+        "upstream_failed",
+        "not_found"
+      ]
+    },
+    "error": {
+      "description": "A failure, in terms a client can act on.",
+      "type": "object",
+      "required": ["code", "message"],
+      "additionalProperties": false,
+      "properties": {
+        "code": { "$ref": "#/$defs/error_code" },
+        "message": { "type": "string", "description": "What went wrong, in words a person can read." },
+        "retryable": { "type": "boolean", "description": "True when the same request may work if it is sent again later. Left out means false." }
+      }
+    },
+    "result": {
+      "description": "A finished job: what came out, the model that did it and what it cost.",
+      "type": "object",
+      "required": ["format_version", "kind", "verb", "output", "model", "cost"],
+      "additionalProperties": false,
+      "properties": {
+        "format_version": { "type": "integer", "const": 1 },
+        "kind": { "type": "string", "const": "result" },
+        "verb": { "$ref": "#/$defs/verb" },
+        "output": { "type": "object", "description": "What comes out. Its shape depends on the verb." },
+        "model": { "$ref": "#/$defs/model_ref", "description": "The model that did the job." },
+        "cost": { "$ref": "#/$defs/cost" }
+      },
+      "allOf": [
+        { "$ref": "#/$defs/output_for_verb" }
+      ]
+    },
+    "accepted": {
+      "description": "A job the service has taken on and not finished. The client asks for its status until the state is final.",
+      "type": "object",
+      "required": ["format_version", "kind", "verb", "job_id", "state"],
+      "additionalProperties": false,
+      "properties": {
+        "format_version": { "type": "integer", "const": 1 },
+        "kind": { "type": "string", "const": "accepted" },
+        "verb": { "$ref": "#/$defs/verb" },
+        "job_id": { "type": "string", "minLength": 1 },
+        "state": { "type": "string", "enum": ["queued", "running"] },
+        "model": { "$ref": "#/$defs/model_ref", "description": "The model the job was given to." },
+        "quote": { "$ref": "#/$defs/quote", "description": "The price of the job, where the service prices it before it runs." },
+        "retry_after_ms": { "type": "integer", "minimum": 0, "description": "Ask for the status no sooner than this many milliseconds from now." }
+      }
+    },
+    "response": {
+      "description": "The answer to a request that was not refused. Quick verbs are usually answered with a result at once. Slow ones are accepted as jobs. A client is ready for either, whatever the verb.",
+      "oneOf": [
+        { "$ref": "#/$defs/result" },
+        { "$ref": "#/$defs/accepted" }
+      ]
+    },
+    "job_status": {
+      "description": "Where an accepted job stands. A `completed` job carries what a result carries. A `failed` job carries the error.",
+      "type": "object",
+      "required": ["format_version", "kind", "verb", "job_id", "state"],
+      "additionalProperties": false,
+      "properties": {
+        "format_version": { "type": "integer", "const": 1 },
+        "kind": { "type": "string", "const": "job_status" },
+        "verb": { "$ref": "#/$defs/verb" },
+        "job_id": { "type": "string", "minLength": 1 },
+        "state": { "$ref": "#/$defs/job_state" },
+        "progress": { "type": "number", "minimum": 0, "maximum": 1, "description": "How far along the job is, from 0 to 1, when that is known." },
+        "retry_after_ms": { "type": "integer", "minimum": 0, "description": "Ask again no sooner than this many milliseconds from now." },
+        "model": { "$ref": "#/$defs/model_ref", "description": "The model the job was given to." },
+        "quote": { "$ref": "#/$defs/quote" },
+        "output": { "type": "object", "description": "What comes out. Its shape depends on the verb." },
+        "cost": { "$ref": "#/$defs/cost", "description": "What the job cost. A job that made nothing costs 0." },
+        "error": { "$ref": "#/$defs/error" }
+      },
+      "allOf": [
+        { "$ref": "#/$defs/output_for_verb" },
+        {
+          "if": { "properties": { "state": { "const": "completed" } }, "required": ["state"] },
+          "then": { "required": ["output", "model", "cost"] },
+          "else": { "properties": { "output": false } }
+        },
+        {
+          "if": { "properties": { "state": { "const": "failed" } }, "required": ["state"] },
+          "then": { "required": ["error"] },
+          "else": { "properties": { "error": false } }
+        }
+      ]
+    },
+    "error_document": {
+      "description": "The answer to a request that was refused or could not be done, and to a status asked of a job that does not exist.",
+      "type": "object",
+      "required": ["format_version", "kind", "error"],
+      "additionalProperties": false,
+      "properties": {
+        "format_version": { "type": "integer", "const": 1 },
+        "kind": { "type": "string", "const": "error" },
+        "error": { "$ref": "#/$defs/error" }
+      }
+    }
+  }
+}

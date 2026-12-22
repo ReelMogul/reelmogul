@@ -27,10 +27,13 @@ import type {
   Project,
   Shot,
   Take,
+  TakeProblem,
   Video,
   VideoDetail,
 } from "../api/types";
+import { CastNotice } from "../components/character/CastNotice";
 import { authorizeGenerationSpend } from "../lib/confirmSpend";
+import { takeProblemWords } from "../lib/takeProblem";
 import { blobMediaUrl, fileToBase64 } from "../lib/mediaUrl";
 import type { RoomId } from "../lib/rooms";
 
@@ -57,6 +60,9 @@ export function DirectorsRoom({
   const [selectedVideoId, setSelectedVideoId] = useState<string | null>(null);
   const [detail, setDetail] = useState<VideoDetail | null>(null);
   const [takes, setTakes] = useState<Take[]>([]);
+  // Shots whose latest video take failed: said on the shot, not left to
+  // be found as a held frame in the cut.
+  const [takeProblems, setTakeProblems] = useState<TakeProblem[]>([]);
   const [batchEstimate, setBatchEstimate] = useState<CostEstimate | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -98,6 +104,7 @@ export function DirectorsRoom({
         setSelectedVideoId(null);
         setDetail(null);
         setTakes([]);
+        setTakeProblems([]);
         setBatchEstimate(null);
         setLoading(false);
         return;
@@ -125,9 +132,10 @@ export function DirectorsRoom({
         setSelectedVideoId(targetVid);
 
         if (targetVid) {
-          const [d, tList] = await Promise.all([
+          const [d, tList, problems] = await Promise.all([
             api.getVideoDetail(targetVid),
             api.listVideoTakes(targetVid),
+            api.listTakeProblems(targetVid),
           ]);
           if (
             !mountedRef.current ||
@@ -138,6 +146,7 @@ export function DirectorsRoom({
           }
           setDetail(d);
           setTakes(tList);
+          setTakeProblems(problems);
 
           const missingCount = d.shots.filter(
             (sh) =>
@@ -162,6 +171,7 @@ export function DirectorsRoom({
         } else {
           setDetail(null);
           setTakes([]);
+          setTakeProblems([]);
           setBatchEstimate(null);
         }
         setError(null);
@@ -189,6 +199,7 @@ export function DirectorsRoom({
   useEffect(() => {
     setDetail(null);
     setTakes([]);
+    setTakeProblems([]);
     setSelectedVideoId(null);
     setNotice(null);
     setError(null);
@@ -230,6 +241,8 @@ export function DirectorsRoom({
     } catch (err) {
       if (!mountedRef.current || activeProjectIdRef.current !== pid) return;
       setError(err instanceof Error ? err.message : String(err));
+      // The failure is the shot's to report from now on.
+      await loadRef.current(selectedVideoIdRef.current);
     } finally {
       if (mountedRef.current) setBusyShotId(null);
     }
@@ -496,6 +509,12 @@ export function DirectorsRoom({
         </div>
       </div>
 
+      <CastNotice
+        videoId={detail?.video.id ?? null}
+        refreshKey={detail}
+        onOpenStudio={() => onNavigate("character-studio")}
+      />
+
       {/* Budget Authorization & Batch Shoot Bar */}
       {detail && detail.shots.length > 0 && (
         <section
@@ -640,6 +659,8 @@ export function DirectorsRoom({
               (t) => t.shot_id === shot.id && t.modality === "speech",
             );
             const selectedVideoTake = shotVideoTakes.find((t) => t.is_selected);
+            const problem = takeProblems.find((p) => p.shot_id === shot.id);
+            const problemWords = problem ? takeProblemWords(problem) : null;
             const hasStale =
               shot.is_stale || Boolean(selectedVideoTake?.is_stale);
             const staleReason =
@@ -701,7 +722,7 @@ export function DirectorsRoom({
                         Line is
                         <select
                           data-testid={`shot-sync-${shot.shot_number}`}
-                          value={shot.sync_strategy}
+                          value={shot.sync_strategy === "joint" ? "joint" : "split"}
                           disabled={isBusy}
                           onChange={(e) => void handleSyncChange(shot, e.target.value)}
                           className="rm-focus rounded-md px-1.5 py-0.5 text-[11px]"
@@ -710,11 +731,10 @@ export function DirectorsRoom({
                             border: "1px solid var(--rm-hairline-strong)",
                             color: "var(--rm-text)",
                           }}
-                          title="Spoken in the take: the video model performs the line with lip sync. Voiced separately: the take has ambience only and the line comes from the character's cast voice."
+                          title="In the cast voice: the line comes from the character's cast voice, the same in every shot, and the take carries ambience only. By the video model: the model performs the line with lip sync, in a voice it picks for that take."
                         >
-                          <option value="auto">chosen automatically</option>
-                          <option value="joint">spoken in the take</option>
-                          <option value="split">voiced separately</option>
+                          <option value="split">in the cast voice</option>
+                          <option value="joint">spoken by the video model</option>
                         </select>
                       </label>
                     )}
@@ -776,6 +796,41 @@ export function DirectorsRoom({
                     </button>
                   </div>
                 </div>
+
+                {problem && problemWords && (
+                  <div
+                    role="note"
+                    data-testid={`take-problem-${shot.shot_number}`}
+                    data-refused={problem.refused ? "yes" : "no"}
+                    className="flex flex-wrap items-start justify-between gap-x-6 gap-y-3 rounded-xl px-4 py-3"
+                    style={{
+                      background: "rgba(245, 158, 11, 0.10)",
+                      border: "1px solid rgba(245, 158, 11, 0.35)",
+                    }}
+                  >
+                    <div className="max-w-prose space-y-1 text-xs">
+                      <p className="flex items-center gap-1.5 font-semibold" style={{ color: "var(--rm-accent)" }}>
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                        {problemWords.headline}
+                      </p>
+                      <p style={{ color: "var(--rm-text-secondary)" }}>{problemWords.detail}</p>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid={`take-problem-reshoot-${shot.shot_number}`}
+                      disabled={isBusy}
+                      onClick={() => void handleGenerateShotTake(shot, "video")}
+                      className="rm-focus shrink-0 rounded-xl px-3 py-2 text-xs font-semibold disabled:opacity-50"
+                      style={{
+                        background: "var(--rm-elevated)",
+                        border: "1px solid var(--rm-hairline-strong)",
+                        color: "var(--rm-text)",
+                      }}
+                    >
+                      {busyShotId === shot.id ? "Shooting…" : "Shoot again"}
+                    </button>
+                  </div>
+                )}
 
                 {/* Side-by-Side Video Takes Comparison */}
                 {shotVideoTakes.length > 0 ? (

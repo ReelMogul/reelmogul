@@ -6,6 +6,7 @@ export type RoomId =
   | "library"
   | "creative-direction"
   | "writers-room"
+  | "character-studio"
   | "storyboard"
   | "directors-room"
   | "screening-room"
@@ -42,6 +43,12 @@ export const ROOMS: readonly RoomDefinition[] = [
     label: "Writer's Room",
     section: "Preproduction",
     tagline: "Story bible, outlines, screenplays, and script import.",
+  },
+  {
+    id: "character-studio",
+    label: "Character Studio",
+    section: "Preproduction",
+    tagline: "Give each character a brief, a face and a voice, then lock them.",
   },
   {
     id: "storyboard",

@@ -18,7 +18,7 @@ use crate::project::{MediaAsset, PingInfo, Project, StudioSettings};
 /// Environment variable overriding the studio storage root directory.
 pub const DATA_DIR_ENV: &str = "REELMOGUL_DATA_DIR";
 
-const SCHEMA_VERSION: i32 = 8;
+const SCHEMA_VERSION: i32 = 11;
 
 /// Thread-safe native studio metadata store backed by SQLite (WAL + FULL sync)
 /// and a SHA-256 content-addressable blob store.
@@ -38,9 +38,48 @@ pub struct StudioStore {
     pub(crate) active_polls: Mutex<std::collections::HashSet<String>>,
     /// Render batches with a live runner (one runner per batch).
     pub(crate) active_batches: Mutex<std::collections::HashSet<String>>,
+    /// Serializes the read-then-write steps of casting a face.
+    pub(crate) casting_gate: Mutex<()>,
+    /// Paid work this process has in hand, by key (see [`InHand`]).
+    pub(crate) active_work: Mutex<std::collections::HashSet<String>>,
     /// Opt-in replay cache for identical generation requests (film test
     /// loop only; never enabled by the app).
     pub(crate) generation_cache: Mutex<Option<PathBuf>>,
+}
+
+/// A piece of paid work in hand in this process, so a second click, a
+/// second window or a background pass does not start (and pay for) the same
+/// thing again. Released when dropped. It does not outlive the process:
+/// work cut short by a restart is settled when the studio next opens.
+pub(crate) struct InHand<'a> {
+    store: &'a StudioStore,
+    key: String,
+}
+
+impl Drop for InHand<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.store.active_work.lock() {
+            active.remove(&self.key);
+        }
+    }
+}
+
+impl StudioStore {
+    /// Takes `key` in hand, or `None` when it already is.
+    pub(crate) fn take_in_hand(&self, key: String) -> Option<InHand<'_>> {
+        let mut active = self.active_work.lock().ok()?;
+        // The guard is built only on success: dropping one releases the key
+        // and takes this lock.
+        if !active.insert(key.clone()) {
+            return None;
+        }
+        drop(active);
+        Some(InHand { store: self, key })
+    }
+
+    pub(crate) fn in_hand(&self, key: &str) -> bool {
+        self.active_work.lock().is_ok_and(|a| a.contains(key))
+    }
 }
 
 /// Maximum decoded size accepted by base64 media upload (48 MiB).
@@ -106,6 +145,24 @@ impl StudioStore {
              WHERE status IN ('queued', 'running') AND remote_json IS NULL",
             params![reconciled_at],
         )?;
+        // A headshot or a reading whose shoot died with the process (no job
+        // yet, or a job just failed above) will never land: say so now, so
+        // it can be shot again. One still running at the service keeps its
+        // job and lands when that finishes.
+        for table in ["casting_candidates", "voice_auditions"] {
+            conn.execute(
+                &format!(
+                    "UPDATE {table}
+                     SET state = 'failed',
+                         error = 'The studio closed before this was finished. Shoot it again.'
+                     WHERE state = 'pending' AND asset_id IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM generation_jobs j
+                                       WHERE j.target_id = {table}.id
+                                         AND j.status IN ('queued', 'running'))"
+                ),
+                [],
+            )?;
+        }
 
         Ok(Self {
             data_dir,
@@ -120,6 +177,8 @@ impl StudioStore {
             ),
             active_polls: Mutex::new(std::collections::HashSet::new()),
             active_batches: Mutex::new(std::collections::HashSet::new()),
+            active_work: Mutex::new(std::collections::HashSet::new()),
+            casting_gate: Mutex::new(()),
             generation_cache: Mutex::new(None),
         })
     }
@@ -527,6 +586,18 @@ impl StudioStore {
         });
         let _ = fs::remove_file(&tmp);
         asset_res
+    }
+
+    /// One media asset by id, if it exists.
+    pub(crate) fn media_asset(&self, asset_id: &str) -> Result<Option<MediaAsset>, CoreError> {
+        let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, blob_sha256, thumbnail_sha256, kind, mime_type,
+                    filename, byte_size, width, height, duration_ms, source, created_at_ms
+             FROM media_assets WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![asset_id], map_media_asset_row)?;
+        rows.next().transpose()?.transpose()
     }
 
     /// Lists media assets, optionally filtered to a single project (`Some(id)`),
@@ -1055,6 +1126,91 @@ fn migrate(conn: &mut Connection) -> Result<(), CoreError> {
              );
              ALTER TABLE generation_jobs ADD COLUMN note TEXT;
              PRAGMA user_version = 8;",
+        )?;
+    }
+
+    if current < 9 {
+        // Voice casting is per model: one service's speech models have
+        // disjoint voices, so one voice per service could not name a voice
+        // for each. Existing rows keep `model_id = ''`, meaning any model of
+        // the service that offers the voice.
+        tx.execute_batch(
+            "CREATE TABLE voice_castings_v9 (
+                 voice_element_id TEXT NOT NULL REFERENCES library_elements(id) ON DELETE CASCADE,
+                 provider_id TEXT NOT NULL,
+                 model_id TEXT NOT NULL DEFAULT '',
+                 voice_id TEXT NOT NULL,
+                 PRIMARY KEY (voice_element_id, provider_id, model_id)
+             );
+             INSERT INTO voice_castings_v9 (voice_element_id, provider_id, model_id, voice_id)
+                 SELECT voice_element_id, provider_id, '', voice_id FROM voice_castings;
+             DROP TABLE voice_castings;
+             ALTER TABLE voice_castings_v9 RENAME TO voice_castings;
+             PRAGMA user_version = 9;",
+        )?;
+    }
+
+    if current < 10 {
+        // Scene plan and casting. A shot records how its line is delivered
+        // and who decided what is on screen. A character has a sheet (brief
+        // and cast state), casting rounds of candidate faces, and voice
+        // auditions.
+        tx.execute_batch(
+            "ALTER TABLE shots ADD COLUMN delivery TEXT NOT NULL DEFAULT '';
+             ALTER TABLE shots ADD COLUMN plan_source TEXT NOT NULL DEFAULT 'parser';
+
+             CREATE TABLE character_sheets (
+                 element_id TEXT PRIMARY KEY REFERENCES library_elements(id) ON DELETE CASCADE,
+                 traits_json TEXT NOT NULL DEFAULT '{}',
+                 cast_state TEXT NOT NULL DEFAULT 'uncast',
+                 updated_at_ms TEXT NOT NULL
+             );
+             CREATE TABLE casting_rounds (
+                 id TEXT PRIMARY KEY,
+                 element_id TEXT NOT NULL REFERENCES library_elements(id) ON DELETE CASCADE,
+                 round_number INTEGER NOT NULL,
+                 note TEXT NOT NULL DEFAULT '',
+                 created_at_ms TEXT NOT NULL,
+                 UNIQUE(element_id, round_number)
+             );
+             CREATE TABLE casting_candidates (
+                 id TEXT PRIMARY KEY,
+                 round_id TEXT NOT NULL REFERENCES casting_rounds(id) ON DELETE CASCADE,
+                 element_id TEXT NOT NULL REFERENCES library_elements(id) ON DELETE CASCADE,
+                 slot INTEGER NOT NULL,
+                 job_id TEXT REFERENCES generation_jobs(id) ON DELETE SET NULL,
+                 asset_id TEXT REFERENCES media_assets(id) ON DELETE SET NULL,
+                 reference_asset_id TEXT REFERENCES media_assets(id) ON DELETE SET NULL,
+                 state TEXT NOT NULL DEFAULT 'pending',
+                 error TEXT NOT NULL DEFAULT '',
+                 created_at_ms TEXT NOT NULL
+             );
+             CREATE INDEX idx_casting_candidates_round ON casting_candidates(round_id, slot);
+             CREATE INDEX idx_casting_candidates_job ON casting_candidates(job_id);
+             CREATE TABLE voice_auditions (
+                 id TEXT PRIMARY KEY,
+                 element_id TEXT NOT NULL REFERENCES library_elements(id) ON DELETE CASCADE,
+                 provider_id TEXT NOT NULL,
+                 model_id TEXT NOT NULL,
+                 voice_id TEXT NOT NULL,
+                 line TEXT NOT NULL DEFAULT '',
+                 job_id TEXT REFERENCES generation_jobs(id) ON DELETE SET NULL,
+                 asset_id TEXT REFERENCES media_assets(id) ON DELETE SET NULL,
+                 state TEXT NOT NULL DEFAULT 'pending',
+                 error TEXT NOT NULL DEFAULT '',
+                 created_at_ms TEXT NOT NULL
+             );
+             CREATE INDEX idx_voice_auditions_element ON voice_auditions(element_id, created_at_ms);
+             CREATE INDEX idx_voice_auditions_job ON voice_auditions(job_id);
+             PRAGMA user_version = 10;",
+        )?;
+    }
+
+    if current < 11 {
+        // Whether the filmmaker picked a task's model, or the studio did.
+        tx.execute_batch(
+            "ALTER TABLE task_routes ADD COLUMN picked INTEGER NOT NULL DEFAULT 0;
+             PRAGMA user_version = 11;",
         )?;
     }
 

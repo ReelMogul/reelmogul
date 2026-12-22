@@ -16,6 +16,7 @@ use crate::error::CoreError;
 use crate::generation::LabeledRef;
 use crate::library::{CreateElementRequest, ElementKind};
 use crate::media::MediaKind;
+use crate::refpack::{PackElement, PackView, ViewRole, build_pack};
 use crate::storage::{StudioStore, next_id, unix_millis};
 
 /// Maximum screenplay text size accepted by Writer's Room (2 MiB).
@@ -85,10 +86,22 @@ pub struct Shot {
     /// lip-synced) or `split` (silent/ambient picture + cast-voice TTS).
     #[serde(default = "default_sync_strategy")]
     pub sync_strategy: String,
+    /// How the line is delivered ("quietly", "over the radio"), from the
+    /// script's parenthetical or the scene plan. Directs the speech take.
+    #[serde(default)]
+    pub delivery: String,
+    /// Who decided what this shot shows: `parser` (the screenplay parser),
+    /// `scene_plan` (the script supervisor pass) or `manual` (edited by hand).
+    #[serde(default = "default_plan_source")]
+    pub plan_source: String,
 }
 
 fn default_sync_strategy() -> String {
     "auto".to_string()
+}
+
+fn default_plan_source() -> String {
+    "parser".to_string()
 }
 
 /// Generation inputs for one shot (see `StudioStore::shot_generation_context`).
@@ -131,6 +144,10 @@ pub struct ScriptBreakdownResult {
     pub extracted_locations: Vec<String>,
     pub created_element_count: u32,
     pub reused_element_count: u32,
+    /// What the scene plan did, when the breakdown ran one
+    /// ([`StudioStore::breakdown_video`]).
+    #[serde(default)]
+    pub scene_plan: Option<crate::scene_plan::ScenePlanResult>,
 }
 
 /// Individual step inside the guided Production Flow.
@@ -246,6 +263,8 @@ pub struct ParsedShot {
     pub lens_mm: u32,
     pub duration_ms: u32,
     pub character_names: Vec<String>,
+    /// The cue's parenthetical ("whispering"), if any.
+    pub delivery: String,
 }
 
 /// Appended to every shot prompt: one continuous, clean film frame.
@@ -399,7 +418,45 @@ fn parse_scene_heading(line: &str) -> Option<(String, String, String)> {
     Some((clean.to_string(), loc, tod))
 }
 
-fn is_character_cue(line: &str) -> Option<String> {
+/// A screenplay character cue.
+struct Cue {
+    /// Who speaks, in title case ("Captain Mara").
+    name: String,
+    /// The extension that marks the line as heard but not seen: `(V.O.)`,
+    /// `(O.S.)` or `(O.C.)`.
+    off_screen: Option<&'static str>,
+}
+
+impl Cue {
+    /// The speaker as stored on the shot, off-screen extension kept.
+    fn speaker(&self) -> String {
+        match self.off_screen {
+            Some(tag) => format!("{} {tag}", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
+/// The off-screen extension among a cue's parentheticals, if any. Others
+/// (`(CONT'D)`) say nothing about who is on screen and are dropped.
+fn off_screen_extension(cue_line: &str) -> Option<&'static str> {
+    cue_line.split('(').skip(1).find_map(|part| {
+        let tag: String = part
+            .chars()
+            .take_while(|c| *c != ')')
+            .filter(|c| c.is_ascii_alphabetic())
+            .collect::<String>()
+            .to_ascii_uppercase();
+        match tag.as_str() {
+            "VO" => Some("(V.O.)"),
+            "OS" => Some("(O.S.)"),
+            "OC" => Some("(O.C.)"),
+            _ => None,
+        }
+    })
+}
+
+fn character_cue(line: &str) -> Option<Cue> {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.len() > 42 {
         return None;
@@ -413,7 +470,7 @@ fn is_character_cue(line: &str) -> Option<String> {
     {
         return None;
     }
-    // Strip trailing Fountain parentheticals like "(V.O.)", "(O.S.)", "(CONT'D)"
+    // The name is what precedes Fountain extensions like "(V.O.)", "(CONT'D)".
     let base = trimmed.split('(').next().unwrap_or(trimmed).trim();
     if base.len() < 2 {
         return None;
@@ -423,7 +480,10 @@ fn is_character_cue(line: &str) -> Option<String> {
         c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, ' ' | '-' | '\'' | '.')
     });
     if has_alpha && all_upper_cue {
-        Some(title_case_phrase(base))
+        Some(Cue {
+            name: title_case_phrase(base),
+            off_screen: off_screen_extension(trimmed),
+        })
     } else {
         None
     }
@@ -447,7 +507,8 @@ fn parse_scene_body_into_shots(
             continue;
         }
 
-        if let Some(speaker) = is_character_cue(line) {
+        if let Some(cue) = character_cue(line) {
+            let speaker = cue.name.clone();
             let cue_start = i;
             i += 1;
             // Skip optional parenthetical like "(whispering)"
@@ -464,7 +525,7 @@ fn parse_scene_body_into_shots(
             }
             let mut dialogue_parts = Vec::new();
             while i < lines.len() && !lines[i].trim().is_empty() {
-                if is_character_cue(&lines[i]).is_some() {
+                if character_cue(&lines[i]).is_some() {
                     break;
                 }
                 dialogue_parts.push(lines[i].trim().to_string());
@@ -475,6 +536,32 @@ fn parse_scene_body_into_shots(
                 char_set.insert(speaker.clone());
                 let words = dialogue.split_whitespace().count() as u32;
                 let dur = (1500 + words.saturating_mul(320)).clamp(2000, 6000);
+                if let Some(tag) = cue.off_screen {
+                    // Heard, not seen: the camera stays on the last action,
+                    // and the speaker is neither named in the frame nor
+                    // linked to the shot as visible cast.
+                    shots.push(ParsedShot {
+                        title: if tag == "(V.O.)" {
+                            format!("Voice-over — {location}")
+                        } else {
+                            format!("Off-screen line — {location}")
+                        },
+                        description: if last_action.is_empty() {
+                            format!("{location}.")
+                        } else {
+                            last_action.clone()
+                        },
+                        dialogue_speaker: cue.speaker(),
+                        dialogue_line: dialogue,
+                        framing: "Medium".to_string(),
+                        camera_movement: "Static".to_string(),
+                        lens_mm: 35,
+                        duration_ms: dur,
+                        character_names: Vec::new(),
+                        delivery: paren_note.clone(),
+                    });
+                    continue;
+                }
                 let how = if paren_note.is_empty() {
                     String::new()
                 } else {
@@ -495,6 +582,7 @@ fn parse_scene_body_into_shots(
                     lens_mm: 50,
                     duration_ms: dur,
                     character_names: vec![speaker],
+                    delivery: paren_note.clone(),
                 });
                 continue;
             }
@@ -530,6 +618,7 @@ fn parse_scene_body_into_shots(
                     lens_mm: if is_first { 24 } else { 35 },
                     duration_ms: 2000,
                     character_names: Vec::new(),
+                    delivery: String::new(),
                 });
             }
             continue;
@@ -539,7 +628,7 @@ fn parse_scene_body_into_shots(
         let mut action_parts = vec![line.to_string()];
         i += 1;
         while i < lines.len() && !lines[i].trim().is_empty() {
-            if is_character_cue(&lines[i]).is_some() {
+            if character_cue(&lines[i]).is_some() {
                 break;
             }
             action_parts.push(lines[i].trim().to_string());
@@ -570,6 +659,7 @@ fn parse_scene_body_into_shots(
             lens_mm: if is_first { 24 } else { 35 },
             duration_ms: if is_first { 2500 } else { 2000 },
             character_names: Vec::new(),
+            delivery: String::new(),
         });
     }
 
@@ -584,6 +674,7 @@ fn parse_scene_body_into_shots(
             lens_mm: 24,
             duration_ms: 2500,
             character_names: Vec::new(),
+            delivery: String::new(),
         });
     }
 
@@ -657,7 +748,7 @@ pub fn evaluate_production_guide(s: &ProjectReadinessSnapshot) -> ProductionGuid
         (
             "cast",
             "Cast & World",
-            "library",
+            "character-studio",
             s.locked_elements > 0,
             if s.locked_elements > 0 {
                 format!("{} locked in Library", s.locked_elements)
@@ -667,8 +758,8 @@ pub fn evaluate_production_guide(s: &ProjectReadinessSnapshot) -> ProductionGuid
                 "Create or lock key characters & locations".to_string()
             },
             "Cast & lock your hero characters and locations",
-            "Open Library to generate or upload reference angles for your key characters & locations, then Lock v1 so every episode stays visually consistent.",
-            "Cast & Lock in Library",
+            "Open Character Studio to give each character a face and a voice, then lock them so every shot holds to the same people. Locations are locked in the Library.",
+            "Open Character Studio",
         ),
         (
             "storyboard",
@@ -1026,8 +1117,9 @@ impl StudioStore {
                             id, scene_id, video_id, shot_number, title, description,
                             dialogue_speaker, dialogue_line, framing, camera_movement, lens_mm,
                             lighting_note, duration_ms, linked_element_ids_json,
-                            linked_collection_ids_json, is_stale, created_at_ms, updated_at_ms
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, '', ?12, ?13, '[]', 0, ?14, ?14)",
+                            linked_collection_ids_json, is_stale, created_at_ms, updated_at_ms,
+                            delivery
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, '', ?12, ?13, '[]', 0, ?14, ?14, ?15)",
                         params![
                             shot_id,
                             scene_id,
@@ -1043,6 +1135,7 @@ impl StudioStore {
                             i64::from(sh.duration_ms),
                             linked_json,
                             now_str,
+                            sh.delivery,
                         ],
                     )?;
                     global_shot_num += 1;
@@ -1070,7 +1163,29 @@ impl StudioStore {
             extracted_locations: parsed.locations,
             created_element_count,
             reused_element_count,
+            scene_plan: None,
         })
+    }
+
+    /// Breaks a script down into scenes and shots, then plans each scene:
+    /// who is on screen in every shot and how each line is delivered
+    /// ([`StudioStore::plan_scenes`]). The plan costs a text call per scene.
+    /// When it is unavailable the parser's breakdown stands, and the
+    /// result's `scene_plan` notes say why.
+    pub async fn breakdown_video(
+        &self,
+        secrets: &crate::secrets::SecretStore,
+        video_id: &str,
+        auto_create_elements: bool,
+        confirm_paid: bool,
+    ) -> Result<ScriptBreakdownResult, CoreError> {
+        let mut result = self.analyze_and_populate_video(video_id, auto_create_elements)?;
+        let plan = self.plan_scenes(secrets, video_id, confirm_paid).await?;
+        if plan.shots_changed > 0 {
+            result.detail = self.get_video_detail(video_id)?;
+        }
+        result.scene_plan = Some(plan);
+        Ok(result)
     }
 
     /// Updates a Shot's framing, timing, dialogue, description, or linked references.
@@ -1089,6 +1204,7 @@ impl StudioStore {
 
         let mut conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let before = load_shot(&tx, &req.shot_id).ok();
         let updated = tx.execute(
             "UPDATE shots
              SET title = ?2, description = ?3, dialogue_speaker = ?4, dialogue_line = ?5,
@@ -1126,7 +1242,28 @@ impl StudioStore {
                 params![req.shot_id, strategy],
             )?;
         }
-        let shot = load_shot(&tx, &req.shot_id)?;
+        // Once the filmmaker edits what the shot shows (its picture, its
+        // line, who is in it), their edit stands for it. A change of length
+        // or lens leaves the plan's word on that as it was.
+        let mut shot = load_shot(&tx, &req.shot_id)?;
+        let shows_the_same = before.is_some_and(|was| {
+            let cast = |ids: &[String]| {
+                let mut ids = ids.to_vec();
+                ids.sort();
+                ids
+            };
+            was.description == shot.description
+                && was.dialogue_speaker == shot.dialogue_speaker
+                && was.dialogue_line == shot.dialogue_line
+                && cast(&was.linked_element_ids) == cast(&shot.linked_element_ids)
+        });
+        if !shows_the_same {
+            tx.execute(
+                "UPDATE shots SET plan_source = 'manual' WHERE id = ?1",
+                params![req.shot_id],
+            )?;
+            shot.plan_source = "manual".to_string();
+        }
         // Selective staleness: editing this shot invalidates ONLY this shot's takes
         // and its parent video's master assembly — untouched shots stay fresh!
         crate::takes::mark_shot_downstream_stale(
@@ -1286,8 +1423,9 @@ impl StudioStore {
             Some(&shot.id),
         )?;
 
-        const MAX_REFS: usize = 6;
-        let mut refs: Vec<LabeledRef> = Vec::new();
+        // More than any one model takes: the engine cuts the pack to the
+        // routed model's slots, keeping a face for every character.
+        const MAX_REFS: usize = 8;
         let push_ref = |refs: &mut Vec<LabeledRef>, asset_id: &str, role: RefRole, label: &str| {
             if refs.len() < MAX_REFS && !refs.iter().any(|r| r.asset_id == asset_id) {
                 refs.push(LabeledRef {
@@ -1299,8 +1437,17 @@ impl StudioStore {
         };
         let mut cast_notes: Vec<String> = Vec::new();
 
-        // Linked Library elements (respecting pinned revisions).
+        // Linked Library elements: their images are chosen and ordered for
+        // this shot by what each shows (`refpack::build_pack`).
         let project_elements = self.list_library_elements(Some(&project_id), true, None)?;
+        let speaker = if shot.dialogue_line.trim().is_empty()
+            || crate::takes::is_off_screen_speaker(&shot.dialogue_speaker)
+        {
+            String::new()
+        } else {
+            crate::takes::clean_speaker(&shot.dialogue_speaker).to_lowercase()
+        };
+        let mut pack: Vec<PackElement> = Vec::new();
         for elem_id in &shot.linked_element_ids {
             if let Some(elem) = project_elements.iter().find(|e| &e.id == elem_id) {
                 let mut desc = format!("{} ({})", elem.name, elem.kind.as_str());
@@ -1308,17 +1455,25 @@ impl StudioStore {
                     desc.push_str(&format!(": {}", elem.prompt_notes));
                 }
                 cast_notes.push(desc);
-                let role = ref_role_for(elem.kind);
-                for ea in elem
-                    .assets
-                    .iter()
-                    .filter(|ea| ea.asset.kind == MediaKind::Image)
-                    .take(2)
-                {
-                    push_ref(&mut refs, &ea.asset_id, role, &elem.name);
-                }
+                pack.push(PackElement {
+                    name: elem.name.clone(),
+                    role: ref_role_for(elem.kind),
+                    speaks: elem.kind == ElementKind::Character
+                        && !speaker.is_empty()
+                        && elem.name.trim().to_lowercase() == speaker,
+                    views: elem
+                        .assets
+                        .iter()
+                        .filter(|ea| ea.asset.kind == MediaKind::Image)
+                        .map(|ea| PackView {
+                            asset_id: ea.asset_id.clone(),
+                            view: ViewRole::of(&ea.angle_label),
+                        })
+                        .collect(),
+                });
             }
         }
+        let mut refs: Vec<LabeledRef> = build_pack(&shot.framing, &pack, MAX_REFS);
 
         // Linked Collections.
         if !shot.linked_collection_ids.is_empty() && refs.len() < MAX_REFS {
@@ -1379,8 +1534,11 @@ impl StudioStore {
         visual.push(CLEAN_FRAME.to_string());
         let visual_prompt = visual.join(". ");
         // Stills benefit from knowing the line (expression, gesture); video
-        // takes carry dialogue only through their audio intent.
-        let prompt = if shot.dialogue_line.is_empty() {
+        // takes carry dialogue only through their audio intent. A line heard
+        // from off screen is left out, or the still draws someone saying it.
+        let prompt = if shot.dialogue_line.is_empty()
+            || crate::takes::is_off_screen_speaker(&shot.dialogue_speaker)
+        {
             visual_prompt.clone()
         } else {
             format!(
@@ -1648,6 +1806,8 @@ pub(crate) fn load_shot(conn: &Connection, shot_id: &str) -> Result<Shot, CoreEr
         created_at_ms: String,
         updated_at_ms: String,
         sync_strategy: String,
+        delivery: String,
+        plan_source: String,
     }
 
     let raw = conn
@@ -1656,7 +1816,8 @@ pub(crate) fn load_shot(conn: &Connection, shot_id: &str) -> Result<Shot, CoreEr
                     s.dialogue_speaker, s.dialogue_line, s.framing, s.camera_movement, s.lens_mm,
                     s.lighting_note, s.duration_ms, s.still_asset_id, m.blob_sha256,
                     s.linked_element_ids_json, s.linked_collection_ids_json, s.is_stale,
-                    s.stale_reason, s.created_at_ms, s.updated_at_ms, s.sync_strategy
+                    s.stale_reason, s.created_at_ms, s.updated_at_ms, s.sync_strategy,
+                    s.delivery, s.plan_source
              FROM shots s
              LEFT JOIN media_assets m ON m.id = s.still_asset_id
              WHERE s.id = ?1",
@@ -1685,6 +1846,8 @@ pub(crate) fn load_shot(conn: &Connection, shot_id: &str) -> Result<Shot, CoreEr
                     created_at_ms: r.get(19)?,
                     updated_at_ms: r.get(20)?,
                     sync_strategy: r.get(21)?,
+                    delivery: r.get(22)?,
+                    plan_source: r.get(23)?,
                 })
             },
         )
@@ -1714,6 +1877,8 @@ pub(crate) fn load_shot(conn: &Connection, shot_id: &str) -> Result<Shot, CoreEr
         created_at_ms: raw.created_at_ms,
         updated_at_ms: raw.updated_at_ms,
         sync_strategy: raw.sync_strategy,
+        delivery: raw.delivery,
+        plan_source: raw.plan_source,
     })
 }
 
@@ -1791,6 +1956,79 @@ Frost crawls across the circular steel hatch as the beacon pulses amber.
         );
     }
 
+    /// Film-loop regression: the parser dropped "(V.O.)" and "(O.S.)" from
+    /// the cue, so a narrator became an on-screen close-up, was linked to the
+    /// shot as visible cast and could be lip-synced.
+    #[test]
+    fn off_screen_lines_stay_off_screen() {
+        let parsed = parse_screenplay(SAMPLE_FOUNTAIN);
+        // The character still exists (they need a voice)...
+        assert!(parsed.characters.contains(&"Director Vance".to_string()));
+        let vo = &parsed.scenes[0].shots[2];
+        // ...but the line is marked off screen and the camera is not on them.
+        assert_eq!(vo.dialogue_speaker, "Director Vance (V.O.)");
+        assert!(vo.character_names.is_empty(), "{:?}", vo.character_names);
+        assert!(!mentions_name(&vo.title, "Director Vance"), "{}", vo.title);
+        assert!(!vo.description.contains("speaks"), "{}", vo.description);
+        assert_ne!(vo.framing, "Close-Up");
+        // The camera stays on what the last action showed.
+        assert!(vo.description.contains("radar sweep"), "{}", vo.description);
+
+        let p = parse_screenplay(
+            "INT. PIER - NIGHT\n\nJONAS (O.S.)\nMara?\n\nMARA (CONT'D)\nHere.\n\nMARA (V.O.) (CONT'D)\nI was always here.\n",
+        );
+        let speakers: Vec<&str> = p.scenes[0]
+            .shots
+            .iter()
+            .map(|s| s.dialogue_speaker.as_str())
+            .collect();
+        assert_eq!(speakers, vec!["Jonas (O.S.)", "Mara", "Mara (V.O.)"]);
+        assert_eq!(p.characters, vec!["Jonas".to_string(), "Mara".to_string()]);
+
+        // Through analysis: the narrator is not linked to the shot as visible
+        // cast, and is never lip-synced even when the shot asks for joint sync.
+        let dir = TempDir::new().expect("temp dir");
+        let store = StudioStore::open_in_dir(dir.path()).expect("store");
+        store.set_demo_providers(true);
+        let proj = store.create_project("Orbital Lighthouse").expect("project");
+        let video = store
+            .create_video(CreateVideoRequest {
+                project_id: proj.id.clone(),
+                title: "Ep 1".into(),
+                synopsis: String::new(),
+                script_text: SAMPLE_FOUNTAIN.into(),
+            })
+            .expect("video");
+        let detail = store
+            .analyze_and_populate_video(&video.id, true)
+            .expect("analyze")
+            .detail;
+        let vance = store
+            .list_library_elements(Some(&proj.id), true, None)
+            .expect("elements")
+            .into_iter()
+            .find(|e| e.name == "Director Vance")
+            .expect("Vance is in the cast");
+        let mut shot = detail
+            .shots
+            .iter()
+            .find(|s| s.dialogue_line.contains("airlock"))
+            .expect("narrated shot")
+            .clone();
+        assert!(!shot.linked_element_ids.contains(&vance.id));
+        let mut omni = crate::ai::ModelSpec::new("google", "omni", "Omni");
+        omni.capabilities = vec![
+            crate::ai::Capability::VideoImage,
+            crate::ai::Capability::VideoNativeAudio,
+            crate::ai::Capability::VideoLipSync,
+        ];
+        shot.sync_strategy = "joint".into();
+        assert!(!crate::takes::plan_shot_sync(&shot, &omni).unwrap().joint);
+        // The still is not asked to draw the unseen speaker saying the line.
+        let ctx = store.shot_generation_context(&shot.id).expect("context");
+        assert!(!ctx.prompt.contains("Action/Dialogue"), "{}", ctx.prompt);
+    }
+
     #[test]
     fn analyzes_two_episodes_and_reuses_cast_and_locations() {
         let dir = TempDir::new().expect("temp dir");
@@ -1849,7 +2087,7 @@ Frost crawls across the circular steel hatch as the beacon pulses amber.
 
         snap.has_creative_direction = true;
         let g2 = evaluate_production_guide(&snap);
-        assert_eq!(g2.next_step_room, "library");
+        assert_eq!(g2.next_step_room, "character-studio");
 
         snap.locked_elements = 2;
         let g3 = evaluate_production_guide(&snap);

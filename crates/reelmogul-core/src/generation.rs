@@ -115,7 +115,10 @@ impl Modality {
         match task {
             ProductionTask::Screenplay
             | ProductionTask::DirectorNotes
-            | ProductionTask::ContinuityReview => Self::Text,
+            | ProductionTask::ContinuityReview
+            | ProductionTask::Decide
+            | ProductionTask::Breakdown
+            | ProductionTask::Transcribe => Self::Text,
             ProductionTask::DesignReference | ProductionTask::StoryboardStill => Self::Image,
             ProductionTask::ShotTake => Self::Video,
             ProductionTask::Dialogue => Self::Speech,
@@ -210,8 +213,11 @@ pub struct TaskRoute {
     pub model_id: String,
     pub model_name: String,
     pub fit: Option<TaskFit>,
-    /// Qualifying connected models the user may switch to.
+    /// Every connected model that qualifies, the studio's default first.
     pub alternatives: Vec<RouteOption>,
+    /// The filmmaker picked this model. When false the studio chose it, as
+    /// its default at the time.
+    pub picked: bool,
     pub updated_at_ms: String,
 }
 
@@ -521,6 +527,11 @@ struct StoredJobParams {
     /// Replay-cache key when the generation cache is enabled.
     #[serde(default)]
     cache_key: Option<String>,
+    /// The voice asked for on each spoken line of a speech job (`None` on a
+    /// line means the model's default voice). Absent on jobs recorded
+    /// before voices were kept.
+    #[serde(default)]
+    speech_voices: Option<Vec<Option<String>>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -545,39 +556,11 @@ fn http_client() -> Result<reqwest::Client, CoreError> {
     Ok(CLIENT.get_or_init(|| c).clone())
 }
 
-/// Provider preference per task when several connected models qualify.
-/// Reflects product defaults (e.g. Google Omni for video takes).
-fn provider_rank(task: ProductionTask, provider_id: &str) -> usize {
-    let order: &[&str] = match task {
-        ProductionTask::Screenplay
-        | ProductionTask::DirectorNotes
-        | ProductionTask::ContinuityReview => &[
-            "anthropic",
-            "google",
-            "openai",
-            "venice",
-            "ollama",
-            "openai_compat",
-        ],
-        ProductionTask::DesignReference | ProductionTask::StoryboardStill => {
-            &["google", "openai", "venice", "ollama", "openai_compat"]
-        }
-        ProductionTask::ShotTake => &["google", "venice"],
-        ProductionTask::Dialogue => &["google", "venice", "ollama", "openai"],
-        ProductionTask::Score => &["google", "venice"],
-        ProductionTask::Sound => &["venice"],
-    };
-    order
-        .iter()
-        .position(|p| *p == provider_id)
-        .unwrap_or(if provider_id == "demo" { 1000 } else { 100 })
-}
-
 fn kind_of(provider_id: &str) -> ProviderKind {
     crate::ai::providers::provider_info(provider_id).map_or(ProviderKind::ApiKey, |i| i.kind)
 }
 
-fn provider_name(provider_id: &str) -> String {
+pub(crate) fn provider_name(provider_id: &str) -> String {
     crate::ai::providers::provider_info(provider_id)
         .map_or_else(|| provider_id.to_string(), |i| i.display_name)
 }
@@ -590,6 +573,56 @@ pub fn account_problem_words(kind: ProviderFailureKind) -> &'static str {
         ProviderFailureKind::Verification => "needs organization verification",
         _ => "can't be used right now",
     }
+}
+
+/// The error a job that did not finish stands for. Its message was written
+/// as an error already ("provider error: ..."), so it is not announced twice.
+pub fn job_failure(message: Option<&str>, otherwise: &str) -> CoreError {
+    let said = message.map(str::trim).filter(|m| !m.is_empty());
+    let said = said.unwrap_or(otherwise);
+    CoreError::Provider(
+        said.strip_prefix("provider error: ")
+            .unwrap_or(said)
+            .to_string(),
+    )
+}
+
+/// The note on a take's job when it was shot a second time without the
+/// cast's reference pictures (see [`from_the_still_alone`]).
+pub(crate) const SHOT_FROM_THE_STILL_ALONE: &str = "The video model refused the cast's \
+    reference pictures, so this take was shot from the storyboard frame alone. Check the faces.";
+
+/// What to shoot again when a take was refused for what it showed.
+///
+/// A video model's moderation refuses some reference pictures (a lifelike
+/// face it takes for a real person's) that it accepts inside an opening
+/// frame. The refusal can come when the request is queued or, as on Venice,
+/// on the first poll after it was accepted. The storyboard still already
+/// has the cast in it, so the take is shot from the still alone, once, and
+/// its job says so. `None` when there is nothing to drop or no still.
+fn from_the_still_alone(failed: &GenerationJob, extras: &JobExtras) -> Option<JobExtras> {
+    let refused = failed.status == JobStatus::Failed
+        && failed.failure_kind == Some(ProviderFailureKind::Safety);
+    let had_faces = extras
+        .references
+        .iter()
+        .any(|r| r.role == RefRole::Character);
+    if !(refused
+        && failed.modality == Modality::Video
+        && extras.start_frame_asset_id.is_some()
+        && had_faces)
+    {
+        return None;
+    }
+    let said = SHOT_FROM_THE_STILL_ALONE;
+    Some(JobExtras {
+        references: Vec::new(),
+        note: Some(match extras.note.as_deref().filter(|n| !n.is_empty()) {
+            Some(n) => format!("{n} {said}"),
+            None => said.to_string(),
+        }),
+        ..extras.clone()
+    })
 }
 
 fn fallback_note(from: &str, kind: ProviderFailureKind, to: &ModelSpec) -> String {
@@ -734,7 +767,7 @@ impl StudioStore {
         Ok(())
     }
 
-    fn demo_enabled(&self) -> bool {
+    pub(crate) fn demo_enabled(&self) -> bool {
         self.demo_providers
             .load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -933,7 +966,7 @@ impl StudioStore {
     }
 
     /// Models usable for routing from one provider.
-    fn provider_models(&self, provider_id: &str) -> Result<Vec<ModelSpec>, CoreError> {
+    pub(crate) fn provider_models(&self, provider_id: &str) -> Result<Vec<ModelSpec>, CoreError> {
         let cached = self.cached_models(provider_id)?;
         if kind_of(provider_id) == ProviderKind::Builtin {
             return Ok(ai::catalog_for(provider_id));
@@ -945,6 +978,26 @@ impl StudioStore {
         }
         // Unverified key: optimistic catalog until the first check refines it.
         Ok(ai::catalog_for(provider_id))
+    }
+
+    /// The voice asked for on each line of a speech job: `Some(None)` per
+    /// line when the model's default voice spoke. `None` when the job did
+    /// not record its voices (it predates that) or is not a speech job.
+    pub(crate) fn job_speech_voices(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<Vec<Option<String>>>, CoreError> {
+        let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let params_json: Option<String> = conn
+            .query_row(
+                "SELECT params_json FROM generation_jobs WHERE id = ?1",
+                params![job_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(params_json
+            .and_then(|p| serde_json::from_str::<StoredJobParams>(&p).ok())
+            .and_then(|p| p.speech_voices))
     }
 
     /// All models from connected providers.
@@ -1180,7 +1233,7 @@ impl StudioStore {
     // Task routing
     // ------------------------------------------------------------------
 
-    fn stored_route(
+    pub(crate) fn stored_route(
         &self,
         task: ProductionTask,
     ) -> Result<Option<(String, String, String)>, CoreError> {
@@ -1194,51 +1247,55 @@ impl StudioStore {
             .optional()?)
     }
 
+    /// Whether the filmmaker picked the stored route for `task`.
+    fn route_is_picked(&self, task: ProductionTask) -> Result<bool, CoreError> {
+        let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        Ok(conn
+            .query_row(
+                "SELECT picked FROM task_routes WHERE task = ?1",
+                params![task.as_str()],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some_and(|p| p != 0))
+    }
+
+    /// Stores a route. `picked` says the filmmaker chose it.
     fn write_route(
         &self,
         task: ProductionTask,
         provider_id: &str,
         model_id: &str,
+        picked: bool,
     ) -> Result<(), CoreError> {
         let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
         conn.execute(
-            "INSERT INTO task_routes (task, provider_id, model_id, updated_at_ms)
-             VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO task_routes (task, provider_id, model_id, updated_at_ms, picked)
+             VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(task) DO UPDATE SET provider_id = excluded.provider_id,
-                 model_id = excluded.model_id, updated_at_ms = excluded.updated_at_ms",
+                 model_id = excluded.model_id, updated_at_ms = excluded.updated_at_ms,
+                 picked = excluded.picked",
             params![
                 task.as_str(),
                 provider_id,
                 model_id,
-                unix_millis().to_string()
+                unix_millis().to_string(),
+                i64::from(picked)
             ],
         )?;
         Ok(())
     }
 
-    /// Qualifying connected models for a task, best first (provider
-    /// preference, then fit score, then catalog order).
+    /// Qualifying connected models for a task, the studio's default first
+    /// ([`ai::ranked_for`]: capabilities, the vendor's own marks, price).
     fn ranked_options(task: ProductionTask, connected: &[ModelSpec]) -> Vec<(ModelSpec, TaskFit)> {
-        let mut opts: Vec<(usize, usize, ModelSpec, TaskFit)> = connected
-            .iter()
-            .enumerate()
-            .filter_map(|(i, m)| {
-                let fit = ai::evaluate_fit(m, task);
-                fit.qualifies
-                    .then(|| (provider_rank(task, &m.provider_id), i, m.clone(), fit))
-            })
-            .collect();
-        opts.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then(b.3.score.cmp(&a.3.score))
-                .then(a.1.cmp(&b.1))
-        });
-        opts.into_iter().map(|(_, _, m, f)| (m, f)).collect()
+        ai::ranked_for(connected, task)
     }
 
     /// Routes every task whose route is missing, disconnected or no longer
-    /// qualifying to the best connected model. User choices that still
-    /// qualify are kept.
+    /// qualifying to the studio's default among the connected models. A
+    /// route that still qualifies is kept, the filmmaker's pick or not:
+    /// swapping a model under a film in progress would change its look.
     pub fn fill_routes(&self, secrets: &SecretStore) -> Result<(), CoreError> {
         let connected = self.connected_models(secrets)?;
         for task in ProductionTask::ALL {
@@ -1257,7 +1314,7 @@ impl StudioStore {
             if let Some((best, _)) = ranked.first()
                 && (!still_good || best.provider_id != "demo")
             {
-                self.write_route(task, &best.provider_id, &best.model_id)?;
+                self.write_route(task, &best.provider_id, &best.model_id, false)?;
             }
         }
         Ok(())
@@ -1282,6 +1339,10 @@ impl StudioStore {
             // connected, else what a job would actually use right now.
             let stored = self.stored_route(task)?;
             let (provider_id, model_id, updated) = stored.unwrap_or_default();
+            let stored_is_live = connected
+                .iter()
+                .any(|s| s.provider_id == provider_id && s.model_id == model_id);
+            let picked = stored_is_live && self.route_is_picked(task)?;
             let spec = connected
                 .iter()
                 .find(|s| s.provider_id == provider_id && s.model_id == model_id)
@@ -1311,6 +1372,7 @@ impl StudioStore {
                     String::new()
                 },
                 alternatives,
+                picked,
                 updated_at_ms: updated,
             });
         }
@@ -1348,7 +1410,7 @@ impl StudioStore {
                     .join(", ")
             )));
         }
-        self.write_route(task, provider_id, &spec.model_id)?;
+        self.write_route(task, provider_id, &spec.model_id, true)?;
         self.list_task_routes(secrets)?
             .into_iter()
             .find(|r| r.task == task)
@@ -1646,7 +1708,15 @@ impl StudioStore {
             .as_deref()
             .is_some_and(|p| !p.trim().is_empty());
         if task.look_defining() || pinned || req.target_kind == "onboarding_probe" {
-            return self.run_job_once(secrets, req, extras, &[], None).await;
+            let result = self
+                .run_job_once(secrets, req.clone(), extras.clone(), &[], None)
+                .await?;
+            let Some(plain) = from_the_still_alone(&result.job, &extras) else {
+                return Ok(result);
+            };
+            let mut req = req;
+            req.reference_asset_ids.clear();
+            return self.run_job_once(secrets, req, plain, &[], None).await;
         }
         // Skip providers already known to be unusable, when another can do it.
         let mut exclude = self.alerted_providers()?;
@@ -1784,6 +1854,13 @@ impl StudioStore {
             audio_role: extras.audio_role.clone(),
             system: extras.system.clone(),
             json_schema: extras.json_schema.clone(),
+            speech_voices: (!extras.speech_lines.is_empty()).then(|| {
+                extras
+                    .speech_lines
+                    .iter()
+                    .map(|l| l.voice_id.clone().filter(|v| !v.trim().is_empty()))
+                    .collect()
+            }),
             labeled_refs: extras
                 .references
                 .iter()
@@ -1833,6 +1910,65 @@ impl StudioStore {
                 self.fail_job(&job_id, &err, ctx.api_key.as_deref(), maybe_charged)
             }
         }
+    }
+
+    /// Opens a job for work that does not go through [`Self::run_job_with`]
+    /// because what it sends is not a prompt (a transcript is made from the
+    /// film's audio). The budget check, the confirmation rule and the ledger
+    /// are the same as for any job. Returns the job id; close it with
+    /// [`Self::finish_ledgered_job`].
+    pub(crate) fn begin_ledgered_job(
+        &self,
+        req: &SubmitJobRequest,
+        task: ProductionTask,
+        spec: &ModelSpec,
+        estimated_cents: u32,
+    ) -> Result<String, CoreError> {
+        self.insert_running_job(
+            req,
+            task,
+            spec,
+            &req.prompt,
+            &StoredJobParams::default(),
+            estimated_cents,
+        )
+    }
+
+    /// Closes a job opened with [`Self::begin_ledgered_job`]: `Ok` carries
+    /// its text, what it cost in cents and whether that cost is a guess.
+    pub(crate) fn finish_ledgered_job(
+        &self,
+        job_id: &str,
+        outcome: Result<(&str, u32, bool), &CoreError>,
+        secret: Option<&str>,
+    ) -> Result<GenerationJob, CoreError> {
+        match outcome {
+            Ok((text, cents, cost_unknown)) => {
+                let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+                conn.execute(
+                    "UPDATE generation_jobs
+                     SET status = 'completed', actual_cost_cents = ?2, output_text = ?3,
+                         error_message = NULL, completed_at_ms = ?4, progress = 1.0,
+                         cost_unknown = ?5
+                     WHERE id = ?1 AND status = 'running'",
+                    params![
+                        job_id,
+                        i64::from(cents),
+                        text,
+                        unix_millis().to_string(),
+                        cost_unknown
+                    ],
+                )?;
+            }
+            Err(err) => {
+                let maybe_charged = matches!(
+                    ai::failure_kind_of(&err.to_string()),
+                    Some(ProviderFailureKind::Network | ProviderFailureKind::Upstream)
+                );
+                self.fail_job(job_id, err, secret, maybe_charged)?;
+            }
+        }
+        self.get_job(job_id)
     }
 
     fn insert_running_job(
@@ -1893,7 +2029,8 @@ impl StudioStore {
         Ok(id)
     }
 
-    /// Loads image bytes for references from CAS.
+    /// Loads image bytes for references from CAS, in a size a request can
+    /// carry (see [`crate::media::fit_image_for_request`]).
     fn load_image(
         &self,
         asset_id: &str,
@@ -1916,12 +2053,40 @@ impl StudioStore {
             return Ok(None);
         }
         let bytes = fs::read(self.cas.blob_path(&sha)?)?;
+        let (bytes, mime) = match crate::media::fit_image_for_request(&bytes) {
+            Ok(Some(small)) => (small, "image/jpeg".to_string()),
+            // It fits, or it could not be shrunk: it goes as it is.
+            Ok(None) | Err(_) => (bytes, mime),
+        };
         Ok(Some(ImageInput {
             mime_type: mime,
             bytes: Arc::new(bytes),
             role,
             label: label.to_string(),
         }))
+    }
+
+    /// A take's opening frame, in the shot's shape: image-to-video models
+    /// follow the frame's. Cropping writes a PNG, which can be over the size
+    /// a request carries even when what it was cut from was not, so the
+    /// crop is fitted again.
+    fn opening_frame(&self, asset_id: &str, aspect: &str) -> Result<Option<ImageInput>, CoreError> {
+        let Some(mut img) = self.load_image(asset_id, RefRole::Object, "opening frame")? else {
+            return Ok(None);
+        };
+        if let Ok(Some(png)) = media::crop_image_to_aspect(&img.bytes, aspect) {
+            match media::fit_image_for_request(&png) {
+                Ok(Some(jpeg)) => {
+                    img.bytes = Arc::new(jpeg);
+                    img.mime_type = "image/jpeg".to_string();
+                }
+                _ => {
+                    img.bytes = Arc::new(png);
+                    img.mime_type = "image/png".to_string();
+                }
+            }
+        }
+        Ok(Some(img))
     }
 
     fn build_operation(
@@ -1947,15 +2112,25 @@ impl StudioStore {
             0 => 6,
             n => n as usize,
         };
-        let mut references = Vec::new();
+        // Only images can be sent, and the start frame goes in its own slot.
+        // When what is left does not fit, the cut is by what each image is
+        // for, never by where the list happens to end.
+        let mut usable: Vec<(LabeledRef, ImageInput)> = Vec::new();
         for r in refs_meta
             .iter()
             .filter(|r| Some(&r.asset_id) != extras.start_frame_asset_id.as_ref())
         {
-            if references.len() >= max_refs {
-                break;
-            }
             if let Some(img) = self.load_image(&r.asset_id, r.role, &r.label)? {
+                usable.push((r.clone(), img));
+            }
+        }
+        let labels: Vec<LabeledRef> = usable.iter().map(|(r, _)| r.clone()).collect();
+        let kept = crate::refpack::fit_to_slots(&labels, max_refs);
+        let mut kept = kept.iter().peekable();
+        let mut references = Vec::with_capacity(max_refs.min(usable.len()));
+        for (r, img) in usable {
+            if kept.peek().is_some_and(|k| **k == r) {
+                kept.next();
                 references.push(img);
             }
         }
@@ -1982,18 +2157,7 @@ impl StudioStore {
             Modality::Video => {
                 let start_frame = match &extras.start_frame_asset_id {
                     Some(id) if spec.has(Capability::VideoImage) => {
-                        self.load_image(id, RefRole::Object, "opening frame")?
-                            .map(|mut img| {
-                                // Image-to-video models follow the opening
-                                // frame's shape; give them the shot's.
-                                if let Ok(Some(png)) =
-                                    media::crop_image_to_aspect(&img.bytes, &aspect)
-                                {
-                                    img.bytes = Arc::new(png);
-                                    img.mime_type = "image/png".to_string();
-                                }
-                                img
-                            })
+                        self.opening_frame(id, &aspect)?
                     }
                     _ => None,
                 };
@@ -2057,6 +2221,18 @@ impl StudioStore {
             Submission::Done(m) => Executed::Media(m),
             Submission::Pending(r) => Executed::Remote(r),
         })
+    }
+
+    /// The labeled references a job was submitted with, in order.
+    fn job_references(&self, job_id: &str) -> Result<Vec<String>, CoreError> {
+        let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let raw: String = conn.query_row(
+            "SELECT params_json FROM generation_jobs WHERE id = ?1",
+            params![job_id],
+            |r| r.get(0),
+        )?;
+        let p: StoredJobParams = serde_json::from_str(&raw).unwrap_or_default();
+        Ok(p.labeled_refs.into_iter().map(|r| r.asset_id).collect())
     }
 
     fn store_remote(&self, job_id: &str, remote: &RemoteJob) -> Result<(), CoreError> {
@@ -2493,6 +2669,22 @@ impl StudioStore {
             ("assembly_sfx", Some(video_id), Some(a)) => {
                 self.attach_assembly_track(video_id, "sfx", &a.id)?;
             }
+            ("casting_candidate", Some(candidate_id), Some(a)) => {
+                self.land_candidate(candidate_id, &job.id, &a.id)?;
+            }
+            ("voice_audition", Some(audition_id), Some(a)) => {
+                self.land_audition(audition_id, &job.id, &a.id)?;
+            }
+            (kind, Some(element_id), Some(a)) if kind.starts_with("identity_view.") => {
+                if let Some(view) = kind
+                    .strip_prefix("identity_view.")
+                    .and_then(crate::refpack::ViewRole::parse)
+                {
+                    // The face it was made from is the job's one reference.
+                    let made_from = self.job_references(&job.id)?.into_iter().next();
+                    self.land_identity_view(element_id, view, &a.id, made_from.as_deref())?;
+                }
+            }
             ("onboarding_probe", _, _) => {
                 self.record_probe(
                     job,
@@ -2571,7 +2763,28 @@ impl StudioStore {
                     .await?
                     .1);
             }
+            // One step of something larger: its answer is only used by
+            // the step that asked, so it is run again from there.
+            "scene_plan" | "character_brief" | "voice_pick" | "review_transcript" => {
+                let whence = match job.target_kind.as_str() {
+                    "scene_plan" => "Analyze the script again in the Writer's Room.",
+                    "review_transcript" => "Run the review again.",
+                    "character_brief" => "Draft the brief again in Character Studio.",
+                    _ => "Let the studio cast again in Character Studio.",
+                };
+                return Err(CoreError::InvalidInput(format!(
+                    "This job was one step of a larger one and cannot be retried on its \
+                     own. {whence}"
+                )));
+            }
             _ => {}
+        }
+        if let Some(job) = self.retry_casting_job(secrets, &job, confirm_paid).await? {
+            let output_asset = match job.output_asset_id.as_deref() {
+                Some(id) => self.media_asset(id)?,
+                None => None,
+            };
+            return Ok(GenerationJobResult { job, output_asset });
         }
         let params_json: String = {
             let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
@@ -2854,6 +3067,7 @@ pub const fn need_words(need: StudioNeed) -> &'static str {
         StudioNeed::Voices => "voices",
         StudioNeed::Music => "music",
         StudioNeed::Sound => "sound effects",
+        StudioNeed::Judging => "judging",
     }
 }
 
@@ -3239,6 +3453,241 @@ pub(crate) mod tests {
         store
     }
 
+    /// Every picture sent to a service goes through `load_image`, so this is
+    /// where a nine-megabyte reference becomes something a request can carry.
+    #[test]
+    fn a_huge_reference_goes_out_as_a_small_jpeg() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = open_store(&dir.path().join("studio"));
+        let big = dir.path().join("mara.png");
+        crate::media::tests::huge_png(&big);
+        let asset = store
+            .import_media_file(&big, None, "test", "{}")
+            .expect("import");
+        let sent = store
+            .load_image(&asset.id, RefRole::Character, "Mara")
+            .expect("load")
+            .expect("an image");
+        assert_eq!(sent.mime_type, "image/jpeg");
+        assert!(
+            sent.bytes.len() <= crate::media::WIRE_IMAGE_MAX_BYTES,
+            "{} bytes",
+            sent.bytes.len()
+        );
+        assert_eq!(sent.label, "Mara");
+
+        // Review of phase 1: an opening frame cropped to the shot's shape
+        // was written out again as a PNG, back over the limit.
+        let frame = store
+            .opening_frame(&asset.id, "1:1")
+            .expect("load")
+            .expect("an image");
+        assert!(
+            frame.bytes.len() <= crate::media::WIRE_IMAGE_MAX_BYTES,
+            "{} bytes as {}",
+            frame.bytes.len(),
+            frame.mime_type
+        );
+
+        // A picture that fits goes out exactly as it is stored.
+        let fine = dir.path().join("fine.png");
+        crate::media::generate_demo_image(&fine, "#336699", 640, 360).expect("demo image");
+        let asset = store
+            .import_media_file(&fine, None, "test", "{}")
+            .expect("import");
+        let sent = store
+            .load_image(&asset.id, RefRole::Location, "Office")
+            .expect("load")
+            .expect("an image");
+        assert_eq!(sent.mime_type, "image/png");
+        assert_eq!(sent.bytes.as_slice(), std::fs::read(&fine).expect("read"));
+    }
+
+    #[test]
+    fn a_failed_job_is_reported_once() {
+        let refused = "provider error: [safety] HTTP 422: Your input was blocked.";
+        assert_eq!(job_failure(Some(refused), "no take").to_string(), refused);
+        assert_eq!(
+            job_failure(Some("  "), "no take").to_string(),
+            "provider error: no take"
+        );
+        assert_eq!(
+            job_failure(None, "no take").to_string(),
+            "provider error: no take"
+        );
+    }
+
+    /// Live baseline 2026-12-22, shots 7 to 11: with an old man's face among
+    /// the references, the video model's moderation refused every take. The
+    /// queue accepted each request and the refusal came back on the first
+    /// poll (HTTP 422, "blocked by content moderation"), so each shot was
+    /// left a held still. Such a take is shot once more from the storyboard
+    /// still alone, which already has the cast in it, and its job says so.
+    #[tokio::test]
+    async fn a_take_refused_with_its_references_is_shot_from_the_still_alone() {
+        let dir = TempDir::new().expect("tmp");
+        let store = open_store(&dir.path().join("studio"));
+        let secrets = SecretStore::isolated_file(dir.path().join("secrets.env"));
+        let mp4 = media_bytes(dir.path(), "t.mp4", |p| {
+            media::generate_demo_video(p, "#10b981", 2.0, 440)
+        });
+        let listing = |models: Value| {
+            MockRoute::json("GET", "/api/v1/models", 200, json!({ "data": models })).times(1)
+        };
+        let shape = |id: &str, kind: &str| {
+            json!({"id": id, "type": "video", "model_spec": {"name": "Seedance 2.0",
+                "constraints": {"model_type": kind, "aspect_ratios": ["16:9"],
+                    "resolutions": ["720p"], "durations": ["4s", "5s"],
+                    "audio": true, "audio_configurable": true}, "traits": []}})
+        };
+        let refusal = json!({"error": "Your input was blocked by content moderation."});
+        let venice = |refusals: usize| {
+            let mp4 = mp4.clone();
+            let refusal = refusal.clone();
+            async move {
+                MockProvider::start(vec![
+                    MockRoute::json(
+                        "GET",
+                        "/api/v1/api_keys/rate_limits",
+                        200,
+                        json!({"data": {"accessPermitted": true}}),
+                    ),
+                    listing(json!([{"id": "qwen-3-8-27b", "type": "text",
+                        "model_spec": {"name": "Qwen 3.8",
+                            "capabilities": {"supportsResponseSchema": true}}}])),
+                    listing(json!([])),
+                    listing(json!([])),
+                    listing(json!([
+                        shape("seedance-2-0-text-to-video-basic", "text-to-video"),
+                        shape("seedance-2-0-image-to-video-basic", "image-to-video"),
+                        shape("seedance-2-0-reference-to-video-basic", "image-to-video"),
+                    ])),
+                    listing(json!([])),
+                    listing(json!([])),
+                    listing(json!([])),
+                    MockRoute::json("POST", "/api/v1/video/quote", 200, json!({"quote": 0.4})),
+                    MockRoute::json("POST", "/api/v1/video/queue", 200, json!({"queue_id": "q"})),
+                    MockRoute::json("POST", "/api/v1/video/retrieve", 422, refusal).times(refusals),
+                    MockRoute::bytes("POST", "/api/v1/video/retrieve", "video/mp4", mp4),
+                ])
+                .await
+            }
+        };
+        let mock = venice(1).await;
+        store
+            .set_base_url_override("venice", &format!("{}/api/v1", mock.base_url))
+            .unwrap();
+        store
+            .connect_key(&secrets, "venice-test-key", Some("venice"))
+            .await
+            .expect("venice connects");
+        let picture = |name: &str, color: &str| {
+            let p = dir.path().join(name);
+            media::generate_demo_image(&p, color, 640, 360).expect("demo image");
+            store
+                .import_media_file(&p, None, "test", "{}")
+                .expect("import")
+        };
+        let still = picture("still.png", "#334455");
+        let face = picture("jonas.png", "#aa8866");
+        let take = || {
+            let mut req = SubmitJobRequest::new(
+                ProductionTask::ShotTake,
+                "Jonas stares at the letters.".to_string(),
+            );
+            req.confirm_paid = true;
+            req.duration_secs = Some(5.0);
+            let extras = JobExtras {
+                start_frame_asset_id: Some(still.id.clone()),
+                references: vec![LabeledRef {
+                    asset_id: face.id.clone(),
+                    role: RefRole::Character,
+                    label: "Jonas".into(),
+                }],
+                ..JobExtras::default()
+            };
+            (req, extras)
+        };
+
+        let (req, extras) = take();
+        let done = store.run_job_with(&secrets, req, extras).await.unwrap();
+        assert_eq!(done.job.status, JobStatus::Completed, "{:?}", done.job);
+        let note = done
+            .job
+            .note
+            .as_deref()
+            .expect("the job says what happened");
+        assert!(
+            note.contains("refused the cast's reference pictures"),
+            "{note}"
+        );
+        assert!(done.output_asset.is_some());
+        let sent = mock.requests_to("/api/v1/video/queue");
+        assert_eq!(sent.len(), 2);
+        let (first, second) = (sent[0].json(), sent[1].json());
+        assert_eq!(first["model"], "seedance-2-0-reference-to-video-basic");
+        assert_eq!(first["reference_image_urls"].as_array().unwrap().len(), 2);
+        assert_eq!(second["model"], "seedance-2-0-image-to-video-basic");
+        assert!(second["image_url"].as_str().is_some());
+        assert!(second.get("reference_image_urls").is_none());
+        assert!(
+            !second["prompt"].as_str().unwrap().contains("Image 1"),
+            "no legend without references"
+        );
+
+        // A still refused too is not asked a third time: the refusal stands.
+        let mock = venice(5).await;
+        store
+            .set_base_url_override("venice", &format!("{}/api/v1", mock.base_url))
+            .unwrap();
+        let (mut req, extras) = take();
+        req.prompt = "Jonas looks up from the letters.".into();
+        let refused = store.run_job_with(&secrets, req, extras).await.unwrap();
+        assert_eq!(refused.job.status, JobStatus::Failed);
+        assert_eq!(refused.job.failure_kind, Some(ProviderFailureKind::Safety));
+        assert_eq!(mock.requests_to("/api/v1/video/queue").len(), 2);
+
+        // A take with no cast references has nothing to drop: one request.
+        let mock = venice(5).await;
+        store
+            .set_base_url_override("venice", &format!("{}/api/v1", mock.base_url))
+            .unwrap();
+        let (mut req, mut extras) = take();
+        req.prompt = "The beam sweeps the empty desk.".into();
+        extras.references.clear();
+        let refused = store.run_job_with(&secrets, req, extras).await.unwrap();
+        assert_eq!(refused.job.status, JobStatus::Failed);
+        assert_eq!(mock.requests_to("/api/v1/video/queue").len(), 1);
+    }
+
+    /// With no pick from the filmmaker, a vendor's models are tried
+    /// cheapest first for every kind of work, whatever they are called.
+    #[test]
+    fn the_default_among_one_vendors_models_is_the_cheapest() {
+        for provider in ["anthropic", "openai", "google"] {
+            let catalog = ai::catalog_for(provider);
+            for task in ProductionTask::ALL {
+                let ranked = StudioStore::ranked_options(task, &catalog);
+                // Among models that declare as much and that nobody is
+                // retiring, no dearer one comes before a cheaper one.
+                let same = |a: &(ModelSpec, TaskFit), b: &(ModelSpec, TaskFit)| {
+                    a.1.score == b.1.score
+                        && a.1.vendor_default == b.1.vendor_default
+                        && a.0.lifecycle == b.0.lifecycle
+                };
+                for pair in ranked.windows(2).filter(|p| same(&p[0], &p[1])) {
+                    let price = |f: &TaskFit| f.typical_usd.unwrap_or(f64::INFINITY);
+                    assert!(
+                        price(&pair[0].1) <= price(&pair[1].1),
+                        "{provider} {task:?}: {} before {}",
+                        pair[0].0.model_id,
+                        pair[1].0.model_id
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn budget_guard_enforces_free_confirm_and_cap() {
         let budget = BudgetSummary {
@@ -3312,7 +3761,10 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(a.provider_id, "anthropic");
-        assert_eq!(a.newly_covered, vec![StudioNeed::Writing]);
+        assert_eq!(
+            a.newly_covered,
+            vec![StudioNeed::Writing, StudioNeed::Judging]
+        );
         assert_eq!(
             anthropic.requests_to("/v1/models")[0].header("x-api-key"),
             Some("sk-ant-api03-test-key")
@@ -3329,7 +3781,7 @@ pub(crate) mod tests {
             "already covered"
         );
 
-        // Routing follows capability + product preference.
+        // Routing follows what the models declare, never who sells them.
         let ov = store.get_provider_overview(&secrets).unwrap();
         let route = |t| ov.routes.iter().find(|r| r.task == t).unwrap().clone();
         assert_eq!(
@@ -3371,6 +3823,23 @@ pub(crate) mod tests {
                 )
                 .is_err()
         );
+        // Every route so far is the studio's choice. A pick is the
+        // filmmaker's, even of the model the studio had chosen: it is
+        // marked as theirs, and filling routes leaves it alone.
+        assert!(ov.routes.iter().all(|r| !r.picked));
+        let picked = store
+            .update_task_route(
+                &secrets,
+                ProductionTask::Screenplay,
+                "anthropic",
+                "claude-opus-5-5",
+            )
+            .unwrap();
+        assert!(picked.picked);
+        store.fill_routes(&secrets).unwrap();
+        let after = store.list_task_routes(&secrets).unwrap();
+        let picked: Vec<_> = after.iter().filter(|r| r.picked).map(|r| r.task).collect();
+        assert_eq!(picked, [ProductionTask::Screenplay]);
 
         // Screen test: real logline, then a frame painted from it.
         let st = store
@@ -3850,6 +4319,17 @@ pub(crate) mod tests {
                 .expect("dialogue shot")
                 .clone();
 
+            // Joint sync is opt-in per shot.
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE shots SET sync_strategy = 'joint' WHERE id = ?1",
+                    rusqlite::params![shot.id],
+                )
+                .unwrap();
+
             // Cast MARA with a voice so the video model is directed to it.
             let elements = store
                 .list_library_elements(Some(&proj.id), true, None)
@@ -4132,7 +4612,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn sync_plan_follows_model_capability_and_screen_presence() {
+    fn sync_plan_keeps_the_cast_voice_unless_the_shot_asks_for_joint() {
         use crate::takes::plan_shot_sync;
         let mut omni = ModelSpec::new("google", "omni", "Omni");
         omni.capabilities = vec![
@@ -4165,18 +4645,22 @@ pub(crate) mod tests {
             created_at_ms: String::new(),
             updated_at_ms: String::new(),
             sync_strategy: "auto".into(),
+            delivery: String::new(),
+            plan_source: "parser".into(),
         };
-        assert!(plan_shot_sync(&shot, &omni).unwrap().joint);
+        // Auto never lets the video model pick the voice, even when it could.
+        assert!(!plan_shot_sync(&shot, &omni).unwrap().joint);
         assert!(!plan_shot_sync(&shot, &silent).unwrap().joint);
-        shot.dialogue_speaker = "MARA (V.O.)".into();
-        assert!(
-            !plan_shot_sync(&shot, &omni).unwrap().joint,
-            "voice-over is never lip-synced"
-        );
-        shot.dialogue_speaker = "MARA".into();
         shot.sync_strategy = "split".into();
         assert!(!plan_shot_sync(&shot, &omni).unwrap().joint);
         shot.sync_strategy = "joint".into();
+        assert!(plan_shot_sync(&shot, &omni).unwrap().joint);
+        shot.dialogue_line = String::new();
+        assert!(
+            !plan_shot_sync(&shot, &omni).unwrap().joint,
+            "nothing to speak"
+        );
+        shot.dialogue_line = "We're late.".into();
         assert!(
             plan_shot_sync(&shot, &silent).is_err(),
             "can't force joint on a silent model"

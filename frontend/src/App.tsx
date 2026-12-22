@@ -19,6 +19,7 @@ import { SetupScreen } from "./components/setup/SetupScreen";
 import { setMediaBaseUrl } from "./lib/mediaUrl";
 import { useActiveRenders } from "./lib/useActiveRenders";
 import type { RoomId } from "./lib/rooms";
+import { CharacterStudioRoom } from "./rooms/CharacterStudioRoom";
 import { CreativeDirectionRoom } from "./rooms/CreativeDirectionRoom";
 import { DirectorsRoom } from "./rooms/DirectorsRoom";
 import { LibraryRoom } from "./rooms/LibraryRoom";
@@ -49,6 +50,8 @@ export default function App() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
   const [activeRoom, setActiveRoom] = useState<RoomId>("studio");
+  // The character Character Studio opens on, when another room sends one.
+  const [studioCharacterId, setStudioCharacterId] = useState<string | null>(null);
 
   const [assets, setAssets] = useState<MediaAsset[]>([]);
   const [selectedAsset, setSelectedAsset] = useState<MediaAsset | null>(null);
@@ -271,6 +274,12 @@ export default function App() {
   const activeProject =
     projects.find((p) => p.id === activeProjectId) ?? null;
 
+  // A character another room asked Character Studio to open belongs to the
+  // project that was open then.
+  useEffect(() => {
+    setStudioCharacterId(null);
+  }, [activeProjectId]);
+
   const handleSetupDone = async (status: OnboardingStatus) => {
     if (status.complete) {
       // Record completion locally so a later settings save (e.g. a theme
@@ -377,6 +386,10 @@ export default function App() {
               <LibraryRoom
                 activeProject={activeProject}
                 onAssetsChanged={handleProjectMutated}
+                onOpenCharacter={(elementId) => {
+                  setStudioCharacterId(elementId);
+                  setActiveRoom("character-studio");
+                }}
               />
             ) : activeRoom === "creative-direction" ? (
               <CreativeDirectionRoom
@@ -389,9 +402,20 @@ export default function App() {
                 onNavigate={setActiveRoom}
                 onProjectMutated={handleProjectMutated}
               />
+            ) : activeRoom === "character-studio" ? (
+              <CharacterStudioRoom
+                // A new room per project: nothing asked of one project can
+                // land in another's.
+                key={activeProject?.id ?? "no-project"}
+                activeProject={activeProject}
+                openCharacterId={studioCharacterId}
+                onNavigate={setActiveRoom}
+                onProjectMutated={handleProjectMutated}
+              />
             ) : activeRoom === "storyboard" ? (
               <StoryboardRoom
                 activeProject={activeProject}
+                onNavigate={setActiveRoom}
                 onProjectMutated={handleProjectMutated}
               />
             ) : activeRoom === "directors-room" ? (

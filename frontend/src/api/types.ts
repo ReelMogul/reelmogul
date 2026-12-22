@@ -42,6 +42,46 @@ export type AssemblyTrackResult = {
 	job_result: GenerationJobResult,
 };
 
+/**
+ *  What an auto-cast would do and about what it would cost, worked out
+ *  before any of it is done, so the filmmaker can be asked first.
+ */
+export type AutoCastPlan = {
+	/**
+	 *  Who would be given something, by name. Empty when there is nothing
+	 *  to do.
+	 */
+	characters: string[],
+	/**  How many would be given a brief drafted from the script. */
+	briefs: number,
+	/**  How many would be given a face. */
+	faces: number,
+	/**  How many would be given a voice. */
+	voices: number,
+	/**  How many would be given a full-length view. */
+	views: number,
+	/**
+	 *  About what all of it would cost. Zero when every service it would
+	 *  use is free.
+	 */
+	estimated_cents: number,
+};
+
+/**  What an auto-cast did, by character name. */
+export type AutoCastResult = {
+	/**  Given a brief drafted from the script. */
+	briefs: string[],
+	/**  Given a face. */
+	faces: string[],
+	/**  Given a voice. */
+	voices: string[],
+	/**  Given a full-length view. */
+	views: string[],
+	cents: number,
+	/**  What was left undone, and why. */
+	notes: string[],
+};
+
 /**  What the user chose for a held batch. */
 export type BatchAction = 
 /**  Try the same model again (after adding credits or fixing the key). */
@@ -97,6 +137,15 @@ export type BudgetSummary = {
 	active_jobs: number,
 };
 
+/**  Where a headshot or a reading stands. */
+export type CandidateState = 
+/**  Being made. */
+"pending" | 
+/**  Made, not yet judged. */
+"ready" | "kept" | "rejected" | 
+/**  The one chosen. */
+"cast" | "failed";
+
 /**  One atomic thing a model can do. */
 export type Capability = 
 /**  Long-form prose / screenplay writing. */
@@ -136,7 +185,129 @@ export type Capability =
 /**  Sound-effect generation. */
 "sfx" | 
 /**  Speech → text. */
-"transcribe";
+"transcribe" | 
+/**  The transcript says when each word was spoken. */
+"transcribe_word_times";
+
+/**  One character on the cast list. */
+export type CastMember = {
+	element_id: string,
+	name: string,
+	cover_blob_sha256: string | null,
+	lifecycle: ElementLifecycle,
+	cast_state: CastState,
+	has_face: boolean,
+	/**  Identity views on file (face front, three-quarter, profile, full body). */
+	views: ViewRole[],
+	has_voice: boolean,
+	/**  Lines this character speaks in the project's scripts. */
+	line_count: number,
+	/**  Shots this character is on screen in. */
+	shot_count: number,
+	/**  What shooting still lacks ("a face", "a voice"). Empty when ready. */
+	missing: string[],
+	/**  The studio is casting this character's film right now. */
+	studio_casting: boolean,
+};
+
+/**  How far a character's casting has got. */
+export type CastState = 
+/**  No face chosen. Shots generate this character from words alone. */
+"uncast" | 
+/**
+ *  The studio picked a face and voice so that every shot has references.
+ *  Nobody has looked at them yet.
+ */
+"provisional" | 
+/**  The filmmaker chose this face. */
+"cast";
+
+/**  A character a film is about to shoot without everything it needs. */
+export type CastWarning = {
+	element_id: string,
+	name: string,
+	/**  Shots of this film the character is seen or heard in. */
+	shot_numbers: number[],
+	/**  What will go wrong, in plain words. */
+	problems: string[],
+};
+
+/**  One headshot in a casting round. */
+export type CastingCandidate = {
+	id: string,
+	round_id: string,
+	element_id: string,
+	slot: number,
+	job_id: string | null,
+	asset_id: string | null,
+	blob_sha256: string | null,
+	/**  The earlier face this one was called back from. */
+	reference_asset_id: string | null,
+	state: CandidateState,
+	/**  Why it failed. */
+	error: string,
+};
+
+/**  One round of headshots for a role. */
+export type CastingRound = {
+	id: string,
+	element_id: string,
+	round_number: number,
+	/**  The direction given for the round. */
+	note: string,
+	candidates: CastingCandidate[],
+	created_at_ms: string,
+};
+
+/**  Everything Character Studio shows for one character. */
+export type CharacterCasting = {
+	element: LibraryElement,
+	sheet: CharacterSheet,
+	member: CastMember,
+	sides: SideLine[],
+	rounds: CastingRound[],
+	auditions: VoiceAudition[],
+	/**  The voice cast for each speech model. */
+	voices: ProviderVoice[],
+	/**
+	 *  The identity set: front, three-quarter, profile, full body, each
+	 *  with the picture that fills it.
+	 */
+	identity: IdentityFrame[],
+};
+
+/**  A character's brief and cast state. */
+export type CharacterSheet = {
+	element_id: string,
+	traits: CharacterTraits,
+	cast_state: CastState,
+	/**  Empty until the sheet is first written. */
+	updated_at_ms: string,
+};
+
+/**
+ *  The brief: who the character is to look at and listen to. Free text per
+ *  trait, drawn from the script and Bible and edited by the filmmaker. Empty
+ *  traits are left out of prompts.
+ */
+export type CharacterTraits = {
+	/**  Apparent age ("early 40s"). */
+	age?: string,
+	/**  How they present ("woman", "man", "boy of ten"). */
+	presents_as?: string,
+	/**  Height and frame ("tall, wiry"). */
+	build?: string,
+	/**  Face: shape, skin, eyes, anything that marks it. */
+	face?: string,
+	/**  Hair: colour, length, style; facial hair. */
+	hair?: string,
+	/**  What they usually wear. */
+	wardrobe?: string,
+	/**  How they carry themselves and speak. */
+	manner?: string,
+	/**  How they sound ("low, warm, slightly hoarse"). */
+	voice?: string,
+};
 
 /**  Apple Photos-style Collection grouping any mix of Media Assets and/or Library Elements. */
 export type Collection = {
@@ -301,6 +472,26 @@ export type ExportArchiveResult = {
 	data_base64: string,
 };
 
+/**  The call sheet for one project (or for the studio, with no project). */
+export type FilmCallSheet = {
+	project_id: string | null,
+	lines: NeedLine[],
+	gap: GapLine | null,
+};
+
+/**
+ *  Needs the film uses that nobody is on, and the fewest connections that
+ *  would cover them.
+ */
+export type GapLine = {
+	needs: StudioNeed[],
+	/**
+	 *  In the order to connect them. May not cover every need when no
+	 *  service that can be connected offers it.
+	 */
+	connect: ConnectSuggestion[],
+};
+
 /**  One gate item of first-run setup. */
 export type GateItem = {
 	task: ProductionTask,
@@ -376,6 +567,15 @@ export type GuideStep = {
 	/**  `"complete"`, `"current"`, or `"upcoming"`. */
 	status: string,
 	summary: string,
+};
+
+/**  One view of the identity set. */
+export type IdentityFrame = {
+	view: ViewRole,
+	asset_id: string | null,
+	blob_sha256: string | null,
+	/**  Being shot right now. */
+	in_flight: boolean,
 };
 
 /**  Summary returned to UI / API callers after importing a `.rmlibrary` pack. */
@@ -495,6 +695,8 @@ export type ModelSpec = {
 	note: string,
 	/**  `"catalog"` (researched baseline) or `"discovered"` (live listing). */
 	source: string,
+	/**  What the vendor's own model list says about this model. */
+	vendor_marks?: VendorMark[],
 };
 
 /**
@@ -521,6 +723,28 @@ export type NeedCoverage = {
 	required_for_setup: boolean,
 	/**  Providers (connected) with at least one model qualifying for the need's primary task. */
 	covered_by: string[],
+};
+
+/**  One need on the film's call sheet. */
+export type NeedLine = {
+	need: StudioNeed,
+	/**  Whether the film in hand asks for this need at all. */
+	in_use: boolean,
+	/**
+	 *  What the film asks of it, in plain words ("11 frames to board").
+	 *  Empty when `in_use` is false.
+	 */
+	uses: string,
+	/**  The need's main task and who is routed for it (empty when nobody). */
+	task: ProductionTask,
+	provider_id: string,
+	model_id: string,
+	model_name: string,
+	/**  What one unit costs on that model. */
+	pricing: Pricing | null,
+	proof: ProofState,
+	/**  "Worked 12 times." or why the last job failed. */
+	proof_note: string,
 };
 
 /**  Local Ollama runtime status for onboarding. */
@@ -600,7 +824,22 @@ export type ProductionTask =
 /**  Score bed under the cut. */
 "score" | 
 /**  Effects / ambience bed. */
-"sound";
+"sound" | 
+/**
+ *  A judgement call: one of a few listed choices, with a reason
+ *  (is this the same person? which take is best?).
+ */
+"decide" | 
+/**
+ *  The script supervisor's pass over a scene: who is on screen in each
+ *  shot and how each line is delivered (structured JSON).
+ */
+"breakdown" | 
+/**
+ *  The film's audio into words with their times, so each spoken line
+ *  can be checked against the script.
+ */
+"transcribe";
 
 /**  Summary of a persisted ReelMogul project. */
 export type Project = {
@@ -644,6 +883,17 @@ export type ProjectBible = {
 	episode_arc: string,
 	updated_at_ms: string,
 };
+
+/**  Whether a need has been seen to work on the model routed for it. */
+export type ProofState = 
+/**  No connected service can do it. */
+"nobody" | 
+/**  Someone is on it, and nothing has been asked of them yet. */
+"untested" | 
+/**  The last job of this kind on this model finished. */
+"proven" | 
+/**  The last job of this kind on this model failed. */
+"failed";
 
 /**  A single atomic, reviewable change proposed by the Contextual Director Bar. */
 export type ProposedChange = {
@@ -765,6 +1015,12 @@ export type ProviderStatus = {
 
 export type ProviderVoice = {
 	provider_id: string,
+	/**
+	 *  The speech model this voice belongs to. Empty means any model of the
+	 *  service that offers the voice (casting made before voices were kept
+	 *  per model).
+	 */
+	model_id: string,
 	voice_id: string,
 };
 
@@ -845,6 +1101,17 @@ export type Scene = {
 	updated_at_ms: string,
 };
 
+/**  What planning a film's scenes did. */
+export type ScenePlanResult = {
+	scenes_planned: number,
+	/**  Shots whose on-screen cast, delivery or picture changed. */
+	shots_changed: number,
+	cents: number,
+	job_ids: string[],
+	/**  Why a scene (or the whole film) kept the parser's result. */
+	notes: string[],
+};
+
 /**  A drafted screenplay ready to paste into the Writer's Room. */
 export type ScreenplayDraft = {
 	text: string,
@@ -859,6 +1126,11 @@ export type ScriptBreakdownResult = {
 	extracted_locations: string[],
 	created_element_count: number,
 	reused_element_count: number,
+	/**
+	 *  What the scene plan did, when the breakdown ran one
+	 *  ([`StudioStore::breakdown_video`]).
+	 */
+	scene_plan?: ScenePlanResult | null,
 };
 
 /**  Safe, non-secret summary of a provider's stored credential returned to the UI. */
@@ -915,10 +1187,34 @@ export type Shot = {
 	 *  lip-synced) or `split` (silent/ambient picture + cast-voice TTS).
 	 */
 	sync_strategy?: string,
+	/**
+	 *  How the line is delivered ("quietly", "over the radio"), from the
+	 *  script's parenthetical or the scene plan. Directs the speech take.
+	 */
+	delivery?: string,
+	/**
+	 *  Who decided what this shot shows: `parser` (the screenplay parser),
+	 *  `scene_plan` (the script supervisor pass) or `manual` (edited by hand).
+	 */
+	plan_source?: string,
+};
+
+/**  A line the character speaks, to read against. */
+export type SideLine = {
+	video_id: string,
+	video_title: string,
+	scene_heading: string,
+	shot_number: number,
+	/**  Heard, not seen: voice-over or off screen. */
+	off_screen: boolean,
+	line: string,
+	delivery: string,
 };
 
 /**  User-facing grouping of tasks (rows on the setup board). */
-export type StudioNeed = "writing" | "images" | "video" | "voices" | "music" | "sound";
+export type StudioNeed = "writing" | "images" | "video" | "voices" | "music" | "sound" | 
+/**  Checking the work: continuity review and judgement calls. */
+"judging";
 
 /**  User-facing studio preferences persisted in SQLite. */
 export type StudioSettings = {
@@ -993,6 +1289,35 @@ export type Take = {
 	use_take_audio?: boolean,
 };
 
+/**
+ *  A shot whose latest video take did not come out. The film holds on the
+ *  shot's storyboard frame (or an earlier take), and the shot says why, so
+ *  nobody finds it out from the cut.
+ */
+export type TakeProblem = {
+	shot_id: string,
+	/**  The job that failed. */
+	job_id: string,
+	/**  The model's moderation refused the take for what it would show. */
+	refused: boolean,
+	/**
+	 *  It was refused with the cast's reference pictures, then again from
+	 *  the storyboard frame alone.
+	 */
+	tried_still_alone: boolean,
+	/**  Who was asked. */
+	provider_name: string,
+	model_id: string,
+	/**  What the service said, as the job recorded it. */
+	said: string,
+	/**
+	 *  The shot has no video take at all, so the film holds on its
+	 *  storyboard frame. False when an earlier take is still in the cut.
+	 */
+	holds_frame: boolean,
+	at_ms: string,
+};
+
 /**  How well a model suits a task. */
 export type TaskFit = {
 	qualifies: boolean,
@@ -1004,7 +1329,20 @@ export type TaskFit = {
 	missing_preferred: Capability[],
 	/**  Lifecycle or other warnings in plain words. */
 	warnings: string[],
-	/**  Higher is better; used to rank qualifying models. */
+	/**
+	 *  The vendor's own model list marks this model as its default for the
+	 *  task's kind of work.
+	 */
+	vendor_default: boolean,
+	/**
+	 *  What one typical job costs at the published price, in USD. `None`
+	 *  when the price is quoted per run or not published.
+	 */
+	typical_usd: number | null,
+	/**
+	 *  How much of what the task prefers the model declares; higher is
+	 *  better. Counts capabilities only, never a model or vendor name.
+	 */
 	score: number,
 };
 
@@ -1017,8 +1355,13 @@ export type TaskRoute = {
 	model_id: string,
 	model_name: string,
 	fit: TaskFit | null,
-	/**  Qualifying connected models the user may switch to. */
+	/**  Every connected model that qualifies, the studio's default first. */
 	alternatives: RouteOption[],
+	/**
+	 *  The filmmaker picked this model. When false the studio chose it, as
+	 *  its default at the time.
+	 */
+	picked: boolean,
 	updated_at_ms: string,
 };
 
@@ -1086,6 +1429,23 @@ export type UpsertProjectBibleRequest = {
 	episodeArc?: string,
 };
 
+/**
+ *  What a vendor's own model list says about one of its models. The studio
+ *  has no opinion of its own about which model is better: these marks, the
+ *  capabilities a model declares and its price are all routing goes by.
+ */
+export type VendorMark = 
+/**  The vendor's default model for this kind of work. */
+"default" | 
+/**  The vendor's default for looking at pictures. */
+"default_vision" | 
+/**  The vendor's default for reasoning. */
+"default_reasoning" | 
+/**  The vendor calls it its most capable. */
+"most_capable" | 
+/**  The vendor calls it its fastest. */
+"fastest";
+
 /**  A single episode, short film, or video inside a ReelMogul Project. */
 export type Video = {
 	id: string,
@@ -1114,13 +1474,49 @@ export type VideoDetail = {
 	shots: Shot[],
 };
 
+/**
+ *  What a reference image of a character shows, read from the label it was
+ *  filed under ("Face, front", "Full body", "Headshot").
+ */
+export type ViewRole = "face_front" | "face_three_quarter" | "face_profile" | "full_body" | 
+/**  Anything else: an unlabelled upload, a mood frame. */
+"other";
+
+/**  A line read in a voice. */
+export type VoiceAudition = {
+	id: string,
+	element_id: string,
+	provider_id: string,
+	model_id: string,
+	voice_id: string,
+	line: string,
+	job_id: string | null,
+	asset_id: string | null,
+	blob_sha256: string | null,
+	state: CandidateState,
+	error: string,
+	created_at_ms: string,
+};
+
 /**  One character's voice casting, for the Library UI. */
 export type VoiceCasting = {
 	voice_element_id: string,
-	/**  provider_id -> provider voice id. */
+	/**  The concrete voice picked for each speech model. */
 	provider_voices: ProviderVoice[],
 	/**  Characters cast with this voice. */
 	character_element_ids: string[],
+};
+
+/**  A voice a connected speech model offers. */
+export type VoiceChoice = {
+	provider_id: string,
+	model_id: string,
+	model_name: string,
+	voice_id: string,
+	label: string,
+	description: string,
+	/**  Other characters already cast in this voice on this model. */
+	taken_by: string[],
 };
 
 /**  Selectable voice offered by a speech model. */
@@ -1129,4 +1525,11 @@ export type VoiceOption = {
 	label: string,
 	/**  Short character note ("bright", "gravelly", "warm baritone"). */
 	description: string,
+};
+
+/**  One voice of one speech model. */
+export type VoicePick = {
+	providerId: string,
+	modelId: string,
+	voiceId: string,
 };

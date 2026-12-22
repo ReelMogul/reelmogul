@@ -54,11 +54,12 @@ describe("Tier 3: Real Compiled Tauri 2 Binary E2E", () => {
       const videoEl = await $('[data-testid="theater-video"]');
       await videoEl.waitForDisplayed({ timeout: 10_000 });
 
-      // Walk all 8 rooms inside real compiled Tauri 2 WebKitGTK WebView
+      // Walk all 9 rooms inside real compiled Tauri 2 WebKitGTK WebView
       const rooms: Array<[string, string]> = [
         ["library", "library-room"],
         ["creative-direction", "creative-direction-room"],
         ["writers-room", "writers-room"],
+        ["character-studio", "character-studio-room"],
         ["storyboard", "storyboard-room"],
         ["directors-room", "directors-room"],
         ["screening-room", "screening-room"],
