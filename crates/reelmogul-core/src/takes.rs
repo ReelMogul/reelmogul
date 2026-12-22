@@ -18,6 +18,33 @@ use crate::production::Shot;
 use crate::secrets::SecretStore;
 use crate::storage::{StudioStore, next_id, unix_millis};
 
+/// The target kind of a video take's generation job.
+const VIDEO_TAKE_JOB: &str = "shot_take_video";
+
+/// A shot whose latest video take did not come out. The film holds on the
+/// shot's storyboard frame (or an earlier take), and the shot says why, so
+/// nobody finds it out from the cut.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+pub struct TakeProblem {
+    pub shot_id: String,
+    /// The job that failed.
+    pub job_id: String,
+    /// The model's moderation refused the take for what it would show.
+    pub refused: bool,
+    /// It was refused with the cast's reference pictures, then again from
+    /// the storyboard frame alone.
+    pub tried_still_alone: bool,
+    /// Who was asked.
+    pub provider_name: String,
+    pub model_id: String,
+    /// What the service said, as the job recorded it.
+    pub said: String,
+    /// The shot has no video take at all, so the film holds on its
+    /// storyboard frame. False when an earlier take is still in the cut.
+    pub holds_frame: bool,
+    pub at_ms: String,
+}
+
 /// A single generated or uploaded candidate take for a Shot.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, specta::Type)]
 pub struct Take {
@@ -287,6 +314,75 @@ impl StudioStore {
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
             out.push(load_take(&conn, &id)?);
+        }
+        Ok(out)
+    }
+
+    /// The shots of a video whose latest video take did not come out, in
+    /// shot order. A shot leaves the list when a take is shot, uploaded or
+    /// finishes after the failure.
+    pub fn list_take_problems(&self, video_id: &str) -> Result<Vec<TakeProblem>, CoreError> {
+        // Each shot's most recent video take job.
+        let latest: Vec<(String, String)> = {
+            let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+            let mut stmt = conn.prepare(
+                "SELECT s.id,
+                        (SELECT j.id FROM generation_jobs j
+                         WHERE j.target_kind = ?2 AND j.target_id = s.id
+                         ORDER BY j.rowid DESC LIMIT 1)
+                 FROM shots s
+                 WHERE s.video_id = ?1
+                 ORDER BY s.shot_number ASC",
+            )?;
+            stmt.query_map(params![video_id, VIDEO_TAKE_JOB], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter_map(|(shot, job)| Some((shot, job?)))
+            .collect()
+        };
+        let mut out = Vec::new();
+        for (shot_id, job_id) in latest {
+            let job = self.get_job(&job_id)?;
+            if job.status != JobStatus::Failed {
+                continue;
+            }
+            let failed_at = job
+                .completed_at_ms
+                .as_deref()
+                .unwrap_or(&job.created_at_ms)
+                .parse::<i64>()
+                .unwrap_or(0);
+            let (since, selected): (i64, i64) = {
+                let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+                conn.query_row(
+                    "SELECT COALESCE(SUM(CAST(created_at_ms AS INTEGER) >= ?2), 0),
+                            COALESCE(SUM(is_selected), 0)
+                     FROM takes WHERE shot_id = ?1 AND modality = 'video'",
+                    params![shot_id, failed_at],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?
+            };
+            if since > 0 {
+                continue;
+            }
+            let refused = job.failure_kind == Some(crate::ai::ProviderFailureKind::Safety);
+            out.push(TakeProblem {
+                shot_id,
+                refused,
+                tried_still_alone: refused
+                    && job
+                        .note
+                        .as_deref()
+                        .is_some_and(|n| n.contains(crate::generation::SHOT_FROM_THE_STILL_ALONE)),
+                provider_name: crate::generation::provider_name(&job.provider_id),
+                model_id: job.model_id,
+                said: job.error_message.unwrap_or_default(),
+                holds_frame: selected == 0,
+                at_ms: job.completed_at_ms.unwrap_or(job.created_at_ms),
+                job_id: job.id,
+            });
         }
         Ok(out)
     }
@@ -629,7 +725,7 @@ impl StudioStore {
                     ProductionTask::ShotTake,
                     ctx.visual_prompt.clone(),
                     Some(secs),
-                    "shot_take_video",
+                    VIDEO_TAKE_JOB,
                 )
             }
             _ => {
@@ -1300,6 +1396,130 @@ mod tests {
     use super::*;
     use crate::production::{CreateVideoRequest, UpdateShotRequest};
     use tempfile::TempDir;
+
+    /// Benchmark film, 2026-12-22: the video model's moderation refused shot
+    /// 7 with the cast's reference pictures and again from the storyboard
+    /// frame alone. The film held on the frame and nothing on the shot said
+    /// why. A shot whose last take did not come out has to say so, until a
+    /// take is made.
+    #[test]
+    fn a_shot_whose_last_take_was_refused_says_so_until_a_take_is_made() {
+        use crate::ai::{ProviderFailure, ProviderFailureKind};
+        let dir = TempDir::new().expect("temp dir");
+        let store = StudioStore::open_in_dir(dir.path().join("studio")).expect("store");
+        store.set_demo_providers(true);
+        let project = store.create_project("Harbor Light").expect("project");
+        let video = store
+            .create_video(CreateVideoRequest {
+                project_id: project.id.clone(),
+                title: "Harbor Light".into(),
+                synopsis: String::new(),
+                script_text: "INT. HARBOR OFFICE - NIGHT\n\nMARA pencils four letters on a tide \
+                              table.\n\nJONAS watches from the door.\n"
+                    .into(),
+            })
+            .expect("video");
+        store
+            .analyze_and_populate_video(&video.id, true)
+            .expect("analyze");
+        let shots = store.get_video_detail(&video.id).expect("detail").shots;
+        assert!(shots.len() >= 2, "{}", shots.len());
+        let seedance = ModelSpec::new("venice", "seedance-2-0", "Seedance 2.0");
+        // A video take job for a shot that ends in `failure`.
+        let fail = |shot: &Shot, failure: ProviderFailure, note: Option<&str>| -> String {
+            let mut req = SubmitJobRequest::new(ProductionTask::ShotTake, "the shot".to_string());
+            req.project_id = Some(project.id.clone());
+            req.target_kind = VIDEO_TAKE_JOB.to_string();
+            req.target_id = Some(shot.id.clone());
+            req.modality = Modality::Video;
+            let id = store
+                .begin_ledgered_job(&req, ProductionTask::ShotTake, &seedance, 0)
+                .expect("job");
+            let err: CoreError = failure.into();
+            store
+                .finish_ledgered_job(&id, Err(&err), None)
+                .expect("failed job");
+            if let Some(note) = note {
+                store
+                    .conn
+                    .lock()
+                    .unwrap()
+                    .execute(
+                        "UPDATE generation_jobs SET note = ?2 WHERE id = ?1",
+                        params![id, note],
+                    )
+                    .unwrap();
+            }
+            id
+        };
+        let blocked = || {
+            ProviderFailure::new(
+                ProviderFailureKind::Safety,
+                "HTTP 422: Your input was blocked by content moderation.",
+            )
+        };
+        assert!(store.list_take_problems(&video.id).unwrap().is_empty());
+
+        // Shot 1: refused with the references, then from the still alone.
+        fail(&shots[0], blocked(), None);
+        let second = fail(
+            &shots[0],
+            blocked(),
+            Some(crate::generation::SHOT_FROM_THE_STILL_ALONE),
+        );
+        // Shot 2: the account ran dry. Not a refusal, but no take either.
+        fail(
+            &shots[1],
+            ProviderFailure::new(
+                ProviderFailureKind::Billing,
+                "HTTP 402: Insufficient balance.",
+            ),
+            None,
+        );
+        let problems = store.list_take_problems(&video.id).expect("problems");
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        let refused = &problems[0];
+        assert_eq!(refused.shot_id, shots[0].id);
+        assert_eq!(
+            refused.job_id, second,
+            "the latest attempt is the one reported"
+        );
+        assert!(refused.refused && refused.tried_still_alone);
+        assert!(refused.holds_frame, "no take: the film holds on the frame");
+        assert_eq!(refused.provider_name, "Venice");
+        assert_eq!(refused.model_id, "seedance-2-0");
+        assert!(
+            refused.said.contains("blocked by content moderation"),
+            "{}",
+            refused.said
+        );
+        let broke = &problems[1];
+        assert_eq!(broke.shot_id, shots[1].id);
+        assert!(!broke.refused && !broke.tried_still_alone);
+
+        // A take for shot 1 (uploaded, or shot again): it has nothing left
+        // to say. Shot 2 still does.
+        let clip = dir.path().join("take.mp4");
+        crate::media::generate_demo_video(&clip, "#10b981", 2.0, 440).expect("demo video");
+        let asset = store
+            .import_media_file(&clip, Some(&project.id), "test", "{}")
+            .expect("import");
+        store
+            .create_take(&shots[0].id, "video", &asset.id, None, "", true)
+            .expect("take");
+        let problems = store.list_take_problems(&video.id).expect("problems");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].shot_id, shots[1].id);
+
+        // A later refusal of shot 1 is reported again, and says the earlier
+        // take is still in the cut.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        fail(&shots[0], blocked(), None);
+        let problems = store.list_take_problems(&video.id).expect("problems");
+        assert_eq!(problems.len(), 2);
+        assert!(problems[0].refused && !problems[0].tried_still_alone);
+        assert!(!problems[0].holds_frame);
+    }
 
     /// Venice lists two speech models with disjoint voices: Qwen3 (Aiden,
     /// Vivian) and Kokoro (af_bella, am_adam).

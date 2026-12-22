@@ -152,6 +152,15 @@ to check the faces; the first stays on the ledger as failed
 (`generation::from_the_still_alone`). A still that is refused too is not
 asked a third time.
 
+A shot whose latest video take failed says so in the Director's Room
+(`StudioStore::list_take_problems`): whether the take was refused, whether it
+was also tried from the still alone, what the service said, and what the film
+shows instead (the storyboard frame, or an earlier take), with a button to
+shoot again. It is read from the shot's take jobs, so it is there after a
+restart and whichever way the take was started, and it goes when a take is
+shot or uploaded after the failure. The studio does not try a third way on
+its own.
+
 ## Casting
 
 A character is a Library element; its face is the element's reference images.

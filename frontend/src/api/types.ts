@@ -1289,6 +1289,35 @@ export type Take = {
 	use_take_audio?: boolean,
 };
 
+/**
+ *  A shot whose latest video take did not come out. The film holds on the
+ *  shot's storyboard frame (or an earlier take), and the shot says why, so
+ *  nobody finds it out from the cut.
+ */
+export type TakeProblem = {
+	shot_id: string,
+	/**  The job that failed. */
+	job_id: string,
+	/**  The model's moderation refused the take for what it would show. */
+	refused: boolean,
+	/**
+	 *  It was refused with the cast's reference pictures, then again from
+	 *  the storyboard frame alone.
+	 */
+	tried_still_alone: boolean,
+	/**  Who was asked. */
+	provider_name: string,
+	model_id: string,
+	/**  What the service said, as the job recorded it. */
+	said: string,
+	/**
+	 *  The shot has no video take at all, so the film holds on its
+	 *  storyboard frame. False when an earlier take is still in the cut.
+	 */
+	holds_frame: boolean,
+	at_ms: string,
+};
+
 /**  How well a model suits a task. */
 export type TaskFit = {
 	qualifies: boolean,

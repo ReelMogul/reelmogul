@@ -1596,6 +1596,10 @@ async fn dispatch_api(
             Ok(parsed) => run_blocking(move || store.list_video_takes(&parsed.video_id)).await,
             Err(err) => bad_args(err),
         },
+        "list_take_problems" => match serde_json::from_value::<VideoIdOnlyArgs>(args) {
+            Ok(parsed) => run_blocking(move || store.list_take_problems(&parsed.video_id)).await,
+            Err(err) => bad_args(err),
+        },
         "list_shot_takes" => match serde_json::from_value::<ShotIdOnlyArgs>(args) {
             Ok(parsed) => run_blocking(move || store.list_shot_takes(&parsed.shot_id)).await,
             Err(err) => bad_args(err),
@@ -2539,6 +2543,7 @@ mod tests {
             .register::<VoicePick>()
             .register::<reelmogul_core::AutoCastResult>()
             .register::<reelmogul_core::AutoCastPlan>()
+            .register::<reelmogul_core::TakeProblem>()
             .register::<reelmogul_core::FilmCallSheet>();
 
         let body = Typescript::default()

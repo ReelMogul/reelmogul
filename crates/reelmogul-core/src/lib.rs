@@ -88,8 +88,8 @@ pub use review::{
 pub use secrets::{SECRETS_FILE_ENV, SecretStatus, SecretStore};
 pub use storage::{DATA_DIR_ENV, StudioStore};
 pub use takes::{
-    AssemblyConfig, GeneratedTakeResult, SyncPlan, Take, UpdateAssemblyRequest, clean_speaker,
-    is_off_screen_speaker, plan_shot_sync,
+    AssemblyConfig, GeneratedTakeResult, SyncPlan, Take, TakeProblem, UpdateAssemblyRequest,
+    clean_speaker, is_off_screen_speaker, plan_shot_sync,
 };
 pub use writing::{ScreenplayDraft, clean_screenplay_output};
 

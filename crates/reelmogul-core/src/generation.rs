@@ -560,7 +560,7 @@ fn kind_of(provider_id: &str) -> ProviderKind {
     crate::ai::providers::provider_info(provider_id).map_or(ProviderKind::ApiKey, |i| i.kind)
 }
 
-fn provider_name(provider_id: &str) -> String {
+pub(crate) fn provider_name(provider_id: &str) -> String {
     crate::ai::providers::provider_info(provider_id)
         .map_or_else(|| provider_id.to_string(), |i| i.display_name)
 }
@@ -587,6 +587,11 @@ pub fn job_failure(message: Option<&str>, otherwise: &str) -> CoreError {
     )
 }
 
+/// The note on a take's job when it was shot a second time without the
+/// cast's reference pictures (see [`from_the_still_alone`]).
+pub(crate) const SHOT_FROM_THE_STILL_ALONE: &str = "The video model refused the cast's \
+    reference pictures, so this take was shot from the storyboard frame alone. Check the faces.";
+
 /// What to shoot again when a take was refused for what it showed.
 ///
 /// A video model's moderation refuses some reference pictures (a lifelike
@@ -609,8 +614,7 @@ fn from_the_still_alone(failed: &GenerationJob, extras: &JobExtras) -> Option<Jo
     {
         return None;
     }
-    let said = "The video model refused the cast's reference pictures, so this take was shot \
-                from the storyboard frame alone. Check the faces.";
+    let said = SHOT_FROM_THE_STILL_ALONE;
     Some(JobExtras {
         references: Vec::new(),
         note: Some(match extras.note.as_deref().filter(|n| !n.is_empty()) {

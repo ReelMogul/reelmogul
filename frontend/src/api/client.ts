@@ -66,6 +66,7 @@ import type {
   StylePreset,
   SubmitJobRequest,
   Take,
+  TakeProblem,
   TaskRoute,
   UpdateAssemblyRequest,
   UpdateElementRequest,
@@ -559,6 +560,9 @@ export const api = {
     callApi<MediaAsset>("render_video_animatic", { videoId }),
   getProductionGuide: (projectId: string) =>
     callApi<ProductionGuide>("get_production_guide", { projectId }),
+  /** Shots whose latest video take failed, with why. */
+  listTakeProblems: (videoId: string) =>
+    callApi<TakeProblem[]>("list_take_problems", { videoId }),
   listVideoTakes: (videoId: string) =>
     callApi<Take[]>("list_video_takes", { videoId }),
   listShotTakes: (shotId: string) =>
