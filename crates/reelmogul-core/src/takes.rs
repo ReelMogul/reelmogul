@@ -2231,6 +2231,7 @@ mod tests {
         store
             .update_shot(UpdateShotRequest {
                 sync_strategy: None,
+                blocking: None,
                 shot_id: shot1.id.clone(),
                 title: shot1.title.clone(),
                 description: shot1.description.clone(),

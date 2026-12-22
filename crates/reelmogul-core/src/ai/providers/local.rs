@@ -142,6 +142,25 @@ pub async fn text(
             .and_then(Value::as_u64)
             .unwrap_or(0) as u32,
     };
+    if resp
+        .pointer("/choices/0/finish_reason")
+        .and_then(Value::as_str)
+        == Some("length")
+    {
+        // A caller that set its own limit on free text may want the partial
+        // answer; structured output is unusable once cut off.
+        let caller_limited = req.max_output_tokens > 0 && req.json_schema.is_none();
+        if !caller_limited || text.trim().is_empty() {
+            return Err(ProviderFailure::new(
+                ProviderFailureKind::Upstream,
+                format!(
+                    "The local server's response was cut off at the output limit ({} tokens).",
+                    usage.output_tokens
+                ),
+            )
+            .into());
+        }
+    }
     Ok(TextOutput {
         text,
         model: spec.model_id.clone(),

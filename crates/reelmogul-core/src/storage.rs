@@ -18,7 +18,7 @@ use crate::project::{MediaAsset, PingInfo, Project, StudioSettings};
 /// Environment variable overriding the studio storage root directory.
 pub const DATA_DIR_ENV: &str = "REELMOGUL_DATA_DIR";
 
-const SCHEMA_VERSION: i32 = 11;
+const SCHEMA_VERSION: i32 = 12;
 
 /// Thread-safe native studio metadata store backed by SQLite (WAL + FULL sync)
 /// and a SHA-256 content-addressable blob store.
@@ -1211,6 +1211,17 @@ fn migrate(conn: &mut Connection) -> Result<(), CoreError> {
         tx.execute_batch(
             "ALTER TABLE task_routes ADD COLUMN picked INTEGER NOT NULL DEFAULT 0;
              PRAGMA user_version = 11;",
+        )?;
+    }
+
+    if current < 12 {
+        // Blocking. A scene has a set (where its fixed things are); a shot
+        // has where the camera and each person stand in it and what each
+        // looks at.
+        tx.execute_batch(
+            "ALTER TABLE scenes ADD COLUMN staging TEXT NOT NULL DEFAULT '';
+             ALTER TABLE shots ADD COLUMN blocking_json TEXT NOT NULL DEFAULT '';
+             PRAGMA user_version = 12;",
         )?;
     }
 

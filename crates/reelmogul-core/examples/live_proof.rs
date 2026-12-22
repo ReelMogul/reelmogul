@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 #[path = "common/film.rs"]
 mod film;
 
-use film::{Report, film, job_outcome, run, save_output};
+use film::{FilmOptions, Report, film, job_outcome, run, save_output};
 use reelmogul_core::ai::{self, ProductionTask};
 use reelmogul_core::{JobExtras, SecretStore, StudioStore, SubmitJobRequest};
 
@@ -152,7 +152,15 @@ async fn main() {
     let mut film_note = String::new();
     if args.film {
         println!("\n== Film: a short made end to end with the routed crew ==");
-        film_note = match film(&store, &secrets, &outputs, &mut report, None).await {
+        film_note = match film(
+            &store,
+            &secrets,
+            &outputs,
+            &mut report,
+            FilmOptions::default(),
+        )
+        .await
+        {
             Ok((path, _video_id)) => format!("Film: {}", path.display()),
             Err(e) => format!("Film failed: {e}"),
         };

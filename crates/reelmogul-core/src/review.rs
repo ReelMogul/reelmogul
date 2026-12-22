@@ -21,7 +21,8 @@
 //! 4. Vision critique per shot through the job engine
 //!    ([`ProductionTask::ContinuityReview`]) against the whole cast, the
 //!    location references and the shot description. Every person on screen
-//!    is accounted for ([`account_for_people`]). Then, across shots, each
+//!    is accounted for ([`account_for_people`]), and so is where each of
+//!    them looks ([`account_for_eyelines`]). Then, across shots, each
 //!    character's appearances are compared with their reference, one
 //!    judgement call each ([`ProductionTask::Decide`]).
 //! 5. Dialogue check: each shot with a line is listened to on its own and
@@ -50,6 +51,7 @@ use crate::ai::{
     self, EstimateUnits, ModelSpec, ProductionTask, RefRole, TranscribeOutput, TranscribeRequest,
     TranscriptWord,
 };
+use crate::blocking::{Blocking, FrameSide, Gaze};
 use crate::decide::DecideRequest;
 use crate::generation::{JobExtras, JobStatus, LabeledRef, Modality, SubmitJobRequest};
 use crate::library::{ElementKind, LibraryElement};
@@ -183,7 +185,8 @@ pub struct FilmScores {
     /// Rhythm of the cut (see [`check_pacing`]).
     #[serde(default)]
     pub pacing: Option<f32>,
-    /// Mean of the cross-shot dimensions above that were measured. It
+    /// Mean of the cross-shot dimensions that were measured (the three
+    /// above, `expected_cast` and `eyelines`). It
     /// counts for up to a fifth of `overall`: a film of fine shots that do
     /// not hold together is not a fine film.
     #[serde(default)]
@@ -200,6 +203,21 @@ pub struct FilmScores {
     /// share of critiqued shots with nobody extra ([`expected_cast_score`]).
     #[serde(default)]
     pub expected_cast: Option<f32>,
+    /// Eyes stay in the scene: ten times the share of people whose eyes
+    /// could be seen who do not look into the lens unasked
+    /// ([`eyeline_score`]).
+    #[serde(default)]
+    pub eyelines: Option<f32>,
+    /// People looking into the lens whom nothing has address the camera,
+    /// over the whole film.
+    #[serde(default)]
+    pub lens_stares: Option<u32>,
+}
+
+/// Ten times the share of the people whose eyes could be seen who keep them
+/// in the scene. `None` when nobody's eyes were seen.
+pub fn eyeline_score(eyes_seen: usize, lens_stares: usize) -> Option<f32> {
+    (eyes_seen > 0).then(|| 10.0 * eyes_seen.saturating_sub(lens_stares) as f32 / eyes_seen as f32)
 }
 
 /// Ten times the share of critiqued shots that show nobody the shot did not
@@ -217,7 +235,7 @@ pub const CONTINUITY_WEIGHT: f32 = 0.2;
 /// The film's overall score and how it holds together.
 ///
 /// `across` is the cross-shot dimensions (same face, one voice, pacing,
-/// nobody extra on screen);
+/// nobody extra on screen, eyes in the scene);
 /// their mean is the continuity score. It moves the shots' mean by
 /// [`CONTINUITY_WEIGHT`] scaled by how many of them were measured, so one
 /// clean dimension out of three counts for a third of the weight.
@@ -347,6 +365,39 @@ pub enum RefMatch {
     NoReference,
 }
 
+/// Where a person's eyes are, as the critic saw them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum EyesOn {
+    /// Straight into the lens, as if at the viewer, in any frame.
+    Camera,
+    /// On someone or something in the scene, on or off screen.
+    InScene,
+    /// Cannot be seen (back to the camera, out of frame, shut), or the
+    /// critic did not say.
+    #[default]
+    Hidden,
+}
+
+impl EyesOn {
+    /// The JSON schema enum.
+    pub const ALL: [&'static str; 3] = ["camera", "in_scene", "hidden"];
+
+    /// Reads the critic's word; anything else is [`EyesOn::Hidden`].
+    pub fn parse(raw: &str) -> Self {
+        match raw
+            .trim()
+            .to_ascii_lowercase()
+            .replace(['-', ' '], "_")
+            .as_str()
+        {
+            "camera" | "lens" => Self::Camera,
+            "in_scene" | "scene" => Self::InScene,
+            _ => Self::Hidden,
+        }
+    }
+}
+
 /// One person the critic saw in a shot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct PersonSeen {
@@ -354,6 +405,10 @@ pub struct PersonSeen {
     pub who: String,
     pub description: String,
     pub matches_reference: RefMatch,
+    /// Where their eyes are. Absent in reviews saved before eyes were asked
+    /// about.
+    #[serde(default)]
+    pub eyes: EyesOn,
 }
 
 /// Result of the vision critique for one shot.
@@ -369,6 +424,10 @@ pub struct VisionCritique {
     /// People on screen the shot does not call for.
     #[serde(default)]
     pub unexpected_people: u32,
+    /// People looking into the lens whom the shot does not have address
+    /// the camera ([`account_for_eyelines`]).
+    #[serde(default)]
+    pub lens_stares: u32,
     /// `people` in words ("MARA: woman in a grey coat").
     pub people_seen: Vec<String>,
     pub summary: String,
@@ -431,6 +490,9 @@ pub enum IssueCategory {
     Continuity,
     TextOverlay,
     Other,
+    /// Someone looks into the lens, or the wrong way, or stands on the
+    /// wrong side of the frame for the shot's blocking.
+    Eyeline,
     // Measured / pipeline categories.
     BlackFrames,
     Frozen,
@@ -448,13 +510,14 @@ pub enum IssueCategory {
 
 impl IssueCategory {
     /// Vision critic categories (the JSON schema enum).
-    pub const VISION: [&'static str; 8] = [
+    pub const VISION: [&'static str; 9] = [
         "identity",
         "wardrobe",
         "location",
         "adherence",
         "artifact",
         "continuity",
+        "eyeline",
         "text_overlay",
         "other",
     ];
@@ -467,6 +530,7 @@ impl IssueCategory {
             "adherence" => Self::Adherence,
             "artifact" | "artifacts" => Self::Artifact,
             "continuity" => Self::Continuity,
+            "eyeline" | "eyelines" | "gaze" => Self::Eyeline,
             "text_overlay" | "text" => Self::TextOverlay,
             _ => Self::Other,
         }
@@ -482,6 +546,7 @@ impl IssueCategory {
             Self::Continuity => "continuity",
             Self::TextOverlay => "text_overlay",
             Self::Other => "other",
+            Self::Eyeline => "eyeline",
             Self::BlackFrames => "black_frames",
             Self::Frozen => "frozen",
             Self::Silence => "silence",
@@ -1269,6 +1334,8 @@ If the shot should show no particular person, score identity and wardrobe 10 unl
 Account for every person visible in the frames, one entry each in `people`. Decide who each person is by comparing their face, hair, age and build with the cast reference images and written descriptions, never from the shot description alone: \
 `who` is the cast member's name only when the person looks like that cast member; `extra` when the description calls for someone who is not in the cast (a passer-by, a crowd); `unknown` for anyone else, including someone standing where a cast member should be who does not look like them. \
 `matches_reference` is `yes` or `no` against that cast member's reference image, or `no_reference` when you have nothing to compare. A person who is only similar (same age and hair colour, different face) is `no`. \
+For each person also say where their eyes are, in `eyes`: `camera` when they look straight into the lens in any frame, as if at the viewer; `in_scene` when their eyes are on someone or something in the scene, on or off screen; `hidden` when their eyes cannot be seen (back to the camera, out of frame, shut, too small to tell). Look at the eyes themselves: a face turned toward the camera with the eyes on something else is `in_scene`. \
+When the shot's blocking is given, check each person against it: someone on the wrong side of the frame, in the wrong place, or looking the wrong way or at the wrong thing is an `eyeline` issue. So is anyone looking into the lens whom the blocking does not have address the camera. \
 Answer with JSON only, matching the schema.";
 
 /// Strict JSON schema for the critic (objects closed, every property
@@ -1303,11 +1370,12 @@ pub fn critic_schema(cast: &[String]) -> Value {
                 "items": {
                     "type": "object",
                     "additionalProperties": false,
-                    "required": ["who", "description", "matches_reference"],
+                    "required": ["who", "description", "matches_reference", "eyes"],
                     "properties": {
                         "who": {"type": "string", "enum": who},
                         "description": {"type": "string", "description": "what this person looks like: apparent age, hair, build, clothing"},
-                        "matches_reference": {"type": "string", "enum": ["yes", "no", "no_reference"]}
+                        "matches_reference": {"type": "string", "enum": ["yes", "no", "no_reference"]},
+                        "eyes": {"type": "string", "enum": EyesOn::ALL, "description": "where their eyes are: camera = straight into the lens in any frame; in_scene = on someone or something in the scene; hidden = eyes cannot be seen"}
                     }
                 }
             },
@@ -1420,6 +1488,7 @@ pub fn parse_critic_json(raw: &str, cast: &[String]) -> Option<ParsedCritique> {
                             .trim()
                             .to_string(),
                         matches_reference,
+                        eyes: EyesOn::parse(p.get("eyes").and_then(Value::as_str).unwrap_or("")),
                     }
                 })
                 .collect()
@@ -1600,6 +1669,131 @@ pub fn account_for_people(expected: &[ExpectedPerson], people: &[PersonSeen]) ->
         }
     }
     acct
+}
+
+/// Adherence can score no higher than this when someone looks into the
+/// lens and nothing has them address the camera.
+pub const LENS_STARE_ADHERENCE_CAP: f32 = 6.0;
+
+/// What the eyes on screen add up to against the shot's blocking.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EyelineAccount {
+    pub issues: Vec<CriticIssue>,
+    /// People whose eyes could be seen.
+    pub eyes_seen: u32,
+    /// Of those, the ones looking into the lens unasked.
+    pub lens_stares: u32,
+    /// Upper bound on the adherence score, when anyone does.
+    pub adherence_cap: Option<f32>,
+}
+
+/// Checks where the critic saw each person's eyes against the shot's
+/// blocking.
+///
+/// In the film that prompted this (rendered 2026-12-22) most shots had the
+/// characters looking at the audience, and no score moved: nothing asked
+/// where anyone looked. Here a person looking into the lens is an issue
+/// from the review itself, whatever the critic scored, unless the shot is
+/// blocked with them addressing the camera.
+pub fn account_for_eyelines(blocking: &Blocking, people: &[PersonSeen]) -> EyelineAccount {
+    let mut acct = EyelineAccount::default();
+    for p in people {
+        if p.eyes == EyesOn::Hidden {
+            continue;
+        }
+        acct.eyes_seen += 1;
+        if p.eyes != EyesOn::Camera {
+            continue;
+        }
+        let named = p.who != PERSON_UNKNOWN && p.who != PERSON_EXTRA;
+        let blocked = named.then(|| blocking.subject(&p.who)).flatten();
+        if blocked.is_some_and(|b| b.gaze == Some(Gaze::Camera)) {
+            continue;
+        }
+        let who = if named {
+            p.who.clone()
+        } else {
+            let kind = if p.who == PERSON_EXTRA {
+                "An extra"
+            } else {
+                "An unrecognised person"
+            };
+            if p.description.is_empty() {
+                kind.to_string()
+            } else {
+                format!("{kind} ({})", p.description)
+            }
+        };
+        let meant = match blocked.map(|b| b.looks_at.trim()).filter(|t| !t.is_empty()) {
+            Some(target) => format!("the shot has them looking at {target}"),
+            None => "nothing has them address the camera".to_string(),
+        };
+        acct.lens_stares += 1;
+        acct.issues.push((
+            IssueCategory::Eyeline,
+            Severity::High,
+            format!("{who} looks into the lens; {meant}"),
+        ));
+        acct.adherence_cap = Some(LENS_STARE_ADHERENCE_CAP);
+    }
+    acct
+}
+
+/// The shot's blocking as the critic reads it: the scene's set, then where
+/// the camera and each person stand and what each looks at. Empty when
+/// nothing was blocked.
+pub fn blocking_brief(staging: &str, blocking: &Blocking) -> String {
+    let mut out = String::new();
+    let staging = staging.trim();
+    if !staging.is_empty() {
+        out.push_str(&format!("The set: {staging}\n"));
+    }
+    if blocking.is_empty() {
+        return out;
+    }
+    out.push_str("Blocking:");
+    if !blocking.camera.is_empty() {
+        out.push_str(&format!(" the camera is {}.", blocking.camera));
+    }
+    for b in &blocking.subjects {
+        let mut parts: Vec<String> = Vec::new();
+        if !b.place.is_empty() {
+            parts.push(b.place.clone());
+        }
+        if let Some(side) = b.side {
+            parts.push(match side {
+                FrameSide::Left => "on the left of frame".to_string(),
+                FrameSide::Center => "in the centre of frame".to_string(),
+                FrameSide::Right => "on the right of frame".to_string(),
+            });
+        }
+        let way = b.gaze.map(|g| match g {
+            Gaze::ScreenLeft => "toward the left of frame",
+            Gaze::ScreenRight => "toward the right of frame",
+            Gaze::Down => "downward",
+            Gaze::Up => "upward",
+            Gaze::Away => "away from the camera",
+            Gaze::Camera => "into the lens",
+        });
+        match (b.looks_at.is_empty(), way) {
+            (false, Some(way)) => parts.push(format!("eyes on {}, {way}", b.looks_at)),
+            (false, None) => parts.push(format!("eyes on {}", b.looks_at)),
+            (true, Some(way)) => parts.push(format!("looking {way}")),
+            (true, None) => {}
+        }
+        if parts.is_empty() {
+            continue;
+        }
+        out.push_str(&format!(" {}: {}.", b.name, parts.join(", ")));
+    }
+    if !blocking.foreground.is_empty() {
+        out.push_str(&format!(" Foreground: {}.", blocking.foreground));
+    }
+    if !blocking.background.is_empty() {
+        out.push_str(&format!(" Background: {}.", blocking.background));
+    }
+    out.push('\n');
+    out
 }
 
 /// A film-level or per-shot finding from a deterministic check:
@@ -1985,6 +2179,10 @@ fn has_image(e: &LibraryElement) -> bool {
 /// Context the issue builder needs about one shot.
 struct ShotFacts<'a> {
     shot: &'a Shot,
+    /// The set of the shot's scene ([`Scene::staging`]).
+    ///
+    /// [`Scene::staging`]: crate::production::Scene::staging
+    staging: &'a str,
     source: ShotSource,
     named: Vec<&'a LibraryElement>,
     linked_locations: usize,
@@ -2032,6 +2230,11 @@ fn likely_cause(cat: IssueCategory, f: &ShotFacts<'_>) -> Option<String> {
         IssueCategory::TextOverlay => {
             Some("model rendered on-screen text; ask for no text/subtitles".into())
         }
+        IssueCategory::Eyeline => f
+            .shot
+            .blocking
+            .is_empty()
+            .then(|| "shot has no blocking: nothing says where anyone stands or looks".into()),
         IssueCategory::Artifact => (f.source == ShotSource::VideoTake)
             .then(|| "generation artifact: re-roll the take".into()),
         _ => None,
@@ -2619,6 +2822,13 @@ impl StudioStore {
         self.film_level_issues(&metrics, &windows, &detail.shots, &log, &mut issues);
 
         // 4. Vision critique.
+        let staging_of = |shot: &Shot| -> &str {
+            detail
+                .scenes
+                .iter()
+                .find(|sc| sc.id == shot.scene_id)
+                .map_or("", |sc| sc.staging.as_str())
+        };
         let mut cost = ReviewCost::default();
         let mut vision: Vec<Option<VisionCritique>> = vec![None; windows.len()];
         if opts.vision {
@@ -2635,6 +2845,7 @@ impl StudioStore {
                         }
                         let facts = ShotFacts {
                             shot,
+                            staging: staging_of(shot),
                             source: planned[i].1,
                             named: named_characters(shot, &characters),
                             linked_locations: 0,
@@ -2753,6 +2964,7 @@ impl StudioStore {
                     let shot = &detail.shots[i];
                     let facts = ShotFacts {
                         shot,
+                        staging: staging_of(shot),
                         source: planned[i].1,
                         named: named_characters(shot, &characters),
                         linked_locations: linked_locations(shot, &element_by_id),
@@ -3175,6 +3387,14 @@ impl StudioStore {
             critiqued().count(),
             critiqued().filter(|(_, v)| v.unexpected_people > 0).count(),
         );
+        // Whoever looks at the audience has left the scene, in every shot
+        // they do it: eyelines are a property of the film, like the cast.
+        let lens_stares: u32 = critiqued().map(|(_, v)| v.lens_stares).sum();
+        let eyes_seen = critiqued()
+            .flat_map(|(_, v)| v.people.iter())
+            .filter(|p| p.eyes != EyesOn::Hidden)
+            .count();
+        let eyelines = eyeline_score(eyes_seen, lens_stares as usize);
         let (overall, continuity) = overall_score(
             shots_mean,
             [
@@ -3182,6 +3402,7 @@ impl StudioStore {
                 voice_score,
                 pacing_score,
                 expected_cast,
+                eyelines,
             ],
         );
         let scores = FilmScores {
@@ -3191,6 +3412,8 @@ impl StudioStore {
             pacing: pacing_score,
             continuity,
             expected_cast,
+            eyelines,
+            lens_stares: eyelines.is_some().then_some(lens_stares),
             shots_not_judged: opts
                 .vision
                 .then(|| (shots_out.len() - critiqued().count()) as u32),
@@ -3726,6 +3949,7 @@ impl StudioStore {
             p.push_str(&format!(" Lighting: {}.", shot.lighting_note.trim()));
         }
         p.push_str(&format!("\nDescription: {}\n", shot.description.trim()));
+        p.push_str(&blocking_brief(facts.staging, &shot.blocking));
         if !shot.dialogue_line.trim().is_empty() {
             let off = is_off_screen_speaker(&shot.dialogue_speaker);
             p.push_str(&format!(
@@ -3832,7 +4056,7 @@ impl StudioStore {
                 ));
             }
         }
-        p.push_str("Review the frames: account for every person on screen, then who appears versus who should, wardrobe, location, whether the action matches the description, composition and artifacts.");
+        p.push_str("Review the frames: account for every person on screen and where their eyes are, then who appears versus who should, wardrobe, location, whether the action matches the description, composition and artifacts.");
         refs.extend(shot_refs);
 
         let req = SubmitJobRequest {
@@ -3890,7 +4114,17 @@ impl StudioStore {
                     if let Some(cap) = account.identity_cap {
                         parsed.scores.identity = parsed.scores.identity.min(cap);
                     }
+                    // And everyone's eyes must be somewhere in the scene.
+                    let eyelines = if placeholder {
+                        EyelineAccount::default()
+                    } else {
+                        account_for_eyelines(&shot.blocking, &parsed.people)
+                    };
+                    if let Some(cap) = eyelines.adherence_cap {
+                        parsed.scores.adherence = parsed.scores.adherence.min(cap);
+                    }
                     let mut issues = account.issues;
+                    issues.extend(eyelines.issues);
                     issues.extend(parsed.issues);
                     Ok((
                         VisionCritique {
@@ -3898,6 +4132,7 @@ impl StudioStore {
                             scores: parsed.scores,
                             people: parsed.people,
                             unexpected_people: account.unexpected,
+                            lens_stares: eyelines.lens_stares,
                             people_seen: parsed.people_seen,
                             summary: parsed.summary,
                             provider: job.provider_id.clone(),
@@ -4283,7 +4518,7 @@ pub fn render_markdown(r: &FilmReview) -> String {
     }
     if r.scores.continuity.is_some() {
         s.push_str(&format!(
-            "**Holds together {}/10** — same face across shots {}, one voice per character {}, pacing {}, only the cast on screen {}, people nobody called for {}\n\n",
+            "**Holds together {}/10** — same face across shots {}, one voice per character {}, pacing {}, only the cast on screen {}, people nobody called for {}, eyes in the scene {}, looks into the lens {}\n\n",
             fmt_opt(r.scores.continuity),
             fmt_opt(r.scores.cross_shot_identity),
             fmt_opt(r.scores.voice),
@@ -4291,6 +4526,10 @@ pub fn render_markdown(r: &FilmReview) -> String {
             fmt_opt(r.scores.expected_cast),
             r.scores
                 .unexpected_people
+                .map_or_else(|| "–".to_string(), |n| n.to_string()),
+            fmt_opt(r.scores.eyelines),
+            r.scores
+                .lens_stares
                 .map_or_else(|| "–".to_string(), |n| n.to_string()),
         ));
     }
@@ -4493,6 +4732,7 @@ pub fn render_markdown(r: &FilmReview) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blocking::BlockedSubject;
 
     fn win(start: u64, end: u64, oi: u64, oo: u64) -> ShotWindow {
         ShotWindow {
@@ -4574,6 +4814,7 @@ mod tests {
             sync_strategy: "auto".into(),
             delivery: String::new(),
             plan_source: "parser".into(),
+            blocking: crate::blocking::Blocking::default(),
         }
     }
 
@@ -4826,16 +5067,30 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
             "scores": {"identity": 9, "wardrobe": 9, "location": 9, "adherence": 9,
                        "composition": 9, "artifacts": 9},
             "people": [
-                {"who": "mara", "description": "woman, 40s, grey coat", "matches_reference": "yes"},
-                {"who": "Extra", "description": "dock worker", "matches_reference": "no_reference"},
+                {"who": "mara", "description": "woman, 40s, grey coat", "matches_reference": "yes",
+                 "eyes": "camera"},
+                {"who": "Extra", "description": "dock worker", "matches_reference": "no_reference",
+                 "eyes": "In Scene"},
                 {"who": "the janitor", "description": "man with a mop", "matches_reference": "?"}
             ],
-            "issues": [], "summary": ""
+            "issues": [{"category": "eyeline", "severity": "medium",
+                        "detail": "Jonas looks right; Mara is on his left"}],
+            "summary": ""
         })
         .to_string();
         let p = parse_critic_json(&raw, &cast).expect("parsed");
         let who: Vec<&str> = p.people.iter().map(|x| x.who.as_str()).collect();
         assert_eq!(who, vec!["MARA", PERSON_EXTRA, PERSON_UNKNOWN]);
+        // Where each looks; an answer that does not say is eyes unseen.
+        let eyes: Vec<EyesOn> = p.people.iter().map(|x| x.eyes).collect();
+        assert_eq!(eyes, vec![EyesOn::Camera, EyesOn::InScene, EyesOn::Hidden]);
+        assert_eq!(p.issues[0].0, IssueCategory::Eyeline);
+        // A review saved before eyes were asked about still loads.
+        let old: PersonSeen = serde_json::from_value(json!({
+            "who": "MARA", "description": "", "matches_reference": "yes"
+        }))
+        .expect("older person");
+        assert_eq!(old.eyes, EyesOn::Hidden);
         assert_eq!(p.people[0].matches_reference, RefMatch::Yes);
         assert_eq!(p.people[2].matches_reference, RefMatch::NoReference);
         assert_eq!(p.people_seen[0], "MARA: woman, 40s, grey coat");
@@ -4846,7 +5101,151 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
             who: who.into(),
             description: description.into(),
             matches_reference: m,
+            eyes: EyesOn::Hidden,
         }
+    }
+
+    fn looking(who: &str, eyes: EyesOn) -> PersonSeen {
+        PersonSeen {
+            eyes,
+            ..seen(who, "", RefMatch::Yes)
+        }
+    }
+
+    fn blocked(name: &str, looks_at: &str, gaze: Gaze) -> BlockedSubject {
+        BlockedSubject {
+            name: name.into(),
+            place: "seated at the console".into(),
+            side: Some(FrameSide::Left),
+            looks_at: looks_at.into(),
+            gaze: Some(gaze),
+        }
+    }
+
+    /// The film rendered 2026-12-22: in most shots the characters look into
+    /// the camera, and the review that scored it had no way to say so.
+    #[test]
+    fn a_person_looking_into_the_lens_is_a_high_issue_whatever_the_score() {
+        let blocking = Blocking {
+            subjects: vec![
+                blocked("Mara", "the tide table", Gaze::Down),
+                blocked("Jonas", "Mara", Gaze::ScreenLeft),
+            ],
+            ..Blocking::default()
+        };
+        let acct = account_for_eyelines(
+            &blocking,
+            &[
+                looking("MARA", EyesOn::Camera),
+                looking("Jonas", EyesOn::InScene),
+            ],
+        );
+        assert_eq!((acct.eyes_seen, acct.lens_stares), (2, 1));
+        assert_eq!(acct.adherence_cap, Some(LENS_STARE_ADHERENCE_CAP));
+        assert_eq!(
+            acct.issues,
+            vec![(
+                IssueCategory::Eyeline,
+                Severity::High,
+                "MARA looks into the lens; the shot has them looking at the tide table".into()
+            )]
+        );
+
+        // A shot nobody blocked, a stranger and an extra: the lens is still
+        // not somewhere to look.
+        let acct = account_for_eyelines(
+            &Blocking::default(),
+            &[
+                looking("MARA", EyesOn::Camera),
+                PersonSeen {
+                    description: "man with a mop".into(),
+                    ..looking(PERSON_UNKNOWN, EyesOn::Camera)
+                },
+                looking(PERSON_EXTRA, EyesOn::Camera),
+            ],
+        );
+        assert_eq!((acct.eyes_seen, acct.lens_stares), (3, 3));
+        let said: Vec<&str> = acct.issues.iter().map(|i| i.2.as_str()).collect();
+        assert_eq!(
+            said,
+            vec![
+                "MARA looks into the lens; nothing has them address the camera",
+                "An unrecognised person (man with a mop) looks into the lens; nothing has them address the camera",
+                "An extra looks into the lens; nothing has them address the camera",
+            ]
+        );
+        assert!(acct.issues.iter().all(|i| i.1 == Severity::High));
+    }
+
+    #[test]
+    fn eyeline_accounting_rules() {
+        // Blocked to address the camera: that is the shot.
+        let aside = Blocking {
+            subjects: vec![blocked("Mara", "the audience", Gaze::Camera)],
+            ..Blocking::default()
+        };
+        let acct = account_for_eyelines(&aside, &[looking("MARA", EyesOn::Camera)]);
+        assert_eq!((acct.eyes_seen, acct.lens_stares), (1, 0));
+        assert_eq!(acct.adherence_cap, None);
+        assert!(acct.issues.is_empty());
+
+        // Eyes nobody could see are neither in the scene nor out of it.
+        let acct = account_for_eyelines(
+            &Blocking::default(),
+            &[
+                looking("MARA", EyesOn::Hidden),
+                looking("JONAS", EyesOn::InScene),
+            ],
+        );
+        assert_eq!(
+            acct,
+            EyelineAccount {
+                eyes_seen: 1,
+                ..EyelineAccount::default()
+            }
+        );
+        assert_eq!(account_for_eyelines(&aside, &[]), EyelineAccount::default());
+
+        // The score is the share of eyes seen that stay in the scene.
+        assert_eq!(eyeline_score(0, 0), None);
+        assert_eq!(eyeline_score(4, 0), Some(10.0));
+        assert_eq!(eyeline_score(4, 3), Some(2.5));
+        assert_eq!(eyeline_score(2, 5), Some(0.0));
+    }
+
+    #[test]
+    fn the_critic_is_told_how_the_shot_is_blocked() {
+        assert_eq!(blocking_brief("", &Blocking::default()), "");
+        let blocking = Blocking {
+            camera: "low over the console, facing both of them".into(),
+            subjects: vec![
+                blocked("Mara", "the tide table", Gaze::Down),
+                BlockedSubject {
+                    name: "Jonas".into(),
+                    side: Some(FrameSide::Right),
+                    looks_at: "Mara".into(),
+                    ..BlockedSubject::default()
+                },
+                BlockedSubject {
+                    name: "Keeper".into(),
+                    ..BlockedSubject::default()
+                },
+            ],
+            foreground: String::new(),
+            background: "the door".into(),
+        };
+        assert_eq!(
+            blocking_brief(" The console runs under the window. ", &blocking),
+            "The set: The console runs under the window.\n\
+             Blocking: the camera is low over the console, facing both of them. \
+             Mara: seated at the console, on the left of frame, eyes on the tide table, downward. \
+             Jonas: on the right of frame, eyes on Mara. Background: the door.\n"
+        );
+        // A set with no blocking is still worth knowing.
+        assert_eq!(
+            blocking_brief("The console runs under the window.", &Blocking::default()),
+            "The set: The console runs under the window.\n"
+        );
     }
 
     fn expects(name: &str, speaks: bool) -> ExpectedPerson {
@@ -4957,6 +5356,24 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
             schema["properties"]["people"]["items"]["properties"]["who"]["enum"],
             json!(["MARA", "JONAS", "extra", "unknown"])
         );
+        // Everyone's eyes are somewhere, from a closed list.
+        let person = &schema["properties"]["people"]["items"];
+        assert_eq!(
+            person["properties"]["eyes"]["enum"],
+            json!(["camera", "in_scene", "hidden"])
+        );
+        assert!(
+            person["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("eyes"))
+        );
+        assert!(
+            schema["properties"]["issues"]["items"]["properties"]["category"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("eyeline"))
+        );
     }
 
     /// Live render 2026-12-22: the scene plan put MARA alone in her
@@ -5000,11 +5417,16 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
         assert_eq!(calls_for(&close_up), ["MARA"]);
         let facts = ShotFacts {
             shot: &close_up,
+            staging: "",
             source: ShotSource::VideoTake,
             named: named_characters(&close_up, &cast),
             linked_locations: 0,
             refs_dropped: false,
         };
+        // Nobody blocked this shot, so nothing told the model where to look.
+        assert!(
+            likely_cause(IssueCategory::Eyeline, &facts).is_some_and(|c| c.contains("no blocking"))
+        );
         let cause = likely_cause(IssueCategory::Identity, &facts).unwrap_or_default();
         assert!(!cause.contains("not linked"), "{cause}");
 
@@ -5634,6 +6056,154 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
         );
     }
 
+    /// The film rendered 2026-12-22: in most shots the characters look into
+    /// the camera. A critic pleased with the picture cannot pass that, and
+    /// the film's scores say how much of it there is.
+    #[tokio::test]
+    async fn a_generous_critic_cannot_pass_a_stare_into_the_lens() {
+        use crate::production::CreateVideoRequest;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = StudioStore::open_in_dir(dir.path().join("studio")).expect("store");
+        store.set_demo_providers(true);
+        let secrets = SecretStore::isolated_file(dir.path().join("secrets.env"));
+        let answer = json!({
+            "scores": {"identity": 9, "wardrobe": 9, "location": 9, "adherence": 10,
+                       "composition": 9, "artifacts": 9},
+            "people": [{"who": "Mara", "description": "woman, 40s, yellow raincoat",
+                        "matches_reference": "yes", "eyes": "camera"}],
+            "issues": [],
+            "summary": "A fine portrait."
+        })
+        .to_string();
+        let critic = crate::generation::tests::anthropic_mock(&answer).await;
+        store
+            .set_base_url_override("anthropic", &critic.base_url)
+            .unwrap();
+        store
+            .connect_key(&secrets, "sk-ant-api03-test-key", None)
+            .await
+            .expect("critic connects");
+
+        let proj = store.create_project("Harbor Light").expect("project");
+        let video = store
+            .create_video(CreateVideoRequest {
+                project_id: proj.id.clone(),
+                title: "Harbor Light".to_string(),
+                synopsis: String::new(),
+                script_text: "INT. HARBOR OFFICE - NIGHT\n\nMARA\nNothing out there.\n\nMARA\nI looked twice.\n"
+                    .to_string(),
+            })
+            .expect("video");
+        let detail = store
+            .analyze_and_populate_video(&video.id, true)
+            .expect("analyze")
+            .detail;
+        assert_eq!(detail.shots.len(), 2);
+        // The first shot is blocked, in a set; the second is as parsed.
+        let blocking = Blocking {
+            camera: "across the console".into(),
+            subjects: vec![BlockedSubject {
+                name: "Mara".into(),
+                place: "seated at the console".into(),
+                side: Some(FrameSide::Left),
+                looks_at: "the radar screen".into(),
+                gaze: Some(Gaze::Down),
+            }],
+            ..Blocking::default()
+        };
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE shots SET blocking_json = ?2 WHERE id = ?1",
+                rusqlite::params![detail.shots[0].id, blocking.to_column()],
+            )
+            .unwrap();
+        store
+            .set_scene_staging(&detail.scenes[0].id, "The console runs under the window.")
+            .expect("set");
+
+        let review = store
+            .review_video(
+                &secrets,
+                &video.id,
+                ReviewOptions {
+                    out_dir: Some(dir.path().join("out")),
+                    ..ReviewOptions::default()
+                },
+            )
+            .await
+            .expect("review");
+
+        for shot in &review.shots {
+            let v = shot.vision.as_ref().expect("critique");
+            assert_eq!(v.lens_stares, 1);
+            assert_eq!(v.people[0].eyes, EyesOn::Camera);
+            assert!(
+                v.scores.adherence <= LENS_STARE_ADHERENCE_CAP,
+                "the critic said 10, the account says otherwise: {}",
+                v.scores.adherence
+            );
+        }
+        let said = |n: u32| -> Vec<&ReviewIssue> {
+            review
+                .issues
+                .iter()
+                .filter(|i| i.shot_number == Some(n) && i.category == IssueCategory::Eyeline)
+                .collect()
+        };
+        let first = said(detail.shots[0].shot_number);
+        assert_eq!(first.len(), 1, "{:#?}", review.issues);
+        assert_eq!(first[0].severity, Severity::High);
+        assert_eq!(
+            first[0].detail,
+            "Mara looks into the lens; the shot has them looking at the radar screen"
+        );
+        assert_eq!(first[0].likely_cause, None);
+        let second = said(detail.shots[1].shot_number);
+        assert_eq!(
+            second[0].detail,
+            "Mara looks into the lens; nothing has them address the camera"
+        );
+        assert!(
+            second[0]
+                .likely_cause
+                .as_deref()
+                .is_some_and(|c| c.contains("no blocking")),
+            "{:?}",
+            second[0]
+        );
+        // Two people seen, both looking at the audience.
+        assert_eq!(review.scores.eyelines, Some(0.0));
+        assert_eq!(review.scores.lens_stares, Some(2));
+        let md = render_markdown(&review);
+        assert!(
+            md.contains("eyes in the scene 0.0, looks into the lens 2"),
+            "{md}"
+        );
+
+        // The critic is told how the blocked shot is blocked, and only it.
+        let sent: Vec<String> = critic
+            .requests_to("/v1/messages")
+            .into_iter()
+            .map(|r| r.json().to_string())
+            .collect();
+        let blocked: Vec<&String> = sent.iter().filter(|b| b.contains("Blocking:")).collect();
+        assert_eq!(blocked.len(), 1, "{sent:#?}");
+        assert!(
+            blocked[0].contains("Mara: seated at the console, on the left of frame, eyes on the radar screen, downward."),
+            "{}",
+            blocked[0]
+        );
+        assert!(
+            sent.iter()
+                .filter(|b| b.contains("Description:"))
+                .all(|b| b.contains("The set: The console runs under the window.")),
+            "{sent:#?}"
+        );
+    }
+
     /// The critic is shown the whole cast, must name every person, and a
     /// stranger in the lead's close-up is a High issue even when the critic
     /// itself scores identity 10 (as it did for the 2026-12-17 render).
@@ -6173,6 +6743,7 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
         store
             .update_shot(UpdateShotRequest {
                 sync_strategy: None,
+                blocking: None,
                 shot_id: shot.id.clone(),
                 title: shot.title.clone(),
                 description: shot.description.clone(),

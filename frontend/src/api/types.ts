@@ -126,6 +126,37 @@ export type BatchStatus = "running" |
 /**  Waiting on the user: the provider's account can't be used. */
 "held" | "completed" | "stopped" | "failed";
 
+/**  One person in a shot: where they are and what they look at. */
+export type BlockedSubject = {
+	/**  The character's name, as the cast list spells it. */
+	name: string,
+	/**
+	 *  Where they are in the set and what they are at, on or holding
+	 *  ("seated at the radar console, pencil in her right hand").
+	 */
+	place?: string,
+	/**  Their side of the frame. `None`: not decided. */
+	side?: FrameSide | null,
+	/**
+	 *  What their eyes are on: a person by name, or a thing in the set
+	 *  ("the radar screen in front of her").
+	 */
+	looks_at?: string,
+	/**  Which way that is on screen. `None`: not decided. */
+	gaze?: Gaze | null,
+};
+
+/**  Where the camera and everyone in a shot stand, inside the scene's set. */
+export type Blocking = {
+	/**  Where the camera stands in the set and what it faces. */
+	camera?: string,
+	subjects?: BlockedSubject[],
+	/**  What is nearest the camera. */
+	foreground?: string,
+	/**  What is behind the subjects from where the camera stands. */
+	background?: string,
+};
+
 /**  Studio spend & budget ledger summary. */
 export type BudgetSummary = {
 	limit_cents: number,
@@ -479,6 +510,9 @@ export type FilmCallSheet = {
 	gap: GapLine | null,
 };
 
+/**  The side of the frame a person is on. */
+export type FrameSide = "left" | "center" | "right";
+
 /**
  *  Needs the film uses that nobody is on, and the fewest connections that
  *  would cover them.
@@ -507,6 +541,17 @@ export type GateItem = {
 	sample_text: string | null,
 	sample_asset_id: string | null,
 };
+
+/**  Which way a person's eyes go, as the audience sees it. */
+export type Gaze = 
+/**  Toward the left edge of the frame. */
+"screen_left" | 
+/**  Toward the right edge of the frame. */
+"screen_right" | "down" | "up" | 
+/**  Turned away from the camera, toward the back of the set. */
+"away" | 
+/**  Into the lens. Only when the script has them address the audience. */
+"camera";
 
 /**  Combined result of generating a new Take for a Shot. */
 export type GeneratedTakeResult = {
@@ -1097,6 +1142,12 @@ export type Scene = {
 	location_name: string,
 	time_of_day: string,
 	summary: string,
+	/**
+	 *  The set: where the scene's fixed things are (the desk, the window,
+	 *  the door), with nobody in it, so every shot of the scene is drawn in
+	 *  the same room. From the scene plan or set by hand.
+	 */
+	staging?: string,
 	created_at_ms: string,
 	updated_at_ms: string,
 };
@@ -1197,6 +1248,11 @@ export type Shot = {
 	 *  `scene_plan` (the script supervisor pass) or `manual` (edited by hand).
 	 */
 	plan_source?: string,
+	/**
+	 *  Where the camera and each person stand in the scene's set, and what
+	 *  each looks at. Empty: the shot is drawn from its description alone.
+	 */
+	blocking?: Blocking,
 };
 
 /**  A line the character speaks, to read against. */
@@ -1401,6 +1457,8 @@ export type UpdateShotRequest = {
 	linkedCollectionIds?: string[],
 	/**  `auto`, `joint` or `split`; omitted = unchanged. */
 	syncStrategy?: string | null,
+	/**  Where everyone stands and looks; omitted = unchanged. */
+	blocking?: Blocking | null,
 };
 
 /**  Request payload to create or update a Creative Direction layer. */

@@ -61,6 +61,7 @@ import type {
   ScreenplayDraft,
   ScriptBreakdownResult,
   ServerConnection,
+  Scene,
   Shot,
   StudioSettings,
   StylePreset,
@@ -554,6 +555,8 @@ export const api = {
     callApi<Shot>("update_shot", req as unknown as Record<string, unknown>),
   setShotStill: (shotId: string, assetId: string) =>
     callApi<Shot>("set_shot_still", { shotId, assetId }),
+  setSceneStaging: (sceneId: string, staging: string) =>
+    callApi<Scene>("set_scene_staging", { sceneId, staging }),
   generateShotStill: (shotId: string, confirmPaid = false) =>
     callApi<Shot>("generate_shot_still", { shotId, confirmPaid }),
   renderVideoAnimatic: (videoId: string) =>

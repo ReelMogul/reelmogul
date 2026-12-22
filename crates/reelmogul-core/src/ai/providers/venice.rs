@@ -904,21 +904,34 @@ pub async fn text(
         authed(ctx, ctx.http.post(ctx.url("chat/completions")).json(&body))?,
     )
     .await?;
+    let tokens = |p: &str| resp.pointer(p).and_then(Value::as_u64).unwrap_or(0) as u32;
+    let reason = resp
+        .pointer("/choices/0/finish_reason")
+        .and_then(Value::as_str)
+        .unwrap_or("none");
     let text = resp
         .pointer("/choices/0/message/content")
         .and_then(Value::as_str)
-        .filter(|t| !t.trim().is_empty())
-        .ok_or_else(|| {
-            let reason = resp
-                .pointer("/choices/0/finish_reason")
-                .and_then(Value::as_str)
-                .unwrap_or("none");
-            upstream(format!(
-                "Venice returned no text (finish reason: {reason})."
-            ))
-        })?
-        .to_string();
-    let tokens = |p: &str| resp.pointer(p).and_then(Value::as_u64).unwrap_or(0) as u32;
+        .unwrap_or("");
+    if reason == "length" {
+        // A caller that set its own limit on free text may want the partial
+        // answer; structured output is unusable once cut off. A model that
+        // thinks before it writes spends the same limit on both, so the
+        // answer can stop anywhere, or before its first word.
+        let caller_limited = req.max_output_tokens > 0 && req.json_schema.is_none();
+        if !caller_limited || text.trim().is_empty() {
+            return Err(upstream(format!(
+                "Venice's response was cut off at the output limit ({} tokens).",
+                tokens("/usage/completion_tokens")
+            )));
+        }
+    }
+    if text.trim().is_empty() {
+        return Err(upstream(format!(
+            "Venice returned no text (finish reason: {reason})."
+        )));
+    }
+    let text = text.to_string();
     Ok(TextOutput {
         text,
         model: resp["model"].as_str().unwrap_or(&spec.model_id).to_string(),
@@ -2076,6 +2089,48 @@ mod tests {
         assert_eq!(v.failure, Some(ProviderFailureKind::Network));
     }
 
+    /// Live 2026-12-22: a scene plan came back from a thinking model as the
+    /// first third of its JSON, finish reason `length`, and was handed on as
+    /// the answer. Structured output is unusable once cut off, so it is a
+    /// failure that says so; free text the caller limited may be wanted.
+    #[tokio::test]
+    async fn an_answer_cut_off_at_the_limit_is_not_passed_off_as_whole() {
+        let cut = |content: &str| {
+            MockRoute::json(
+                "POST",
+                "/api/v1/chat/completions",
+                200,
+                json!({"model": "grok-4-7",
+                       "choices": [{"message": {"content": content}, "finish_reason": "length"}],
+                       "usage": {"prompt_tokens": 120, "completion_tokens": 10000}}),
+            )
+        };
+        let ask = |schema: Option<Value>| TextRequest {
+            system: None,
+            prompt: "Plan the scene.".into(),
+            images: vec![],
+            json_schema: schema,
+            max_output_tokens: 10_000,
+        };
+        let mock = MockProvider::start(vec![cut("{\"set\": \"The console runs un")]).await;
+        let err = text(
+            &ctx(&mock.base_url),
+            &spec("grok-4-7"),
+            &ask(Some(json!({"type": "object"}))),
+        )
+        .await
+        .unwrap_err();
+        let said = err.to_string();
+        assert!(said.contains("cut off"), "{said}");
+        assert!(said.contains("10000"), "{said}");
+
+        let mock = MockProvider::start(vec![cut("Once upon a tide, the harbor")]).await;
+        let out = text(&ctx(&mock.base_url), &spec("grok-4-7"), &ask(None))
+            .await
+            .unwrap();
+        assert_eq!(out.text, "Once upon a tide, the harbor");
+    }
+
     #[tokio::test]
     async fn text_sends_openai_shape_and_reads_cost() {
         let mock = MockProvider::start(vec![MockRoute::json(
@@ -2193,7 +2248,7 @@ mod tests {
         assert_eq!(sent["images"][0], "data:image/png;base64,AQID");
         let prompt = sent["prompt"].as_str().unwrap();
         assert!(
-            prompt.contains("Image 1 is the character Mara."),
+            prompt.contains("Image 1 is the character Mara, for their appearance only"),
             "{prompt}"
         );
         assert!(
@@ -2357,11 +2412,11 @@ mod tests {
             "{prompt}"
         );
         assert!(
-            prompt.contains("Image 2 is the character Mara."),
+            prompt.contains("Image 2 is the character Mara, for their appearance only"),
             "{prompt}"
         );
         assert!(
-            prompt.contains("Image 4 is the character Ilya."),
+            prompt.contains("Image 4 is the character Ilya, for their appearance only"),
             "{prompt}"
         );
         assert!(!prompt.contains("Harbor office"), "{prompt}");
@@ -2412,7 +2467,7 @@ mod tests {
         assert!(sent.get("image_url").is_none());
         let prompt = sent["prompt"].as_str().unwrap();
         assert!(
-            prompt.contains("Image 1 is the character Mara."),
+            prompt.contains("Image 1 is the character Mara, for their appearance only"),
             "{prompt}"
         );
         assert!(prompt.contains("Sound: none."), "{prompt}");

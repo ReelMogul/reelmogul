@@ -1190,7 +1190,7 @@ mod tests {
         let b = mock.requests_to("/v1/images/edits")[0].json();
         assert_eq!(
             b["prompt"],
-            "Mara on the pier.\nImage 1 is the character Mara. Image 2 is the location Pier, for the setting only: leave out anyone pictured in it."
+            "Mara on the pier.\nImage 1 is the character Mara, for their appearance only: how they stand and where they look come from the description, not from this picture. Image 2 is the location Pier, for the setting only: leave out anyone pictured in it."
         );
         assert_eq!(
             b["images"],

@@ -443,6 +443,14 @@ pub struct JobExtras {
     pub speech_lines: Vec<SpeechLine>,
     pub system: Option<String>,
     pub json_schema: Option<serde_json::Value>,
+    /// A longer answer than the default allows, for a text job that needs
+    /// the room (a scene plan grows with its shots). `None`: the default.
+    pub max_output_tokens: Option<u32>,
+    /// What the answer is likely to take, when `max_output_tokens` is
+    /// headroom (for a model that thinks before it writes) and not what is
+    /// expected to be spent. The job is priced on this. `None`: priced on
+    /// the whole allowance.
+    pub likely_output_tokens: Option<u32>,
     pub aspect_ratio: Option<String>,
     /// For video takes: what the embedded audio is for (`dialogue` when the
     /// clip speaks the line, `ambient` otherwise). Stored with the job so a
@@ -522,6 +530,10 @@ struct StoredJobParams {
     system: Option<String>,
     #[serde(default)]
     json_schema: Option<serde_json::Value>,
+    /// The longer answer a job asked for, so a re-run is not cut short
+    /// where the first run was not.
+    #[serde(default)]
+    max_output_tokens: Option<u32>,
     #[serde(default)]
     labeled_refs: Vec<StoredRef>,
     /// Replay-cache key when the generation cache is enabled.
@@ -1833,7 +1845,9 @@ impl StudioStore {
                     req.modality,
                     &prompt,
                     op.duration(),
-                    op.max_output_tokens(),
+                    extras
+                        .likely_output_tokens
+                        .unwrap_or_else(|| op.max_output_tokens()),
                 ),
             )
         });
@@ -1854,6 +1868,7 @@ impl StudioStore {
             audio_role: extras.audio_role.clone(),
             system: extras.system.clone(),
             json_schema: extras.json_schema.clone(),
+            max_output_tokens: extras.max_output_tokens,
             speech_voices: (!extras.speech_lines.is_empty()).then(|| {
                 extras
                     .speech_lines
@@ -2141,11 +2156,13 @@ impl StudioStore {
                 prompt: prompt.to_string(),
                 images: references,
                 json_schema: extras.json_schema.clone(),
-                max_output_tokens: if extras.json_schema.is_some() {
-                    4000
-                } else {
-                    8000
-                },
+                max_output_tokens: extras.max_output_tokens.unwrap_or(
+                    if extras.json_schema.is_some() {
+                        4000
+                    } else {
+                        8000
+                    },
+                ),
             }),
             Modality::Image => Operation::Image(ImageRequest {
                 prompt: prompt.to_string(),
@@ -2807,6 +2824,7 @@ impl StudioStore {
                 .collect(),
             system: p.system.clone(),
             json_schema: p.json_schema.clone(),
+            max_output_tokens: p.max_output_tokens,
             audio_role: p.audio_role.clone(),
             ..JobExtras::default()
         };
@@ -4385,7 +4403,7 @@ pub(crate) mod tests {
             assert!(body.contains("MARA (low, warm, slight rasp)"), "{body}");
             assert!(body.contains("Image 1 is the opening frame"), "{body}");
             assert!(
-                !body.contains("Action/Dialogue"),
+                !body.contains("mid-sentence"),
                 "dialogue only via the audio intent"
             );
             assert_eq!(
@@ -4647,6 +4665,7 @@ pub(crate) mod tests {
             sync_strategy: "auto".into(),
             delivery: String::new(),
             plan_source: "parser".into(),
+            blocking: crate::blocking::Blocking::default(),
         };
         // Auto never lets the video model pick the voice, even when it could.
         assert!(!plan_shot_sync(&shot, &omni).unwrap().joint);

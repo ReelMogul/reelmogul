@@ -809,8 +809,8 @@ impl StudioStore {
                 let new_scid = next_id(&tx, "scn", now_ms)?;
                 tx.execute(
                     "INSERT INTO scenes (
-                        id, video_id, scene_number, heading, location_name, time_of_day, summary, created_at_ms, updated_at_ms
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+                        id, video_id, scene_number, heading, location_name, time_of_day, summary, created_at_ms, updated_at_ms, staging
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9)",
                     params![
                         new_scid,
                         new_vid,
@@ -820,6 +820,10 @@ impl StudioStore {
                         sc.time_of_day,
                         sc.summary,
                         now_str,
+                        crate::blocking::clean_text(
+                            &sc.staging,
+                            crate::blocking::MAX_STAGING_CHARS
+                        ),
                     ],
                 )?;
                 scene_map.insert(sc.id.clone(), (new_scid, new_vid.clone()));
@@ -860,8 +864,8 @@ impl StudioStore {
                         lens_mm, lighting_note, duration_ms, still_asset_id,
                         linked_element_ids_json, linked_collection_ids_json,
                         is_stale, stale_reason, created_at_ms, updated_at_ms, sync_strategy,
-                        delivery, plan_source
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?19, ?20, ?21, ?22)",
+                        delivery, plan_source, blocking_json
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?19, ?20, ?21, ?22, ?23)",
                     params![
                         new_shid,
                         new_scid,
@@ -891,6 +895,7 @@ impl StudioStore {
                             s @ ("scene_plan" | "manual") => s,
                             _ => "parser",
                         },
+                        sh.blocking.cleaned().to_column(),
                     ],
                 )?;
                 shot_map.insert(sh.id.clone(), (new_shid, new_vid.clone()));
@@ -1814,6 +1819,31 @@ mod tests {
             .assemble_video_master(&video.id)
             .expect("assemble master");
 
+        // A scene's set and a shot's blocking travel with the project.
+        let blocked = crate::blocking::Blocking {
+            camera: "from the hatch, facing the scope".into(),
+            subjects: vec![crate::blocking::BlockedSubject {
+                name: "Captain Mara".into(),
+                place: "seated at the scope".into(),
+                side: Some(crate::blocking::FrameSide::Left),
+                looks_at: "the scope's screen".into(),
+                gaze: Some(crate::blocking::Gaze::Down),
+            }],
+            foreground: String::new(),
+            background: "the long window".into(),
+        };
+        {
+            let conn = src_store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE shots SET blocking_json = ?2 WHERE id = ?1",
+                rusqlite::params![detail.shots[0].id, blocked.to_column()],
+            )
+            .unwrap();
+        }
+        src_store
+            .set_scene_staging(&detail.scenes[0].id, "The scope faces the long window.")
+            .expect("set");
+
         // Export .rmproject & .rmlibrary
         let proj_zip = src_dir.path().join("orbital.rmproject");
         let zip_len = src_store
@@ -1856,6 +1886,19 @@ mod tests {
         assert_eq!(sheet.cast_state, crate::casting::CastState::Cast);
         assert_eq!(imported.project.name, "Orbital Lighthouse");
         assert_eq!(imported.imported_videos, 1);
+        let dst_detail = dst_store
+            .get_video_detail(
+                &dst_store
+                    .list_videos(&imported.project.id)
+                    .expect("dst videos")[0]
+                    .id,
+            )
+            .expect("dst detail");
+        assert_eq!(
+            dst_detail.scenes[0].staging,
+            "The scope faces the long window."
+        );
+        assert_eq!(dst_detail.shots[0].blocking, blocked);
         assert!(imported.imported_shots >= 2);
         assert_eq!(imported.imported_takes, 1);
         assert!(imported.imported_blobs >= 2);

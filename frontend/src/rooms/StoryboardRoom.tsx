@@ -26,6 +26,14 @@ import type {
   Video,
   VideoDetail,
 } from "../api/types";
+import {
+  BlockingEditor,
+  type BlockingDraft,
+  blockingDraft,
+  blockingToSend,
+  oneLine,
+  sameBlocking,
+} from "../components/BlockingEditor";
 import { CastNotice } from "../components/character/CastNotice";
 import { authorizeGenerationSpend } from "../lib/confirmSpend";
 import type { RoomId } from "../lib/rooms";
@@ -77,6 +85,11 @@ export function StoryboardRoom({
   const [dialogueSpeaker, setDialogueSpeaker] = useState("");
   const [dialogueLine, setDialogueLine] = useState("");
   const [linkedElementIds, setLinkedElementIds] = useState<string[]>([]);
+  // Where everyone stands and looks in the shot, and the scene's set.
+  const [blocking, setBlocking] = useState<BlockingDraft>(() =>
+    blockingDraft(null),
+  );
+  const [stagingDraft, setStagingDraft] = useState("");
 
   const [generatingShotId, setGeneratingShotId] = useState<string | null>(null);
   const [generatingBatch, setGeneratingBatch] = useState(false);
@@ -184,8 +197,22 @@ export function StoryboardRoom({
       setDialogueSpeaker(selectedShot.dialogue_speaker);
       setDialogueLine(selectedShot.dialogue_line);
       setLinkedElementIds(selectedShot.linked_element_ids);
+      setBlocking(blockingDraft(selectedShot.blocking));
     }
   }, [selectedShot?.id, selectedShot?.updated_at_ms]);
+
+  // The set belongs to the scene: every shot in it shows the same one.
+  const selectedScene =
+    detail?.scenes.find((sc) => sc.id === selectedShot?.scene_id) ?? null;
+  const savedStaging = selectedScene?.staging ?? "";
+  useEffect(() => {
+    setStagingDraft(savedStaging);
+  }, [selectedScene?.id, savedStaging]);
+  const stagingChanged =
+    selectedScene !== null && oneLine(stagingDraft) !== oneLine(savedStaging);
+  const linkedCastNames = elements
+    .filter((el) => el.kind === "character" && linkedElementIds.includes(el.id))
+    .map((el) => el.name);
 
   const handleSaveShot = async () => {
     if (!selectedShot || !activeProject || savingShot) return;
@@ -198,10 +225,20 @@ export function StoryboardRoom({
       500,
       Math.min(30000, Math.round(Number(durationMsInput) || 2500)),
     );
+    // Blocking is sent only when it was edited: an edit makes the shot one
+    // the filmmaker set by hand.
+    const blockingChanged = !sameBlocking(
+      blocking,
+      blockingDraft(selectedShot.blocking),
+    );
+    const sceneForSet = stagingChanged ? selectedScene : null;
     setSavingShot(true);
     setError(null);
     setNotice(null);
     try {
+      if (sceneForSet) {
+        await api.setSceneStaging(sceneForSet.id, stagingDraft);
+      }
       await api.updateShot({
         shotId: selectedShot.id,
         title,
@@ -215,6 +252,7 @@ export function StoryboardRoom({
         durationMs: parsedDuration,
         linkedElementIds,
         linkedCollectionIds: selectedShot.linked_collection_ids,
+        ...(blockingChanged ? { blocking: blockingToSend(blocking) } : {}),
       });
       if (
         !mountedRef.current ||
@@ -222,7 +260,11 @@ export function StoryboardRoom({
       ) {
         return;
       }
-      setNotice(`Saved Shot #${selectedShot.shot_number} specifications.`);
+      setNotice(
+        sceneForSet
+          ? `Saved Shot #${selectedShot.shot_number} specifications and the set for Scene ${sceneForSet.scene_number}.`
+          : `Saved Shot #${selectedShot.shot_number} specifications.`,
+      );
       await loadRef.current(selectedVideoIdRef.current);
     } catch (err) {
       if (
@@ -419,6 +461,17 @@ export function StoryboardRoom({
   };
 
   const toggleLinkedElement = (elemId: string) => {
+    // Someone taken out of the shot is not blocked in it either.
+    const unlinked = linkedElementIds.includes(elemId)
+      ? elements.find((el) => el.id === elemId)
+      : undefined;
+    if (unlinked?.kind === "character") {
+      const name = unlinked.name.toLowerCase();
+      setBlocking((prev) => ({
+        ...prev,
+        subjects: prev.subjects.filter((s) => s.name.toLowerCase() !== name),
+      }));
+    }
     setLinkedElementIds((prev) =>
       prev.includes(elemId)
         ? prev.filter((id) => id !== elemId)
@@ -690,7 +743,7 @@ export function StoryboardRoom({
             {selectedShot && (
               <div
                 data-testid="shot-inspector"
-                className="rm-card sticky top-4 space-y-4 rounded-2xl p-5"
+                className="rm-card sticky top-4 max-h-[calc(100vh-2rem)] space-y-4 overflow-y-auto rounded-2xl p-5"
               >
                 <div className="flex items-center justify-between gap-2">
                   <div>
@@ -943,6 +996,16 @@ export function StoryboardRoom({
                       </div>
                     </div>
                   )}
+
+                  <BlockingEditor
+                    sceneLabel={`Scene ${selectedScene?.scene_number ?? 1}`}
+                    staging={stagingDraft}
+                    stagingChanged={stagingChanged}
+                    onStagingChange={setStagingDraft}
+                    blocking={blocking}
+                    onChange={setBlocking}
+                    castNames={linkedCastNames}
+                  />
 
                   <button
                     type="button"

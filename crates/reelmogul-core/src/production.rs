@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 
 use crate::ai::RefRole;
+use crate::blocking::{Blocking, MAX_STAGING_CHARS, clean_text};
 use crate::error::CoreError;
 use crate::generation::LabeledRef;
 use crate::library::{CreateElementRequest, ElementKind};
@@ -54,6 +55,11 @@ pub struct Scene {
     pub location_name: String,
     pub time_of_day: String,
     pub summary: String,
+    /// The set: where the scene's fixed things are (the desk, the window,
+    /// the door), with nobody in it, so every shot of the scene is drawn in
+    /// the same room. From the scene plan or set by hand.
+    #[serde(default)]
+    pub staging: String,
     pub created_at_ms: String,
     pub updated_at_ms: String,
 }
@@ -94,6 +100,10 @@ pub struct Shot {
     /// `scene_plan` (the script supervisor pass) or `manual` (edited by hand).
     #[serde(default = "default_plan_source")]
     pub plan_source: String,
+    /// Where the camera and each person stand in the scene's set, and what
+    /// each looks at. Empty: the shot is drawn from its description alone.
+    #[serde(default)]
+    pub blocking: Blocking,
 }
 
 fn default_sync_strategy() -> String {
@@ -217,6 +227,9 @@ pub struct UpdateShotRequest {
     /// `auto`, `joint` or `split`; omitted = unchanged.
     #[serde(default)]
     pub sync_strategy: Option<String>,
+    /// Where everyone stands and looks; omitted = unchanged.
+    #[serde(default)]
+    pub blocking: Option<Blocking>,
 }
 
 fn default_framing() -> String {
@@ -1242,11 +1255,18 @@ impl StudioStore {
                 params![req.shot_id, strategy],
             )?;
         }
+        if let Some(blocking) = &req.blocking {
+            tx.execute(
+                "UPDATE shots SET blocking_json = ?2 WHERE id = ?1",
+                params![req.shot_id, blocking.cleaned().to_column()],
+            )?;
+        }
         // Once the filmmaker edits what the shot shows (its picture, its
-        // line, who is in it), their edit stands for it. A change of length
-        // or lens leaves the plan's word on that as it was.
+        // line, who is in it, where they stand and look), their edit stands
+        // for it. A change of length or lens leaves the plan's word on that
+        // as it was.
         let mut shot = load_shot(&tx, &req.shot_id)?;
-        let shows_the_same = before.is_some_and(|was| {
+        let shows_the_same = before.as_ref().is_some_and(|was| {
             let cast = |ids: &[String]| {
                 let mut ids = ids.to_vec();
                 ids.sort();
@@ -1255,6 +1275,7 @@ impl StudioStore {
             was.description == shot.description
                 && was.dialogue_speaker == shot.dialogue_speaker
                 && was.dialogue_line == shot.dialogue_line
+                && was.blocking == shot.blocking
                 && cast(&was.linked_element_ids) == cast(&shot.linked_element_ids)
         });
         if !shows_the_same {
@@ -1263,6 +1284,18 @@ impl StudioStore {
                 params![req.shot_id],
             )?;
             shot.plan_source = "manual".to_string();
+        }
+        // Where people stand or look changed: the still shows them where
+        // they were. (The plan does the same when it moves someone.)
+        let moved = before.is_some_and(|was| was.blocking != shot.blocking);
+        if moved && shot.still_asset_id.is_some() {
+            let why = "Where people stand or look changed: redo the still";
+            tx.execute(
+                "UPDATE shots SET is_stale = 1, stale_reason = ?2 WHERE id = ?1",
+                params![req.shot_id, why],
+            )?;
+            shot.is_stale = true;
+            shot.stale_reason = Some(why.to_string());
         }
         // Selective staleness: editing this shot invalidates ONLY this shot's takes
         // and its parent video's master assembly — untouched shots stay fresh!
@@ -1275,6 +1308,51 @@ impl StudioStore {
         )?;
         tx.commit()?;
         Ok(shot)
+    }
+
+    /// Sets a scene's set by hand: where its fixed things are, with nobody
+    /// in it. Every shot of the scene is drawn in it, so the
+    /// stills and takes already made for them no longer show the scene.
+    pub fn set_scene_staging(&self, scene_id: &str, staging: &str) -> Result<Scene, CoreError> {
+        let staging = clean_text(staging, MAX_STAGING_CHARS);
+        let now_str = unix_millis().to_string();
+        let mut conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let found: Option<(String, String)> = tx
+            .query_row(
+                "SELECT video_id, staging FROM scenes WHERE id = ?1",
+                params![scene_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((video_id, was)) = found else {
+            return Err(CoreError::NotFound(format!("scene {scene_id}")));
+        };
+        if was != staging {
+            tx.execute(
+                "UPDATE scenes SET staging = ?2, updated_at_ms = ?3 WHERE id = ?1",
+                params![scene_id, staging, now_str],
+            )?;
+            let why = "The scene's set changed";
+            let shot_ids: Vec<String> = tx
+                .prepare("SELECT id FROM shots WHERE scene_id = ?1 AND still_asset_id IS NOT NULL")?
+                .query_map(params![scene_id], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for shot_id in shot_ids {
+                tx.execute(
+                    "UPDATE shots SET is_stale = 1, stale_reason = ?2 WHERE id = ?1",
+                    params![shot_id, format!("{why}: redo the still")],
+                )?;
+                crate::takes::mark_shot_downstream_stale(&tx, &shot_id, &video_id, why, &now_str)?;
+            }
+        }
+        let detail = load_video_detail(&tx, &video_id)?;
+        tx.commit()?;
+        detail
+            .scenes
+            .into_iter()
+            .find(|sc| sc.id == scene_id)
+            .ok_or_else(|| CoreError::NotFound(format!("scene {scene_id}")))
     }
 
     /// Appends a new shot inside an existing scene.
@@ -1405,7 +1483,7 @@ impl StudioStore {
     /// Direction, linked locked cast/location references (labeled with their
     /// role so models know who is who), and the shot specs.
     pub fn shot_generation_context(&self, shot_id: &str) -> Result<ShotGenContext, CoreError> {
-        let (shot, project_id): (Shot, String) = {
+        let (shot, project_id, staging): (Shot, String, String) = {
             let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
             let shot = load_shot(&conn, shot_id)?;
             let pid: String = conn.query_row(
@@ -1413,7 +1491,16 @@ impl StudioStore {
                 params![shot.video_id],
                 |r| r.get(0),
             )?;
-            (shot, pid)
+            // The set every shot of the scene is drawn in.
+            let staging: String = conn
+                .query_row(
+                    "SELECT staging FROM scenes WHERE id = ?1",
+                    params![shot.scene_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or_default();
+            (shot, pid, staging)
         };
 
         let eff = self.get_effective_direction(
@@ -1511,11 +1598,17 @@ impl StudioStore {
         // like "Shot 6: Establishing (24mm lens)" get drawn into the frame
         // as slates and captions by image/video models (seen in the first
         // real film review), so no shot numbers or headers go in.
-        if !shot.description.is_empty() {
-            visual.push(shot.description.clone());
+        // (Parts are joined with a full stop, so one that ends in its own
+        // is trimmed.)
+        let what_happens = if shot.description.is_empty() {
+            &shot.title
         } else {
-            visual.push(shot.title.clone());
-        }
+            &shot.description
+        };
+        visual.push(what_happens.trim().trim_end_matches('.').to_string());
+        // Then how it is framed, before anything about the room: with the
+        // room described ahead of the framing, close-ups were drawn as
+        // medium shots (live stills 2026-12-22).
         visual.push(format!(
             "Filmed as a {} shot on a {}mm lens, camera {}",
             shot.framing.to_lowercase(),
@@ -1524,6 +1617,30 @@ impl StudioStore {
                 "static" => "locked off".to_string(),
                 other => other.to_string(),
             }
+        ));
+        // Then where it happens: where the camera and each person are, what
+        // each looks at, and last the scene's set. Told only what happens,
+        // a model draws its subject square to the camera, looking into the
+        // lens, in a room of its own (the film rendered 2026-12-22).
+        let people =
+            |kind: ElementKind| matches!(kind, ElementKind::Character | ElementKind::Creature);
+        let cast: Vec<String> = project_elements
+            .iter()
+            .filter(|e| people(e.kind))
+            .map(|e| e.name.clone())
+            .collect();
+        let on_screen: Vec<String> = shot
+            .linked_element_ids
+            .iter()
+            .filter_map(|id| project_elements.iter().find(|e| &e.id == id))
+            .filter(|e| people(e.kind))
+            .map(|e| e.name.clone())
+            .collect();
+        visual.extend(crate::blocking::prompt_sentences(
+            &staging,
+            &shot.blocking,
+            &on_screen,
+            &cast,
         ));
         if !shot.lighting_note.is_empty() {
             visual.push(format!("Lighting note: {}", shot.lighting_note));
@@ -1536,14 +1653,20 @@ impl StudioStore {
         // Stills benefit from knowing the line (expression, gesture); video
         // takes carry dialogue only through their audio intent. A line heard
         // from off screen is left out, or the still draws someone saying it.
+        // The line is said to whoever the speaker looks at: a line with
+        // nobody to say it to is said to the audience.
         let prompt = if shot.dialogue_line.is_empty()
             || crate::takes::is_off_screen_speaker(&shot.dialogue_speaker)
         {
             visual_prompt.clone()
         } else {
+            let who = crate::takes::clean_speaker(&shot.dialogue_speaker);
+            let to = crate::blocking::spoken_to(&shot.blocking, &who, &cast)
+                .map(|listener| format!(" to {listener}"))
+                .unwrap_or_default();
             format!(
-                "{visual_prompt}. Action/Dialogue ({}): \"{}\"",
-                shot.dialogue_speaker, shot.dialogue_line
+                "{visual_prompt}. {who} is mid-sentence, saying{to}: \"{}\"",
+                shot.dialogue_line
             )
         };
         let negative_prompt = if eff.negative_prompt.is_empty() {
@@ -1746,7 +1869,7 @@ pub(crate) fn load_video_detail(
 ) -> Result<VideoDetail, CoreError> {
     let video = load_video(conn, video_id)?;
     let mut s_stmt = conn.prepare(
-        "SELECT id, video_id, scene_number, heading, location_name, time_of_day, summary, created_at_ms, updated_at_ms
+        "SELECT id, video_id, scene_number, heading, location_name, time_of_day, summary, created_at_ms, updated_at_ms, staging
          FROM scenes WHERE video_id = ?1 ORDER BY scene_number ASC, rowid ASC",
     )?;
     let scenes: Vec<Scene> = s_stmt
@@ -1759,6 +1882,7 @@ pub(crate) fn load_video_detail(
                 location_name: r.get(4)?,
                 time_of_day: r.get(5)?,
                 summary: r.get(6)?,
+                staging: r.get(9)?,
                 created_at_ms: r.get(7)?,
                 updated_at_ms: r.get(8)?,
             })
@@ -1808,6 +1932,7 @@ pub(crate) fn load_shot(conn: &Connection, shot_id: &str) -> Result<Shot, CoreEr
         sync_strategy: String,
         delivery: String,
         plan_source: String,
+        blocking_json: String,
     }
 
     let raw = conn
@@ -1817,7 +1942,7 @@ pub(crate) fn load_shot(conn: &Connection, shot_id: &str) -> Result<Shot, CoreEr
                     s.lighting_note, s.duration_ms, s.still_asset_id, m.blob_sha256,
                     s.linked_element_ids_json, s.linked_collection_ids_json, s.is_stale,
                     s.stale_reason, s.created_at_ms, s.updated_at_ms, s.sync_strategy,
-                    s.delivery, s.plan_source
+                    s.delivery, s.plan_source, s.blocking_json
              FROM shots s
              LEFT JOIN media_assets m ON m.id = s.still_asset_id
              WHERE s.id = ?1",
@@ -1848,6 +1973,7 @@ pub(crate) fn load_shot(conn: &Connection, shot_id: &str) -> Result<Shot, CoreEr
                     sync_strategy: r.get(21)?,
                     delivery: r.get(22)?,
                     plan_source: r.get(23)?,
+                    blocking_json: r.get(24)?,
                 })
             },
         )
@@ -1879,6 +2005,7 @@ pub(crate) fn load_shot(conn: &Connection, shot_id: &str) -> Result<Shot, CoreEr
         sync_strategy: raw.sync_strategy,
         delivery: raw.delivery,
         plan_source: raw.plan_source,
+        blocking: Blocking::from_column(&raw.blocking_json),
     })
 }
 
@@ -2026,7 +2153,7 @@ Frost crawls across the circular steel hatch as the beacon pulses amber.
         assert!(!crate::takes::plan_shot_sync(&shot, &omni).unwrap().joint);
         // The still is not asked to draw the unseen speaker saying the line.
         let ctx = store.shot_generation_context(&shot.id).expect("context");
-        assert!(!ctx.prompt.contains("Action/Dialogue"), "{}", ctx.prompt);
+        assert!(!ctx.prompt.contains("mid-sentence"), "{}", ctx.prompt);
     }
 
     #[test]
@@ -2068,6 +2195,117 @@ Frost crawls across the circular steel hatch as the beacon pulses amber.
         assert_eq!(bd2.created_element_count, 0);
         assert_eq!(bd2.reused_element_count, 2);
         assert!(!bd2.detail.shots[0].linked_element_ids.is_empty());
+    }
+
+    /// Blocking set by hand is an edit of what the shot shows, and a new
+    /// set for the scene outdates the stills drawn in the old one.
+    #[test]
+    fn blocking_and_the_set_are_kept_and_count_as_edits() {
+        use crate::blocking::{BlockedSubject, FrameSide, Gaze};
+        let dir = TempDir::new().expect("temp dir");
+        let store = StudioStore::open_in_dir(dir.path()).expect("store");
+        store.set_demo_providers(true);
+        let proj = store.create_project("Frontier Station").expect("project");
+        let video = store
+            .create_video(CreateVideoRequest {
+                project_id: proj.id.clone(),
+                title: "The Signal".to_string(),
+                synopsis: String::new(),
+                script_text: SAMPLE_FOUNTAIN.to_string(),
+            })
+            .expect("video");
+        let detail = store
+            .analyze_and_populate_video(&video.id, true)
+            .expect("analyze")
+            .detail;
+        let shot = &detail.shots[0];
+        assert!(shot.blocking.is_empty());
+        assert_eq!(detail.scenes[0].staging, "");
+
+        let edit = |blocking: Option<Blocking>| UpdateShotRequest {
+            shot_id: shot.id.clone(),
+            title: shot.title.clone(),
+            description: shot.description.clone(),
+            dialogue_speaker: shot.dialogue_speaker.clone(),
+            dialogue_line: shot.dialogue_line.clone(),
+            framing: shot.framing.clone(),
+            camera_movement: shot.camera_movement.clone(),
+            lens_mm: shot.lens_mm,
+            lighting_note: shot.lighting_note.clone(),
+            duration_ms: shot.duration_ms,
+            linked_element_ids: shot.linked_element_ids.clone(),
+            linked_collection_ids: shot.linked_collection_ids.clone(),
+            sync_strategy: None,
+            blocking,
+        };
+        // Leaving the blocking out leaves it, and the plan's say, alone.
+        let same = store.update_shot(edit(None)).expect("update");
+        assert_eq!(same.plan_source, "parser");
+        let blocking = Blocking {
+            camera: "from the hatch,\n facing the scope".into(),
+            subjects: vec![BlockedSubject {
+                name: "Captain Mara".into(),
+                place: "seated at the scope".into(),
+                side: Some(FrameSide::Left),
+                looks_at: "the scope's screen".into(),
+                gaze: Some(Gaze::Down),
+            }],
+            ..Blocking::default()
+        };
+        let set = store
+            .update_shot(edit(Some(blocking.clone())))
+            .expect("update");
+        assert_eq!(set.blocking, blocking.cleaned());
+        assert_eq!(set.blocking.camera, "from the hatch, facing the scope");
+        assert_eq!(set.plan_source, "manual");
+        assert_eq!(
+            store.get_video_detail(&video.id).expect("detail").shots[0].blocking,
+            set.blocking
+        );
+
+        // The set: kept on the scene, and it outdates the stills in it.
+        let img = dir.path().join("still.png");
+        crate::media::generate_demo_image(&img, "#224466", 320, 180).expect("img");
+        let asset = store
+            .import_media_file(&img, Some(&proj.id), "generated", "{}")
+            .expect("asset");
+        store.set_shot_still(&shot.id, &asset.id).expect("still");
+        let scene = store
+            .set_scene_staging(&shot.scene_id, "  The scope faces\nthe long window. ")
+            .expect("set");
+        assert_eq!(scene.staging, "The scope faces the long window.");
+        let after = store.get_video_detail(&video.id).expect("detail");
+        assert_eq!(after.scenes[0].staging, scene.staging);
+        let redo = after.shots.iter().find(|s| s.id == shot.id).expect("shot");
+        assert!(redo.is_stale, "{redo:?}");
+        assert!(
+            redo.stale_reason.as_deref().unwrap_or("").contains("set"),
+            "{redo:?}"
+        );
+        assert!(store.set_scene_staging("nope", "x").is_err());
+
+        // So does moving someone by hand: the still shows them where they
+        // were.
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE shots SET is_stale = 0, stale_reason = NULL WHERE id = ?1",
+                params![shot.id],
+            )
+            .unwrap();
+        }
+        let same = store
+            .update_shot(edit(Some(blocking.clone())))
+            .expect("update");
+        assert!(!same.is_stale, "{same:?}");
+        let mut moved = blocking.clone();
+        moved.subjects[0].side = Some(FrameSide::Right);
+        let redo = store.update_shot(edit(Some(moved))).expect("update");
+        assert!(redo.is_stale, "{redo:?}");
+        assert!(
+            redo.stale_reason.as_deref().unwrap_or("").contains("still"),
+            "{redo:?}"
+        );
     }
 
     #[test]

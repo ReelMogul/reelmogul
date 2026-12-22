@@ -15,6 +15,9 @@
 //! # One service only, with a spend cap for the run
 //! REELMOGUL_LIVE=1 cargo run -p reelmogul-core --example film_loop -- \
 //!     --providers venice --cap-usd 15 --label venice-only
+//! # The storyboard only: a cheap pass for judging how shots are composed
+//! REELMOGUL_LIVE=1 cargo run -p reelmogul-core --example film_loop -- \
+//!     --stills-only --label blocking
 //! ```
 //!
 //! A run uses exactly the services in `--providers` (default
@@ -42,10 +45,22 @@
 //! --pick transcribe=venice:openai/whisper-large-v3
 //! ```
 //!
+//! `--stills-only` makes each shot's storyboard still and nothing that costs
+//! more: no lines are spoken, no video takes are shot, there is no score and
+//! no sound. The film is cut from the stills and reviewed as usual, except
+//! that nobody listens for the lines, since none were spoken. The review
+//! notes every shot as having no video take. What a still shows (who is in
+//! it, where they stand, where they look) is what the take starts from, so
+//! this is the cheap way to judge a change to how shots are planned or
+//! prompted. Its overall score does not compare with a full render's.
+//!
 //! Layout under `--out` (default `~/ReelMogul Film Loop`): `cache/` (replayed
 //! generations shared by all iterations) and `iter-NNN-<label>/` holding the
-//! studio, the film, `review/` (review.json, review.md, frames, contact
-//! sheets) and `compare.md` against the previous iteration.
+//! studio, `outputs/` (the film, `film-prompts.md` with each shot's linked
+//! cast, set, blocking and the exact still and video prompts, and each
+//! shot's still as `film-shot-NN-still` in its own format), `review/` (review.json,
+//! review.md, frames, contact sheets) and `compare.md` against the previous
+//! iteration.
 
 #[path = "common/film.rs"]
 mod film;
@@ -53,7 +68,7 @@ mod film;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use film::{Report, film};
+use film::{FilmOptions, Report, film};
 use reelmogul_core::{FilmReview, ReviewOptions, SecretStore, StudioStore};
 
 struct Args {
@@ -68,6 +83,8 @@ struct Args {
     no_transcribe: bool,
     /// Fixed screenplay so iterations compare the same story.
     script: Option<PathBuf>,
+    /// Storyboard stills only: nothing spoken, shot, scored or heard.
+    stills_only: bool,
     /// The filmmaker's picks: `(task, provider, model)`.
     picks: Vec<(String, String, String)>,
 }
@@ -84,6 +101,7 @@ fn parse_args() -> Args {
         no_vision: false,
         no_transcribe: false,
         script: None,
+        stills_only: false,
         picks: Vec::new(),
     };
     let mut it = std::env::args().skip(1);
@@ -117,6 +135,7 @@ fn parse_args() -> Args {
                 }
             }
             "--recut" => a.recut = true,
+            "--stills-only" => a.stills_only = true,
             "--no-vision" => a.no_vision = true,
             "--no-transcribe" => a.no_transcribe = true,
             other => eprintln!("ignoring unknown argument {other}"),
@@ -282,6 +301,7 @@ fn compare(prev: &FilmReview, cur: &FilmReview, prev_name: &str) -> String {
         ("One voice per character", p.voice, c.voice),
         ("Pacing", p.pacing, c.pacing),
         ("Only the cast on screen", p.expected_cast, c.expected_cast),
+        ("Eyes in the scene", p.eyelines, c.eyelines),
     ] {
         let change = match (b, n) {
             (Some(b), Some(n)) => delta(n, b),
@@ -295,6 +315,12 @@ fn compare(prev: &FilmReview, cur: &FilmReview, prev_name: &str) -> String {
         "| People nobody called for | {} | {} | |",
         people(p.unexpected_people),
         people(c.unexpected_people)
+    );
+    let _ = writeln!(
+        md,
+        "| Looks into the lens | {} | {} | |",
+        people(p.lens_stares),
+        people(c.lens_stares)
     );
     let judged = |r: &FilmReview| match r.scores.shots_not_judged {
         Some(n) => format!(
@@ -363,6 +389,11 @@ async fn main() {
     std::fs::create_dir_all(&iter_dir).expect("create iteration folder");
     let secrets = SecretStore::open_default();
 
+    // An existing studio is reviewed as it was rendered.
+    let stills_only = args.stills_only && args.review_existing.is_none();
+    if args.stills_only && !stills_only {
+        eprintln!("--stills-only is for a new render; ignoring it with --review-existing");
+    }
     let (store, video_id) = match &args.review_existing {
         Some(studio_dir) => {
             let store = StudioStore::open_in_dir(studio_dir).expect("open existing studio");
@@ -400,14 +431,20 @@ async fn main() {
                 studio_dir.display().to_string(),
             )
             .ok();
+            // What this version would make each shot from, and the stills
+            // the studio already holds.
+            let outputs = iter_dir.join("outputs");
+            std::fs::create_dir_all(&outputs).expect("outputs");
+            if let Err(e) = film::write_prompts(&store, &video.id, &outputs) {
+                eprintln!("could not write film-prompts.md: {e}");
+            }
+            film::copy_stills(&store, &video.id, &outputs);
             if args.recut {
                 // Same takes, this version's cut: costs nothing, and the
                 // review then measures the film this software would make.
                 let (master, _) = store
                     .assemble_video_master(&video.id)
                     .unwrap_or_else(|e| panic!("recut failed: {e}"));
-                let outputs = iter_dir.join("outputs");
-                std::fs::create_dir_all(&outputs).expect("outputs");
                 if let Ok(src) = store.cas().blob_path(&master.blob_sha256) {
                     std::fs::copy(src, outputs.join("Harbor Light.mp4")).ok();
                 }
@@ -433,9 +470,18 @@ async fn main() {
                 .script
                 .as_ref()
                 .map(|p| std::fs::read_to_string(p).expect("read --script"));
-            let (path, video_id) = film(&store, &secrets, &outputs, &mut report, script.as_deref())
-                .await
-                .unwrap_or_else(|e| panic!("film failed: {e}"));
+            let (path, video_id) = film(
+                &store,
+                &secrets,
+                &outputs,
+                &mut report,
+                FilmOptions {
+                    fixed_script: script.as_deref(),
+                    stills_only,
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("film failed: {e}"));
             println!(
                 "rendered {} (render spend ${:.2}, cache hits cost $0)",
                 path.display(),
@@ -451,7 +497,8 @@ async fn main() {
             &video_id,
             ReviewOptions {
                 vision: !args.no_vision,
-                transcribe: !args.no_transcribe,
+                // A film cut from stills has no lines to listen for.
+                transcribe: !args.no_transcribe && !stills_only,
                 confirm_paid: true,
                 out_dir: Some(iter_dir.join("review")),
                 ..ReviewOptions::default()
@@ -474,7 +521,7 @@ async fn main() {
     }
     let score = |v: Option<f32>| v.map_or("n/a".to_string(), |x| format!("{x:.1}"));
     println!(
-        "Holds together {}: same face across shots {}, one voice per character {}, pacing {}, only the cast on screen {}, people nobody called for {}",
+        "Holds together {}: same face across shots {}, one voice per character {}, pacing {}, only the cast on screen {}, people nobody called for {}, eyes in the scene {}, looks into the lens {}",
         score(review.scores.continuity),
         score(review.scores.cross_shot_identity),
         score(review.scores.voice),
@@ -483,6 +530,11 @@ async fn main() {
         review
             .scores
             .unexpected_people
+            .map_or("n/a".to_string(), |n| n.to_string()),
+        score(review.scores.eyelines),
+        review
+            .scores
+            .lens_stares
             .map_or("n/a".to_string(), |n| n.to_string()),
     );
     for note in &review.notes {

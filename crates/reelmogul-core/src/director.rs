@@ -543,6 +543,7 @@ impl StudioStore {
                         .unwrap_or(shot.duration_ms);
                     self.update_shot(UpdateShotRequest {
                         sync_strategy: None,
+                        blocking: None,
                         shot_id: shot.id,
                         title: shot.title,
                         description: shot.description,
@@ -567,6 +568,7 @@ impl StudioStore {
                         .unwrap_or(shot.lighting_note);
                     self.update_shot(UpdateShotRequest {
                         sync_strategy: None,
+                        blocking: None,
                         shot_id: shot.id,
                         title: shot.title,
                         description: shot.description,
@@ -596,6 +598,7 @@ impl StudioStore {
                         .unwrap_or(shot.camera_movement);
                     self.update_shot(UpdateShotRequest {
                         sync_strategy: None,
+                        blocking: None,
                         shot_id: shot.id,
                         title: shot.title,
                         description: shot.description,
