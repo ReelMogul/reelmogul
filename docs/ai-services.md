@@ -71,6 +71,15 @@ as they are and the result says why. Editing a shot by hand marks it
 
 ## Reference packs
 
+`refpack::build_pack` chooses and orders a shot's reference images by what
+each shows. A character's images are read from the label they are filed under
+(`ViewRole`: face front, three-quarter, profile, full body). The pack leads
+with the face of whoever speaks on screen, then one view of every other
+character chosen for the framing (a face for a close or medium shot, the whole
+figure for a wide one), then one view of everything else the shot links, then
+second views. Characters are always generated from their own filed references,
+never from another shot's output.
+
 A shot links more reference images than most models accept. When they do not
 all fit a model's `max_reference_images`, `refpack::fit_to_slots` chooses by
 what each image is for: one image of every character first, then one of

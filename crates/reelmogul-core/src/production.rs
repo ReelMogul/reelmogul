@@ -16,6 +16,7 @@ use crate::error::CoreError;
 use crate::generation::LabeledRef;
 use crate::library::{CreateElementRequest, ElementKind};
 use crate::media::MediaKind;
+use crate::refpack::{PackElement, PackView, ViewRole, build_pack};
 use crate::storage::{StudioStore, next_id, unix_millis};
 
 /// Maximum screenplay text size accepted by Writer's Room (2 MiB).
@@ -1405,8 +1406,9 @@ impl StudioStore {
             Some(&shot.id),
         )?;
 
-        const MAX_REFS: usize = 6;
-        let mut refs: Vec<LabeledRef> = Vec::new();
+        // More than any one model takes: the engine cuts the pack to the
+        // routed model's slots, keeping a face for every character.
+        const MAX_REFS: usize = 8;
         let push_ref = |refs: &mut Vec<LabeledRef>, asset_id: &str, role: RefRole, label: &str| {
             if refs.len() < MAX_REFS && !refs.iter().any(|r| r.asset_id == asset_id) {
                 refs.push(LabeledRef {
@@ -1418,8 +1420,17 @@ impl StudioStore {
         };
         let mut cast_notes: Vec<String> = Vec::new();
 
-        // Linked Library elements (respecting pinned revisions).
+        // Linked Library elements: their images are chosen and ordered for
+        // this shot by what each shows (`refpack::build_pack`).
         let project_elements = self.list_library_elements(Some(&project_id), true, None)?;
+        let speaker = if shot.dialogue_line.trim().is_empty()
+            || crate::takes::is_off_screen_speaker(&shot.dialogue_speaker)
+        {
+            String::new()
+        } else {
+            crate::takes::clean_speaker(&shot.dialogue_speaker).to_lowercase()
+        };
+        let mut pack: Vec<PackElement> = Vec::new();
         for elem_id in &shot.linked_element_ids {
             if let Some(elem) = project_elements.iter().find(|e| &e.id == elem_id) {
                 let mut desc = format!("{} ({})", elem.name, elem.kind.as_str());
@@ -1427,17 +1438,25 @@ impl StudioStore {
                     desc.push_str(&format!(": {}", elem.prompt_notes));
                 }
                 cast_notes.push(desc);
-                let role = ref_role_for(elem.kind);
-                for ea in elem
-                    .assets
-                    .iter()
-                    .filter(|ea| ea.asset.kind == MediaKind::Image)
-                    .take(2)
-                {
-                    push_ref(&mut refs, &ea.asset_id, role, &elem.name);
-                }
+                pack.push(PackElement {
+                    name: elem.name.clone(),
+                    role: ref_role_for(elem.kind),
+                    speaks: elem.kind == ElementKind::Character
+                        && !speaker.is_empty()
+                        && elem.name.trim().to_lowercase() == speaker,
+                    views: elem
+                        .assets
+                        .iter()
+                        .filter(|ea| ea.asset.kind == MediaKind::Image)
+                        .map(|ea| PackView {
+                            asset_id: ea.asset_id.clone(),
+                            view: ViewRole::of(&ea.angle_label),
+                        })
+                        .collect(),
+                });
             }
         }
+        let mut refs: Vec<LabeledRef> = build_pack(&shot.framing, &pack, MAX_REFS);
 
         // Linked Collections.
         if !shot.linked_collection_ids.is_empty() && refs.len() < MAX_REFS {
