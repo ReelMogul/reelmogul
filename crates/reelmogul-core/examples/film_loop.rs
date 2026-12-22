@@ -58,7 +58,7 @@
 //! generations shared by all iterations) and `iter-NNN-<label>/` holding the
 //! studio, `outputs/` (the film, `film-prompts.md` with each shot's linked
 //! cast, set, blocking and the exact still and video prompts, and each
-//! shot's still as `film-shot-NN-still.png`), `review/` (review.json,
+//! shot's still as `film-shot-NN-still` in its own format), `review/` (review.json,
 //! review.md, frames, contact sheets) and `compare.md` against the previous
 //! iteration.
 

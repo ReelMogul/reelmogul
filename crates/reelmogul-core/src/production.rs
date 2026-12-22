@@ -56,8 +56,8 @@ pub struct Scene {
     pub time_of_day: String,
     pub summary: String,
     /// The set: where the scene's fixed things are (the desk, the window,
-    /// the door) and where everyone starts, so every shot of the scene is
-    /// drawn in the same room. From the scene plan or set by hand.
+    /// the door), with nobody in it, so every shot of the scene is drawn in
+    /// the same room. From the scene plan or set by hand.
     #[serde(default)]
     pub staging: String,
     pub created_at_ms: String,
@@ -1266,7 +1266,7 @@ impl StudioStore {
         // for it. A change of length or lens leaves the plan's word on that
         // as it was.
         let mut shot = load_shot(&tx, &req.shot_id)?;
-        let shows_the_same = before.is_some_and(|was| {
+        let shows_the_same = before.as_ref().is_some_and(|was| {
             let cast = |ids: &[String]| {
                 let mut ids = ids.to_vec();
                 ids.sort();
@@ -1285,6 +1285,18 @@ impl StudioStore {
             )?;
             shot.plan_source = "manual".to_string();
         }
+        // Where people stand or look changed: the still shows them where
+        // they were. (The plan does the same when it moves someone.)
+        let moved = before.is_some_and(|was| was.blocking != shot.blocking);
+        if moved && shot.still_asset_id.is_some() {
+            let why = "Where people stand or look changed: redo the still";
+            tx.execute(
+                "UPDATE shots SET is_stale = 1, stale_reason = ?2 WHERE id = ?1",
+                params![req.shot_id, why],
+            )?;
+            shot.is_stale = true;
+            shot.stale_reason = Some(why.to_string());
+        }
         // Selective staleness: editing this shot invalidates ONLY this shot's takes
         // and its parent video's master assembly — untouched shots stay fresh!
         crate::takes::mark_shot_downstream_stale(
@@ -1298,8 +1310,8 @@ impl StudioStore {
         Ok(shot)
     }
 
-    /// Sets a scene's set by hand: where its fixed things are and where
-    /// everyone starts. Every shot of the scene is drawn in it, so the
+    /// Sets a scene's set by hand: where its fixed things are, with nobody
+    /// in it. Every shot of the scene is drawn in it, so the
     /// stills and takes already made for them no longer show the scene.
     pub fn set_scene_staging(&self, scene_id: &str, staging: &str) -> Result<Scene, CoreError> {
         let staging = clean_text(staging, MAX_STAGING_CHARS);
@@ -2271,6 +2283,29 @@ Frost crawls across the circular steel hatch as the beacon pulses amber.
             "{redo:?}"
         );
         assert!(store.set_scene_staging("nope", "x").is_err());
+
+        // So does moving someone by hand: the still shows them where they
+        // were.
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE shots SET is_stale = 0, stale_reason = NULL WHERE id = ?1",
+                params![shot.id],
+            )
+            .unwrap();
+        }
+        let same = store
+            .update_shot(edit(Some(blocking.clone())))
+            .expect("update");
+        assert!(!same.is_stale, "{same:?}");
+        let mut moved = blocking.clone();
+        moved.subjects[0].side = Some(FrameSide::Right);
+        let redo = store.update_shot(edit(Some(moved))).expect("update");
+        assert!(redo.is_stale, "{redo:?}");
+        assert!(
+            redo.stale_reason.as_deref().unwrap_or("").contains("still"),
+            "{redo:?}"
+        );
     }
 
     #[test]

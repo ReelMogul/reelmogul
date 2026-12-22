@@ -167,7 +167,7 @@ export function BlockingEditor({
           rows={2}
           value={staging}
           onChange={(e) => onStagingChange(e.target.value)}
-          placeholder="Where the desk, the window and the door are, and where everyone starts..."
+          placeholder="Where the desk, the window and the door are. Leave people out: each shot says where they are..."
           data-testid="scene-set-input"
           className="w-full resize-none rounded-lg px-2.5 py-1.5 text-xs outline-none"
           style={fieldStyle}

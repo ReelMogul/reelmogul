@@ -1144,8 +1144,8 @@ export type Scene = {
 	summary: string,
 	/**
 	 *  The set: where the scene's fixed things are (the desk, the window,
-	 *  the door) and where everyone starts, so every shot of the scene is
-	 *  drawn in the same room. From the scene plan or set by hand.
+	 *  the door), with nobody in it, so every shot of the scene is drawn in
+	 *  the same room. From the scene plan or set by hand.
 	 */
 	staging?: string,
 	created_at_ms: string,
