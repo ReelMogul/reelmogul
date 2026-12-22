@@ -209,9 +209,9 @@ impl StudioStore {
             .await?;
         let job = res.job;
         if job.status != JobStatus::Completed {
-            return Err(CoreError::Provider(
-                job.error_message
-                    .unwrap_or_else(|| "the decision did not complete".to_string()),
+            return Err(crate::generation::job_failure(
+                job.error_message.as_deref(),
+                "the decision did not complete",
             ));
         }
         let (choice_index, reason) = job
@@ -387,6 +387,48 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("outside the listed choices"), "{err}");
+    }
+
+    /// A failed job's message already reads "provider error: ..."; handing
+    /// it back used to say so twice.
+    #[tokio::test]
+    async fn a_refused_decision_is_reported_once() {
+        let dir = TempDir::new().expect("tmp");
+        let store = open_store(dir.path());
+        let secrets = SecretStore::isolated_file(dir.path().join("secrets.env"));
+        let mock = MockProvider::start(vec![
+            MockRoute::json(
+                "GET",
+                "/v1/models",
+                200,
+                json!({"data": [{"id": "claude-opus-5-5", "type": "model", "display_name": "Claude Opus 5.5",
+                                 "capabilities": {"structured_outputs": {"supported": true},
+                                                  "image_input": {"supported": true}}}],
+                       "has_more": false}),
+            ),
+            MockRoute::json(
+                "POST",
+                "/v1/messages",
+                400,
+                json!({"type": "error", "error": {"type": "invalid_request_error",
+                                                  "message": "That request cannot be read."}}),
+            ),
+        ])
+        .await;
+        store
+            .set_base_url_override("anthropic", &mock.base_url)
+            .unwrap();
+        store
+            .connect_key(&secrets, "sk-ant-api03-test-key", None)
+            .await
+            .unwrap();
+        let err = store
+            .decide(&secrets, DecideRequest::among("Which take?", ["A", "B"]))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot be read"), "{err}");
+        assert_eq!(err.matches("provider error").count(), 1, "{err}");
     }
 
     #[tokio::test]

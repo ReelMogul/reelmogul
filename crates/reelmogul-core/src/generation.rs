@@ -623,6 +623,18 @@ pub fn account_problem_words(kind: ProviderFailureKind) -> &'static str {
     }
 }
 
+/// The error a job that did not finish stands for. Its message was written
+/// as an error already ("provider error: ..."), so it is not announced twice.
+pub(crate) fn job_failure(message: Option<&str>, otherwise: &str) -> CoreError {
+    let said = message.map(str::trim).filter(|m| !m.is_empty());
+    let said = said.unwrap_or(otherwise);
+    CoreError::Provider(
+        said.strip_prefix("provider error: ")
+            .unwrap_or(said)
+            .to_string(),
+    )
+}
+
 /// What to shoot again when a take was refused for what it showed.
 ///
 /// A video model's moderation refuses some reference pictures (a lifelike
@@ -3542,6 +3554,20 @@ pub(crate) mod tests {
             .expect("an image");
         assert_eq!(sent.mime_type, "image/png");
         assert_eq!(sent.bytes.as_slice(), std::fs::read(&fine).expect("read"));
+    }
+
+    #[test]
+    fn a_failed_job_is_reported_once() {
+        let refused = "provider error: [safety] HTTP 422: Your input was blocked.";
+        assert_eq!(job_failure(Some(refused), "no take").to_string(), refused);
+        assert_eq!(
+            job_failure(Some("  "), "no take").to_string(),
+            "provider error: no take"
+        );
+        assert_eq!(
+            job_failure(None, "no take").to_string(),
+            "provider error: no take"
+        );
     }
 
     /// Live baseline 2026-12-22, shots 7 to 11: with an old man's face among

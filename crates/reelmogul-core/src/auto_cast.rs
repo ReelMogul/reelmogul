@@ -313,9 +313,9 @@ impl StudioStore {
             return Ok((Vec::new(), cents));
         }
         if job.status != JobStatus::Completed {
-            return Err(CoreError::Provider(
-                job.error_message
-                    .unwrap_or_else(|| "the brief did not finish".to_string()),
+            return Err(crate::generation::job_failure(
+                job.error_message.as_deref(),
+                "the brief did not finish",
             ));
         }
         let briefs = parse_briefs(job.output_text.as_deref().unwrap_or(""), &names)

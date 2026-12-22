@@ -737,12 +737,9 @@ impl StudioStore {
 
         let take = self.take_for_job(&job_result.job.id)?;
         if take.is_none() && job_result.job.status != JobStatus::Running {
-            return Err(CoreError::Provider(
-                job_result
-                    .job
-                    .error_message
-                    .clone()
-                    .unwrap_or_else(|| "take generation produced no media".to_string()),
+            return Err(crate::generation::job_failure(
+                job_result.job.error_message.as_deref(),
+                "take generation produced no media",
             ));
         }
         Ok(GeneratedTakeResult { take, job_result })
@@ -902,12 +899,9 @@ impl StudioStore {
             .await?;
 
         if job_result.output_asset.is_none() && job_result.job.status != JobStatus::Running {
-            return Err(CoreError::Provider(
-                job_result
-                    .job
-                    .error_message
-                    .clone()
-                    .unwrap_or_else(|| "audio track generation produced no asset".to_string()),
+            return Err(crate::generation::job_failure(
+                job_result.job.error_message.as_deref(),
+                "audio track generation produced no asset",
             ));
         }
         let cfg = self.get_or_create_assembly(video_id)?;
@@ -959,10 +953,9 @@ impl StudioStore {
             )
             .await?;
         if result.output_asset.is_none() && result.job.status != JobStatus::Running {
-            return Err(CoreError::Provider(
-                result.job.error_message.clone().unwrap_or_else(|| {
-                    "storyboard still generation did not produce an image".to_string()
-                }),
+            return Err(crate::generation::job_failure(
+                result.job.error_message.as_deref(),
+                "storyboard still generation did not produce an image",
             ));
         }
         Ok(result)
