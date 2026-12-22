@@ -41,7 +41,7 @@ Automated tiers never reach real AI providers: they use mock provider servers th
 
 ## AI Services
 
-ReelMogul routes each production task (screenplays, storyboard frames, shot takes, dialogue, score, sound…) to a connected model that can actually do it. Supported services: **Anthropic**, **OpenAI**, **Google (Gemini API)**, **Venice**, **Ollama**, and any OpenAI-compatible local server. Connect them in the app: first-run setup opens the studio only after writing and image generation are proven working. See [docs/ai-services.md](docs/ai-services.md) for the capability model, audio/video sync, and durable remote jobs.
+ReelMogul routes each production task (screenplays, storyboard frames, shot takes, dialogue, score, sound…) to a connected model that can actually do it. Supported services: **Anthropic**, **OpenAI**, **Google (Gemini API)**, **Venice**, **Ollama**, and any OpenAI-compatible local server. Connect them in the app: first-run setup opens the studio only after writing and image generation are proven working. See [docs/ai-services.md](docs/ai-services.md) for the capability model, audio/video sync, and durable remote jobs. What comes next is in [docs/roadmap.md](docs/roadmap.md).
 
 ### Live proof (spends real money)
 
