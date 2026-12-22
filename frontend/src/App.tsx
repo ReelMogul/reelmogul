@@ -274,6 +274,12 @@ export default function App() {
   const activeProject =
     projects.find((p) => p.id === activeProjectId) ?? null;
 
+  // A character another room asked Character Studio to open belongs to the
+  // project that was open then.
+  useEffect(() => {
+    setStudioCharacterId(null);
+  }, [activeProjectId]);
+
   const handleSetupDone = async (status: OnboardingStatus) => {
     if (status.complete) {
       // Record completion locally so a later settings save (e.g. a theme
@@ -398,6 +404,9 @@ export default function App() {
               />
             ) : activeRoom === "character-studio" ? (
               <CharacterStudioRoom
+                // A new room per project: nothing asked of one project can
+                // land in another's.
+                key={activeProject?.id ?? "no-project"}
                 activeProject={activeProject}
                 openCharacterId={studioCharacterId}
                 onNavigate={setActiveRoom}

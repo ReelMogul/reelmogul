@@ -1251,7 +1251,14 @@ export function LibraryRoom({
                   </div>
 
                   <div className="flex flex-wrap gap-2">
-                    {selectedElement.kind === "character" && onOpenCharacter && (
+                    {/* Character Studio casts the open project's characters. */}
+                    {selectedElement.kind === "character" &&
+                      onOpenCharacter &&
+                      activeProject &&
+                      (selectedElement.project_id === activeProject.id ||
+                        attachments.some(
+                          (a) => a.target_type === "element" && a.target_id === selectedElement.id,
+                        )) && (
                       <button
                         type="button"
                         data-testid="open-character-studio-btn"

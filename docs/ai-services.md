@@ -163,6 +163,19 @@ caller raises it). The Writer's Room runs it after every script breakdown.
 When the only image service is the offline demo it does nothing unless asked
 (`allow_placeholder`): a colour card is not a face worth casting on anyone's
 behalf. Character Studio's "Let the studio cast the rest" is that ask.
+Someone only heard (a narrator) gets a voice and no face. Voices come from
+the speech model dialogue is routed to when it lists any, so lines stay on
+the model the filmmaker chose. One pass runs over a film at a time, and each
+step looks again at the character before touching it, so a face, voice or
+brief set by hand while a pass runs is left alone.
+
+**Work in hand** (`storage::InHand`): a headshot, an identity view or a
+casting pass that is already under way in this process is not started again
+by a second click, a second window or a background pass. The cast list
+(`studio_casting`) and each identity frame (`CharacterCasting.identity`,
+`in_flight`) say what is under way, so the app does not have to remember.
+An identity view is filed only if the face it was made from is still the
+character's face.
 
 **In the app**: the Character Studio room (`frontend/src/rooms/CharacterStudioRoom.tsx`,
 `frontend/src/components/character/`) holds the brief, the casting contact

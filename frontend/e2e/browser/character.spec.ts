@@ -51,9 +51,18 @@ test("Character Studio: the cast, a character's sides and a saved brief", async 
     await expect(page.getByTestId("side-line")).toContainText("DIRECTOR VANCE (V.O.)");
     await rail.nth(0).click();
 
-    // Write a brief and save it.
+    // Write a brief and save it. What is typed and not yet saved is kept
+    // through a look at another department and another character.
     await expect(page.getByTestId("save-brief-btn")).toBeDisabled();
     await page.getByTestId("brief-presents_as").fill("woman");
+    await page.getByTestId("desk-tab-casting").click();
+    await rail.nth(1).click();
+    await expect(page.getByTestId("character-name")).toHaveText("Director Vance");
+    await page.getByTestId("desk-tab-brief").click();
+    await expect(page.getByTestId("brief-presents_as")).toHaveValue("");
+    await rail.nth(0).click();
+    await expect(page.getByTestId("character-name")).toHaveText("Captain Mara");
+    await expect(page.getByTestId("brief-presents_as")).toHaveValue("woman");
     await page.getByTestId("brief-age").fill("early 40s");
     await page.getByTestId("brief-hair").fill("cropped grey");
     await page.getByTestId("brief-voice").fill("low, warm, slightly hoarse");
@@ -200,14 +209,23 @@ test("Character Studio: voices heard and cast, the studio casts the rest, lock, 
     await rows.nth(2).getByTestId("cast-voice-btn").click();
     await expect(rows.nth(2)).toHaveAttribute("data-cast", "true");
 
-    // Asked to, the studio casts whoever still has no face.
+    // Asked to, the studio casts whoever still has no face. Director Vance
+    // is only heard, so a voice is all he needs: he gets no face.
+    await expect(page.getByTestId("character-status")).toHaveText("Cast");
     await page.getByTestId("cast-everyone-btn").click();
-    await expect(page.getByTestId("cast-everyone-note")).toContainText("The studio picked 2 faces", {
+    await expect(page.getByTestId("cast-everyone-note")).toContainText("The studio picked 1 face.", {
       timeout: 30_000,
     });
     await expect(page.getByTestId("cast-everyone-btn")).toHaveCount(0);
     const mara = page.getByTestId("cast-rail-item").filter({ hasText: "Captain Mara" });
     await expect(mara.getByTestId("cast-rail-status")).toHaveText("Picked by the studio");
+
+    // Until somebody looks, the Storyboard says who the studio picked.
+    await page.getByTestId("nav-room-storyboard").click();
+    await expect(page.getByTestId("cast-notice").getByTestId("cast-notice-item")).toHaveCount(1);
+    await expect(page.getByTestId("cast-notice")).toContainText("Captain Mara");
+    await expect(page.getByTestId("cast-notice")).toContainText("Nobody has reviewed the choice.");
+    await page.getByTestId("nav-room-character-studio").click();
 
     // Say yes to the pick, then lock her.
     await mara.click();
@@ -221,11 +239,10 @@ test("Character Studio: voices heard and cast, the studio casts the rest, lock, 
     await expect(page.getByTestId("lock-message")).toContainText("Captain Mara is locked.");
     await shot(page, "character-studio-lock-dark");
 
-    // The notice now names only the character nobody has reviewed.
+    // Everyone is cast and looked at: the notice is gone.
     await page.getByTestId("nav-room-storyboard").click();
-    await expect(page.getByTestId("cast-notice").getByTestId("cast-notice-item")).toHaveCount(1);
-    await expect(page.getByTestId("cast-notice")).toContainText("Director Vance");
-    await expect(page.getByTestId("cast-notice")).toContainText("Nobody has reviewed the choice.");
+    await expect(page.getByTestId("storyboard-room")).toBeVisible();
+    await expect(page.getByTestId("cast-notice")).toHaveCount(0);
 
     await studio.restart();
     await page.reload();

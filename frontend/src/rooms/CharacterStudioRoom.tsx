@@ -4,7 +4,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
 import type { CastMember, CharacterCasting, Project } from "../api/types";
-import { BriefDesk } from "../components/character/BriefDesk";
+import { BriefDesk, type Brief } from "../components/character/BriefDesk";
 import { CastingDesk } from "../components/character/CastingDesk";
 import { CastRail } from "../components/character/CastRail";
 import { LockDesk } from "../components/character/LockDesk";
@@ -36,14 +36,25 @@ export function CharacterStudioRoom({
   const [cast, setCast] = useState<CastMember[] | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(openCharacterId);
   const [casting, setCasting] = useState<CharacterCasting | null>(null);
+  // What an action said went wrong stays until the next action; a failed
+  // load clears itself when a later load works.
   const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  // Briefs typed or drafted and not yet saved, by character.
+  const [unsavedBriefs, setUnsavedBriefs] = useState<Record<string, Brief>>({});
   // The department stays put from one character to the next: voices are
   // cast down the list, not character by character.
   const [desk, setDesk] = useState<Desk>("brief");
   const [castingAll, setCastingAll] = useState(false);
   const [castAllNote, setCastAllNote] = useState<string | null>(null);
-  // Only the latest request for the current project or character may write.
+  // Only the latest request for the cast, and the latest for the character
+  // on screen, may write.
   const seq = useRef(0);
+  const castingSeq = useRef(0);
+  const selectedRef = useRef<string | null>(selectedId);
+  useEffect(() => {
+    selectedRef.current = selectedId;
+  }, [selectedId]);
 
   const loadCast = useCallback(async () => {
     if (!projectId) {
@@ -58,10 +69,10 @@ export function CharacterStudioRoom({
       setSelectedId((cur) =>
         cur && list.some((m) => m.element_id === cur) ? cur : (list[0]?.element_id ?? null),
       );
-      setError(null);
+      setLoadError(null);
     } catch (err) {
       if (mine !== seq.current) return;
-      setError(err instanceof Error ? err.message : String(err));
+      setLoadError(err instanceof Error ? err.message : String(err));
     }
   }, [projectId]);
 
@@ -76,47 +87,58 @@ export function CharacterStudioRoom({
   }, [openCharacterId]);
 
   const loadCasting = useCallback(async (elementId: string) => {
+    const mine = ++castingSeq.current;
     try {
       const next = await api.getCharacterCasting(elementId);
-      setCasting((cur) => (cur && cur.element.id !== elementId && cur.element.id !== next.element.id ? cur : next));
-      setError(null);
+      if (mine !== castingSeq.current || selectedRef.current !== elementId) return;
+      setCasting(next);
+      setLoadError(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (mine !== castingSeq.current) return;
+      setLoadError(err instanceof Error ? err.message : String(err));
     }
   }, []);
 
+  // A character is loaded once the cast list says it is one of this
+  // project's: a link from another room, or from another project, may not be.
+  const onTheList = selectedId !== null && (cast ?? []).some((m) => m.element_id === selectedId);
   useEffect(() => {
-    if (!selectedId) {
+    if (!selectedId || !onTheList) {
       setCasting(null);
       return;
     }
     setCasting((cur) => (cur?.element.id === selectedId ? cur : null));
     void loadCasting(selectedId);
-  }, [selectedId, loadCasting]);
+  }, [selectedId, onTheList, loadCasting]);
 
   const reload = useCallback(async () => {
     await loadCast();
-    if (selectedId) await loadCasting(selectedId);
-  }, [loadCast, loadCasting, selectedId]);
+    // Whoever is on screen now, not whoever was when this was asked for.
+    if (selectedRef.current) await loadCasting(selectedRef.current);
+  }, [loadCast, loadCasting]);
 
   const shown = casting && casting.element.id === selectedId ? casting : null;
   const uncast = (cast ?? []).filter((m) => m.missing.length > 0 && m.shot_count + m.line_count > 0);
 
+  // The studio may also be casting on its own, after a script breakdown.
+  const studioCasting = castingAll || (cast ?? []).some((m) => m.studio_casting);
+
   // Faces and voices appear on the board as the studio picks them.
   useEffect(() => {
-    if (!castingAll) return;
+    if (!studioCasting) return;
     const t = window.setInterval(() => void reload(), 1500);
     return () => window.clearInterval(t);
-  }, [castingAll, reload]);
+  }, [studioCasting, reload]);
 
   const castEveryone = async () => {
-    if (!projectId) return;
+    if (!projectId || studioCasting) return;
+    // Before the cost is checked, so a second click cannot get in.
+    setCastingAll(true);
     setError(null);
     setCastAllNote(null);
     try {
       const spend = await authorizeGenerationSpend("image", uncast.length * 2);
       if (!spend.authorized) return;
-      setCastingAll(true);
       const done = await api.autoCast(projectId, {
         confirmPaid: spend.confirmPaid,
         allowPlaceholder: true,
@@ -152,9 +174,9 @@ export function CharacterStudioRoom({
         </p>
       </header>
 
-      {error && (
-        <div role="alert" className="rm-card rounded-xl px-4 py-3 text-sm" style={{ color: "var(--rm-danger)" }}>
-          {error}
+      {(error ?? loadError) && (
+        <div role="alert" data-testid="character-studio-error" className="rm-card rounded-xl px-4 py-3 text-sm" style={{ color: "var(--rm-danger)" }}>
+          {error ?? loadError}
         </div>
       )}
 
@@ -182,11 +204,11 @@ export function CharacterStudioRoom({
         <div className="grid gap-6 lg:grid-cols-[15rem_minmax(0,1fr)]">
           <div className="space-y-3">
             <CastRail cast={cast} selectedId={selectedId} onSelect={setSelectedId} />
-            {(uncast.length > 0 || castingAll) && (
+            {(uncast.length > 0 || studioCasting) && (
               <button
                 type="button"
                 data-testid="cast-everyone-btn"
-                disabled={castingAll}
+                disabled={studioCasting}
                 onClick={() => void castEveryone()}
                 className="rm-focus w-full rounded-xl px-3 py-2 text-xs font-medium disabled:opacity-50"
                 style={{
@@ -195,7 +217,7 @@ export function CharacterStudioRoom({
                   color: "var(--rm-text)",
                 }}
               >
-                {castingAll ? "The studio is casting…" : "Let the studio cast the rest"}
+                {studioCasting ? "The studio is casting…" : "Let the studio cast the rest"}
               </button>
             )}
             {castAllNote && (
@@ -206,7 +228,21 @@ export function CharacterStudioRoom({
           </div>
           <div className="min-w-0">
             {shown ? (
-              <CharacterStage casting={shown} desk={desk} onDesk={setDesk} onChanged={reload} />
+              <CharacterStage
+                casting={shown}
+                desk={desk}
+                onDesk={setDesk}
+                unsavedBrief={unsavedBriefs[shown.element.id] ?? null}
+                onUnsavedBrief={(brief) =>
+                  setUnsavedBriefs((prev) => {
+                    const next = { ...prev };
+                    if (brief) next[shown.element.id] = brief;
+                    else delete next[shown.element.id];
+                    return next;
+                  })
+                }
+                onChanged={reload}
+              />
             ) : (
               <div className="rm-card rounded-2xl p-10 text-center text-sm" style={{ color: "var(--rm-text-muted)" }}>
                 Loading…
@@ -232,11 +268,15 @@ function CharacterStage({
   casting,
   desk,
   onDesk,
+  unsavedBrief,
+  onUnsavedBrief,
   onChanged,
 }: {
   casting: CharacterCasting;
   desk: Desk;
   onDesk: (desk: Desk) => void;
+  unsavedBrief: Brief | null;
+  onUnsavedBrief: (brief: Brief | null) => void;
   onChanged: () => Promise<void>;
 }) {
   const status = castStatus(casting.member);
@@ -280,7 +320,12 @@ function CharacterStage({
       </div>
       <div role="tabpanel" id="desk-panel" aria-labelledby={`desk-tab-${desk}`}>
         {desk === "brief" ? (
-          <BriefDesk casting={casting} onSaved={onChanged} />
+          <BriefDesk
+            casting={casting}
+            unsaved={unsavedBrief}
+            onUnsaved={onUnsavedBrief}
+            onSaved={onChanged}
+          />
         ) : desk === "casting" ? (
           <CastingDesk casting={casting} onChanged={onChanged} />
         ) : desk === "voice" ? (

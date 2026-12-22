@@ -15,6 +15,10 @@ export interface SheetFrame {
   state: CandidateState;
   /** Tall pictures (full length) are fitted, not cropped. */
   fit?: "cover" | "contain";
+  /** What a screen reader hears after the label, in place of the state. */
+  said?: string;
+  /** Selecting this frame does nothing, so it is not offered as a control. */
+  inert?: boolean;
 }
 
 interface ContactSheetProps {
@@ -67,7 +71,8 @@ export function ContactSheet({
               data-state={f.state}
               data-code={f.code}
               aria-pressed={selected}
-              aria-label={`${f.label}, ${STATE_WORD[f.state]}`}
+              aria-label={`${f.label}, ${f.said ?? STATE_WORD[f.state]}`}
+              disabled={f.inert}
               onClick={() => onSelect(f.id)}
               className="rm-frame group relative block w-full"
             >

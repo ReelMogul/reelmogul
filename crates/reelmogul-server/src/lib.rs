@@ -1838,12 +1838,24 @@ async fn dispatch_api(
         // made; they land on the sheet as each finishes.
         "open_casting_round" => match serde_json::from_value::<CastingRoundArgs>(args) {
             Ok(parsed) => {
-                let opened = store.open_casting_round(
-                    &parsed.element_id,
-                    &parsed.note,
-                    parsed.count.unwrap_or(reelmogul_core::casting::ROUND_SIZE),
-                    &parsed.call_back,
-                );
+                let opening = {
+                    let store = Arc::clone(&state.store);
+                    let (element_id, note, call_back) = (
+                        parsed.element_id.clone(),
+                        parsed.note.clone(),
+                        parsed.call_back.clone(),
+                    );
+                    let count = parsed.count.unwrap_or(reelmogul_core::casting::ROUND_SIZE);
+                    tokio::task::spawn_blocking(move || {
+                        store.open_casting_round(&element_id, &note, count, &call_back)
+                    })
+                };
+                let opened = match opening.await {
+                    Ok(opened) => opened,
+                    Err(e) => Err(CoreError::InvalidInput(format!(
+                        "the round could not be opened: {e}"
+                    ))),
+                };
                 if let Ok(round) = &opened {
                     for candidate in &round.candidates {
                         let (store, secrets, id) = (
@@ -1891,15 +1903,28 @@ async fn dispatch_api(
                         parsed.confirm_paid,
                     )
                     .await;
-                api_result(match made {
-                    Ok(job) if job.status == reelmogul_core::JobStatus::Failed => {
-                        Err(CoreError::Provider(job.error_message.unwrap_or_else(
-                            || "the picture did not finish".to_string(),
-                        )))
+                match made {
+                    // Failed or cancelled, there is no view: say so. One
+                    // still running at the service lands when it is done.
+                    Ok(job)
+                        if matches!(
+                            job.status,
+                            reelmogul_core::JobStatus::Failed
+                                | reelmogul_core::JobStatus::Cancelled
+                        ) =>
+                    {
+                        api_result::<reelmogul_core::CharacterCasting, CoreError>(Err(
+                            CoreError::Provider(
+                                job.error_message
+                                    .unwrap_or_else(|| "the picture did not finish".to_string()),
+                            ),
+                        ))
                     }
-                    Ok(_) => store.character_casting(&parsed.element_id),
-                    Err(e) => Err(e),
-                })
+                    Ok(_) => {
+                        run_blocking(move || store.character_casting(&parsed.element_id)).await
+                    }
+                    Err(e) => api_result::<reelmogul_core::CharacterCasting, CoreError>(Err(e)),
+                }
             }
             Err(err) => bad_args(err),
         },

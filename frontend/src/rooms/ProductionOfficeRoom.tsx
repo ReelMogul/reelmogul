@@ -146,20 +146,25 @@ export function ProductionOfficeRoom({
 
   // One small real job for a need, so the sheet can say it works.
   const handleTestNeed = async (need: StudioNeed) => {
+    if (testingNeed) return;
+    // Before the cost is checked, so a second click cannot get in.
+    setTestingNeed(need);
     setError(null);
     setNotice(null);
     try {
       const spend = await authorizeGenerationSpend(NEED_MODALITY[need], 1, 4);
       if (!spend.authorized) return;
-      setTestingNeed(need);
       const result = await api.testNeed(need, spend.confirmPaid);
+      if (!mountedRef.current) return;
+      // Reloading clears the last error, so it comes before saying how the
+      // test went.
+      await loadAll();
       if (!mountedRef.current) return;
       if (result.job.status === "failed") {
         setError(plainMessage(result.job.error_message ?? "The test did not finish."));
       } else {
         setNotice(`${NEED_LABEL[need]} works. The result is in the job list.`);
       }
-      await loadAll();
       if (result.output_asset) await onMediaGenerated();
     } catch (err) {
       if (!mountedRef.current) return;

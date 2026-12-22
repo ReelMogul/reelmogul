@@ -4,15 +4,23 @@
 import { useEffect, useState } from "react";
 import { api } from "../../api/client";
 import type { CharacterCasting, CharacterTraits } from "../../api/types";
+import { authorizeGenerationSpend } from "../../lib/confirmSpend";
 import { Sides } from "./Sides";
 
 interface BriefDeskProps {
   casting: CharacterCasting;
+  /**
+   * What has been typed or drafted and not saved. The room keeps it, so it
+   * outlives a look at another department or character, and a reload of
+   * the saved brief does not write over it.
+   */
+  unsaved: Brief | null;
+  onUnsaved: (brief: Brief | null) => void;
   onSaved: () => Promise<void>;
 }
 
 /** The brief with every trait present (the wire type leaves empty ones out). */
-type Brief = Required<CharacterTraits>;
+export type Brief = Required<CharacterTraits>;
 
 const full = (t: CharacterTraits): Brief => ({
   age: t.age ?? "",
@@ -45,17 +53,14 @@ const same = (a: Brief, b: Brief) =>
  * The brief: who the character is to look at and listen to. It is what every
  * headshot is asked for and what every reading is directed by.
  */
-export function BriefDesk({ casting, onSaved }: BriefDeskProps) {
+export function BriefDesk({ casting, unsaved, onUnsaved, onSaved }: BriefDeskProps) {
   const saved = full(casting.sheet.traits);
-  const [draft, setDraft] = useState<Brief>(saved);
+  const draft = unsaved ?? saved;
+  const setDraft = (next: Brief) => onUnsaved(same(next, saved) ? null : next);
   const [busy, setBusy] = useState<"save" | "draft" | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  // A different character, or a save landing, resets the form.
-  useEffect(() => {
-    setDraft(full(casting.sheet.traits));
-  }, [casting.element.id, casting.sheet.updated_at_ms]);
   // Only a different character clears what was last said.
   useEffect(() => {
     setMessage(null);
@@ -69,6 +74,7 @@ export function BriefDesk({ casting, onSaved }: BriefDeskProps) {
     setError(null);
     try {
       await api.setCharacterTraits(casting.element.id, draft);
+      onUnsaved(null);
       await onSaved();
       setMessage("Brief saved.");
     } catch (err) {
@@ -83,7 +89,9 @@ export function BriefDesk({ casting, onSaved }: BriefDeskProps) {
     setError(null);
     setMessage(null);
     try {
-      const drafted = await api.draftCharacterBrief(casting.element.id, true);
+      const spend = await authorizeGenerationSpend("text", 1);
+      if (!spend.authorized) return;
+      const drafted = await api.draftCharacterBrief(casting.element.id, spend.confirmPaid);
       setDraft(full(drafted));
       setMessage("Drafted from the script. Edit it, then save.");
     } catch (err) {

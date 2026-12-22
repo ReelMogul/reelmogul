@@ -13,6 +13,8 @@ interface CastingDeskProps {
 }
 
 const ROUND_SIZE = 6;
+/** The most faces one round photographs. */
+const MAX_ROUND_SIZE = 12;
 
 /** "2C": round two, third frame. */
 const frameCode = (round: number, slot: number) => `${round}${String.fromCharCode(65 + (slot % 26))}`;
@@ -23,16 +25,6 @@ const VIEWS: { view: ViewRole; name: string }[] = [
   { view: "face_profile", name: "Profile" },
   { view: "full_body", name: "Full length" },
 ];
-
-/** Reads a view from the label a picture is filed under, as the engine does. */
-function viewOf(label: string): ViewRole {
-  const l = label.toLowerCase();
-  if (l.includes("full")) return "full_body";
-  if (l.includes("profile")) return "face_profile";
-  if (l.includes("quarter")) return "face_three_quarter";
-  if (l.includes("front") || l.includes("face")) return "face_front";
-  return "other";
-}
 
 const quiet = {
   background: "var(--rm-elevated)",
@@ -55,6 +47,8 @@ export function CastingDesk({ casting, onChanged }: CastingDeskProps) {
   const [error, setError] = useState<string | null>(null);
   const [justMarked, setJustMarked] = useState<ReadonlySet<string>>(new Set());
   const [shootingViews, setShootingViews] = useState<ReadonlySet<ViewRole>>(new Set());
+  // Set before the cost is checked, so a second click cannot get in.
+  const [startingViews, setStartingViews] = useState(false);
 
   useEffect(() => {
     setSelectedId(null);
@@ -62,6 +56,7 @@ export function CastingDesk({ casting, onChanged }: CastingDeskProps) {
     setError(null);
     setJustMarked(new Set());
     setShootingViews(new Set());
+    setStartingViews(false);
   }, [elementId]);
 
   const rounds = useMemo(() => [...casting.rounds].reverse(), [casting.rounds]);
@@ -72,12 +67,26 @@ export function CastingDesk({ casting, onChanged }: CastingDeskProps) {
   const codeOf = (c: CastingCandidate) =>
     frameCode(casting.rounds.find((r) => r.id === c.round_id)?.round_number ?? 0, c.slot);
 
-  // Headshots land one by one while a round is being shot.
+  // The identity set, as the studio files it. The studio also says which
+  // views are being shot, so leaving this desk and coming back does not
+  // offer to pay for one that is already on its way.
+  const frameOf = (v: ViewRole) => casting.identity.find((f) => f.view === v) ?? null;
+  const filed = (v: ViewRole) => Boolean(frameOf(v)?.asset_id);
+  const hasFace = filed("face_front");
+  const viewsOnTheirWay = casting.identity.some((f) => f.in_flight);
+  const viewsInFlight = new Set<ViewRole>([
+    ...shootingViews,
+    ...casting.identity.filter((f) => f.in_flight).map((f) => f.view),
+  ]);
+  const viewsBusy = startingViews || viewsInFlight.size > 0;
+  const missingViews = VIEWS.filter((v) => v.view !== "face_front" && !filed(v.view)).map((v) => v.view);
+
+  // Pictures land one by one while a round or a view is being shot.
   useEffect(() => {
-    if (!shooting) return;
+    if (!shooting && !viewsOnTheirWay) return;
     const t = window.setInterval(() => void onChanged(), 1200);
     return () => window.clearInterval(t);
-  }, [shooting, onChanged]);
+  }, [shooting, viewsOnTheirWay, onChanged]);
 
   const run = async (work: () => Promise<void>) => {
     setBusy(true);
@@ -94,11 +103,13 @@ export function CastingDesk({ casting, onChanged }: CastingDeskProps) {
 
   const shootRound = (callBack: string[]) =>
     run(async () => {
-      const spend = await authorizeGenerationSpend("image", ROUND_SIZE);
+      // Everyone called back is photographed again at least once.
+      const size = Math.max(ROUND_SIZE, callBack.length);
+      const spend = await authorizeGenerationSpend("image", size);
       if (!spend.authorized) return;
       await api.openCastingRound(elementId, {
         note,
-        count: ROUND_SIZE,
+        count: size,
         callBack,
         confirmPaid: spend.confirmPaid,
       });
@@ -125,13 +136,9 @@ export function CastingDesk({ casting, onChanged }: CastingDeskProps) {
       await api.retryCastingCandidate(c.id, spend.confirmPaid);
     });
 
-  // The identity set: the cast face and the other views made from it.
-  const pictures = casting.element.assets.filter((a) => a.asset.kind === "image");
-  const byView = (v: ViewRole) => pictures.find((a) => viewOf(a.angle_label) === v) ?? null;
-  const face = byView("face_front") ?? pictures.find((a) => a.is_cover) ?? pictures[0] ?? null;
-  const missingViews = VIEWS.filter((v) => v.view !== "face_front" && !byView(v.view)).map((v) => v.view);
-
   const shootViews = async (views: ViewRole[]) => {
+    if (viewsBusy) return;
+    setStartingViews(true);
     setError(null);
     try {
       const spend = await authorizeGenerationSpend("image", views.length);
@@ -159,17 +166,29 @@ export function CastingDesk({ casting, onChanged }: CastingDeskProps) {
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       setShootingViews(new Set());
+    } finally {
+      setStartingViews(false);
     }
   };
 
   const viewFrames: SheetFrame[] = VIEWS.map(({ view, name: viewName }) => {
-    const filed = view === "face_front" ? face : byView(view);
+    const inFlight = viewsInFlight.has(view);
+    const isFace = view === "face_front";
     return {
       id: view,
       code: viewName,
       label: `${viewName} view of ${name}`,
-      sha: filed?.asset.blob_sha256 ?? null,
-      state: shootingViews.has(view) ? "pending" : "ready",
+      sha: frameOf(view)?.blob_sha256 ?? null,
+      state: inFlight ? "pending" : "ready",
+      said: inFlight
+        ? "being shot"
+        : isFace
+          ? "the cast face"
+          : filed(view)
+            ? "on file, select to shoot it again"
+            : "not shot yet",
+      // Only a view on file can be shot again from here.
+      inert: isFace || !filed(view) || viewsBusy,
       fit: view === "full_body" ? "contain" : "cover",
     };
   });
@@ -207,8 +226,14 @@ export function CastingDesk({ casting, onChanged }: CastingDeskProps) {
             <button
               type="button"
               data-testid="call-back-btn"
-              disabled={busy || shooting || kept.length === 0}
-              title={kept.length === 0 ? "Keep a headshot first" : undefined}
+              disabled={busy || shooting || kept.length === 0 || kept.length > MAX_ROUND_SIZE}
+              title={
+                kept.length === 0
+                  ? "Keep a headshot first"
+                  : kept.length > MAX_ROUND_SIZE
+                    ? `Call back at most ${MAX_ROUND_SIZE} at a time: un-keep some first`
+                    : undefined
+              }
               onClick={() => void shootRound(kept.map((c) => c.id))}
               className={BTN}
               style={quiet}
@@ -307,7 +332,8 @@ export function CastingDesk({ casting, onChanged }: CastingDeskProps) {
                     <button
                       type="button"
                       data-testid="cast-frame-btn"
-                      disabled={busy}
+                      disabled={busy || viewsBusy}
+                      title={viewsBusy ? "Wait for the views being shot to land" : undefined}
                       onClick={() => void cast(selected)}
                       className={`${BTN} font-semibold`}
                       style={loud}
@@ -327,27 +353,27 @@ export function CastingDesk({ casting, onChanged }: CastingDeskProps) {
           <div>
             <h3 className="text-sm font-semibold">Identity set</h3>
             <p className="mt-0.5 max-w-prose text-xs" style={{ color: "var(--rm-text-secondary)" }}>
-              {face
+              {hasFace
                 ? "Every shot is made from these. A close-up is sent the face, a wide shot the full length."
                 : `Cast a face and the other views of ${name} are made from it.`}
             </p>
           </div>
-          {face && missingViews.length > 0 && (
+          {hasFace && missingViews.length > 0 && (
             <button
               type="button"
               data-testid="shoot-views-btn"
-              disabled={shootingViews.size > 0}
+              disabled={viewsBusy}
               onClick={() => void shootViews(missingViews)}
               className={`${BTN} font-semibold`}
               style={loud}
             >
-              {shootingViews.size > 0
+              {viewsBusy
                 ? "Shooting…"
                 : `Shoot the ${missingViews.length === 3 ? "other three" : "missing"} views`}
             </button>
           )}
         </div>
-        {face && (
+        {hasFace && (
           <div className="max-w-xl">
             <ContactSheet
               testId="identity-sheet"
@@ -355,7 +381,7 @@ export function CastingDesk({ casting, onChanged }: CastingDeskProps) {
               frames={viewFrames}
               selectedId={null}
               onSelect={(id) => {
-                if (id !== "face_front" && shootingViews.size === 0 && byView(id as ViewRole)) {
+                if (id !== "face_front" && filed(id as ViewRole)) {
                   void shootViews([id as ViewRole]);
                 }
               }}

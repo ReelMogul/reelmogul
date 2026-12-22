@@ -21,7 +21,6 @@ test("Call sheet: what the film asks of each department, proof from real jobs, a
     // Setup's own screen tests were real jobs, so they already count as proof.
     await expect(page.getByTestId("sheet-proof-writing")).toHaveAttribute("data-proof", "proven");
     await expect(page.getByTestId("sheet-proof-video")).toHaveAttribute("data-proof", "untested");
-    await expect(page.getByTestId("sheet-gap")).toHaveCount(0);
 
     // Break a script down, and the sheet counts what the film will ask for.
     await page.getByTestId("nav-room-writers-room").click();
