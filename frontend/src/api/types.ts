@@ -179,6 +179,8 @@ export type CastMember = {
 	shot_count: number,
 	/**  What shooting still lacks ("a face", "a voice"). Empty when ready. */
 	missing: string[],
+	/**  The studio is casting this character's film right now. */
+	studio_casting: boolean,
 };
 
 /**  How far a character's casting has got. */

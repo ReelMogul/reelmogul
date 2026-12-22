@@ -246,7 +246,7 @@ const PHOTOREAL: &str = "Photorealistic, natural skin texture, photographed on a
 
 /// Faces a round spreads its candidates across, so six headshots are six
 /// people and not one person six times. Each stays inside the brief.
-const FACES: [&str; 12] = [
+pub(crate) const FACES: [&str; 12] = [
     "a lean, angular face",
     "a soft, rounded face",
     "a long face with a high forehead",
@@ -427,6 +427,8 @@ pub struct CastMember {
     pub shot_count: u32,
     /// What shooting still lacks ("a face", "a voice"). Empty when ready.
     pub missing: Vec<String>,
+    /// The studio is casting this character's film right now.
+    pub studio_casting: bool,
 }
 
 /// A character a film is about to shoot without everything it needs.
@@ -675,20 +677,31 @@ impl StudioStore {
         };
         let line_count = shots.iter().filter(|s| speaks(&s.3, &s.4)).count() as u32;
         let shot_count = shots.iter().filter(|s| s.2.contains(&element.id)).count() as u32;
+        // Someone only heard (a narrator, a voice on the radio) needs no
+        // face: nobody will see it.
+        let heard_only = shot_count == 0 && line_count > 0;
         let mut missing = Vec::new();
-        if !has_face {
+        if !has_face && !heard_only {
             missing.push("a face".to_string());
         }
         if line_count > 0 && !has_voice {
             missing.push("a voice".to_string());
         }
-        // A face somebody filed by hand is a cast face; a recorded state
-        // with no face left behind it is not.
-        let cast_state = match (self.character_sheet(&element.id)?.cast_state, has_face) {
-            (_, false) => CastState::Uncast,
-            (CastState::Uncast, true) => CastState::Cast,
-            (state, true) => state,
+        // The studio's own pick stays marked as such for as long as any of
+        // it is there. Otherwise a face somebody filed by hand is a cast
+        // face (for someone only heard, a voice is), and a recorded state
+        // with nothing left behind it is not.
+        let is_cast = has_face || (heard_only && has_voice);
+        let cast_state = match self.character_sheet(&element.id)?.cast_state {
+            CastState::Provisional if has_face || has_voice => CastState::Provisional,
+            _ if !is_cast => CastState::Uncast,
+            CastState::Uncast | CastState::Provisional => CastState::Cast,
+            state => state,
         };
+        let studio_casting = element
+            .project_id
+            .as_deref()
+            .is_some_and(|p| self.in_hand(&format!("auto_cast:{p}")));
         Ok(CastMember {
             element_id: element.id.clone(),
             name: element.name.clone(),
@@ -701,6 +714,7 @@ impl StudioStore {
             line_count,
             shot_count,
             missing,
+            studio_casting,
         })
     }
 
@@ -978,8 +992,11 @@ impl StudioStore {
                 }
                 None => {
                     let traits = self.character_sheet(&element.id)?.traits;
-                    // Later rounds move on through the spread of faces.
-                    let n = (round_number.saturating_sub(1) * size + candidate.slot) as usize;
+                    // Later rounds move on through the spread of faces, and
+                    // each character of a film starts somewhere else in it,
+                    // so a cast does not come out as siblings.
+                    let n = (round_number.saturating_sub(1) * size + candidate.slot) as usize
+                        + self.place_in_cast(&element);
                     headshot_prompt(
                         &casting_brief(&element, &traits),
                         FACES[n % FACES.len()],
@@ -1006,6 +1023,20 @@ impl StudioStore {
         .await;
         self.record_outcome("casting_candidates", &candidate.id, made.map(|r| r.job))?;
         self.casting_candidate(&candidate.id)
+    }
+
+    /// Where a character stands among its project's characters, oldest
+    /// first. 0 for one that belongs to no project.
+    fn place_in_cast(&self, element: &LibraryElement) -> usize {
+        let Some(project_id) = element.project_id.as_deref() else {
+            return 0;
+        };
+        let mut ids: Vec<String> = self
+            .list_library_elements(Some(project_id), true, Some(ElementKind::Character))
+            .map(|all| all.into_iter().map(|e| e.id).collect())
+            .unwrap_or_default();
+        ids.sort();
+        ids.iter().position(|id| *id == element.id).unwrap_or(0)
     }
 
     /// What became of the job behind a candidate or an audition. A finished
@@ -1222,7 +1253,7 @@ impl StudioStore {
     /// Accepts the face and voice the studio picked.
     pub fn confirm_cast(&self, element_id: &str) -> Result<CharacterCasting, CoreError> {
         let casting = self.character_casting(element_id)?;
-        if !casting.member.has_face {
+        if casting.member.cast_state == CastState::Uncast {
             return Err(CoreError::InvalidInput(
                 "cast a face first: there is nothing to confirm".into(),
             ));

@@ -208,6 +208,28 @@ pub fn voice_by_description<'a>(
     .or_else(|| free.first())
 }
 
+/// The voices the studio casts from: those of the model dialogue is routed
+/// to, so lines stay on the model the filmmaker chose, else those of the
+/// best model that lists any (`choices` is best first).
+pub fn voices_to_cast_from(
+    choices: &[VoiceChoice],
+    routed: Option<(&str, &str)>,
+) -> Vec<VoiceChoice> {
+    let on = |provider: &str, model: &str| -> Vec<VoiceChoice> {
+        choices
+            .iter()
+            .filter(|c| c.provider_id == provider && c.model_id == model)
+            .cloned()
+            .collect()
+    };
+    let routed = routed.map(|(p, m)| on(p, m)).unwrap_or_default();
+    match (routed.is_empty(), choices.first()) {
+        (false, _) => routed,
+        (true, Some(best)) => on(&best.provider_id, &best.model_id),
+        (true, None) => Vec::new(),
+    }
+}
+
 impl StudioStore {
     /// Drafts briefs for characters from the project's scripts and Bible.
     /// Nothing is saved. Returns each character's element id with its
@@ -341,8 +363,9 @@ impl StudioStore {
     }
 
     /// Picks a voice for a character that nobody else speaks in, from the
-    /// best connected speech model that lists its voices. `None` when no
-    /// such model is connected. Also returns what choosing cost.
+    /// model dialogue is routed to (see [`voices_to_cast_from`]). `None`
+    /// when no connected speech model lists its voices. Also returns what
+    /// choosing cost.
     async fn pick_free_voice(
         &self,
         secrets: &SecretStore,
@@ -352,14 +375,16 @@ impl StudioStore {
         notes: &mut Vec<String>,
     ) -> Result<Option<(VoiceChoice, u32)>, CoreError> {
         let choices = self.voice_choices(secrets, &member.element_id)?;
-        let Some(first) = choices.first() else {
+        let routed = self.route_for(secrets, ProductionTask::Dialogue).ok();
+        let on_model = voices_to_cast_from(
+            &choices,
+            routed
+                .as_ref()
+                .map(|m| (m.provider_id.as_str(), m.model_id.as_str())),
+        );
+        let Some(first) = on_model.first().cloned() else {
             return Ok(None);
         };
-        let on_model: Vec<VoiceChoice> = choices
-            .iter()
-            .filter(|c| c.provider_id == first.provider_id && c.model_id == first.model_id)
-            .cloned()
-            .collect();
         let mut free: Vec<VoiceChoice> = on_model
             .iter()
             .filter(|c| c.taken_by.is_empty())
@@ -445,6 +470,17 @@ impl StudioStore {
         opts: AutoCastOptions,
     ) -> Result<AutoCastResult, CoreError> {
         let mut out = AutoCastResult::default();
+        // One pass at a time over a film: two would each spend up to the
+        // limit and shoot the same faces.
+        let Some(_casting) = self.take_in_hand(format!("auto_cast:{project_id}")) else {
+            out.notes
+                .push("The studio is already casting this film.".to_string());
+            return Ok(out);
+        };
+        // What somebody did by hand while this pass was busy is theirs: each
+        // step looks again before it touches a character.
+        let now =
+            |id: &str| -> Result<CastMember, CoreError> { Ok(self.character_casting(id)?.member) };
         let needy: Vec<CastMember> = self
             .cast_list(project_id)?
             .into_iter()
@@ -491,6 +527,9 @@ impl StudioStore {
                 Ok((briefs, cents)) => {
                     out.cents += cents;
                     for (id, traits) in briefs {
+                        if !self.character_sheet(&id)?.traits.is_empty() {
+                            continue;
+                        }
                         self.set_character_traits(&id, &traits)?;
                         if let Some(m) = needy.iter().find(|m| m.element_id == id) {
                             out.briefs.push(m.name.clone());
@@ -504,8 +543,15 @@ impl StudioStore {
         }
 
         // 2. A face.
-        let faceless: Vec<&CastMember> = needy.iter().filter(|m| !m.has_face).collect();
+        //    Not for someone only heard: nobody will see it.
+        let faceless: Vec<&CastMember> = needy
+            .iter()
+            .filter(|m| !m.has_face && m.shot_count > 0)
+            .collect();
         for (i, m) in faceless.iter().enumerate() {
+            if now(&m.element_id)?.has_face {
+                continue;
+            }
             if over(&out) {
                 out.notes.push(limit_note(faceless.len() - i));
                 break;
@@ -521,6 +567,10 @@ impl StudioStore {
                     .push(format!("No face for {}: {}", m.name, shot.error));
                 break;
             }
+            if now(&m.element_id)?.has_face {
+                // Cast by hand while this one was being shot: theirs stands.
+                continue;
+            }
             self.cast_candidate(&shot.id)?;
             self.set_cast_state(&m.element_id, CastState::Provisional)?;
             out.faces.push(m.name.clone());
@@ -529,10 +579,16 @@ impl StudioStore {
         // 3. A voice nobody else has.
         let mut no_voices_noted = false;
         for m in needy.iter().filter(|m| m.line_count > 0 && !m.has_voice) {
+            if now(&m.element_id)?.has_voice {
+                continue;
+            }
             let traits = self.character_sheet(&m.element_id)?.traits;
             let picked = self
                 .pick_free_voice(secrets, m, &traits, !over(&out), &mut out.notes)
                 .await?;
+            if now(&m.element_id)?.has_voice {
+                continue;
+            }
             let Some((voice, cents)) = picked else {
                 if !no_voices_noted {
                     out.notes.push(
@@ -575,6 +631,8 @@ impl StudioStore {
                     out.cents += job.actual_cost_cents.unwrap_or(0);
                     out.views.push(m.name.clone());
                 }
+                // What it cost is not known for sure, and the same reason
+                // would likely stop the rest: nothing more is started.
                 Ok(job) => {
                     out.cents += job.actual_cost_cents.unwrap_or(0);
                     out.notes.push(format!(
@@ -583,6 +641,7 @@ impl StudioStore {
                         job.error_message
                             .unwrap_or_else(|| "not finished yet".into())
                     ));
+                    break;
                 }
                 Err(e) => {
                     out.notes.push(format!("No full-length views: {e}"));
@@ -754,6 +813,166 @@ mod tests {
             .expect("auto-cast");
         assert!(again.did_nothing() && again.notes.is_empty(), "{again:?}");
         assert_eq!(store.cast_list(&project_id).expect("cast"), cast);
+    }
+
+    /// Review of phase 1: a narrator who is only heard was bought a face and
+    /// a full-length view before anyone on screen, out of the same limit.
+    #[tokio::test]
+    async fn someone_only_heard_gets_a_voice_and_no_face() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = StudioStore::open_in_dir(dir.path().join("studio")).expect("store");
+        let secrets = SecretStore::isolated_file(dir.path().join("secrets.env"));
+        store.set_demo_providers(true);
+        let proj = store.create_project("Harbor Light").expect("project");
+        let video = store
+            .create_video(CreateVideoRequest {
+                project_id: proj.id.clone(),
+                title: "Harbor Light".into(),
+                synopsis: String::new(),
+                script_text: "INT. HARBOR OFFICE - NIGHT\n\nMARA pencils four letters on a \
+                              tide table.\n\nNARRATOR (V.O.)\nNobody had heard that call sign \
+                              in forty years.\n\nNARRATOR (V.O.)\nNobody but her.\n\nMARA\n\
+                              You kept the log.\n"
+                    .into(),
+            })
+            .expect("video");
+        store
+            .analyze_and_populate_video(&video.id, true)
+            .expect("analyze");
+        let narrator = |store: &StudioStore| {
+            store
+                .cast_list(&proj.id)
+                .expect("cast")
+                .into_iter()
+                .find(|m| m.name.eq_ignore_ascii_case("narrator"))
+                .expect("the narrator is on the cast list")
+        };
+        let before = narrator(&store);
+        assert_eq!((before.shot_count, before.line_count), (0, 2));
+        assert_eq!(before.missing, ["a voice"], "nobody sees them");
+
+        let done = store
+            .auto_cast(&secrets, &proj.id, demo_cast())
+            .await
+            .expect("auto-cast");
+        assert_eq!(done.faces, ["Mara"]);
+        assert_eq!(done.views, ["Mara"]);
+        assert_eq!(done.voices.len(), 2, "{:?}", done.voices);
+        let after = narrator(&store);
+        assert!(!after.has_face && after.has_voice);
+        assert!(after.missing.is_empty());
+        // The studio's pick of a voice is still a pick somebody should hear.
+        assert_eq!(after.cast_state, CastState::Provisional);
+        let warned = store.cast_warnings(&video.id).expect("warnings");
+        assert!(
+            warned.iter().any(|w| w.element_id == after.element_id
+                && w.problems[0].starts_with("Cast by the studio")),
+            "{warned:?}"
+        );
+        let confirmed = store.confirm_cast(&after.element_id).expect("confirm");
+        assert_eq!(confirmed.member.cast_state, CastState::Cast);
+    }
+
+    /// Review of phase 1: every auto-cast character was asked for the same
+    /// kind of face, so a film's cast came out as siblings.
+    #[tokio::test]
+    async fn each_character_is_asked_for_a_different_kind_of_face() {
+        let (_dir, store, secrets, project_id, _video) = harbor();
+        store
+            .auto_cast(&secrets, &project_id, demo_cast())
+            .await
+            .expect("auto-cast");
+        let prompts: Vec<String> = {
+            let conn = store.conn.lock().unwrap();
+            let mut q = conn
+                .prepare(
+                    "SELECT prompt FROM generation_jobs WHERE target_kind = 'casting_candidate'
+                     ORDER BY created_at_ms, id",
+                )
+                .unwrap();
+            q.query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        assert_eq!(prompts.len(), 2);
+        let kind = |p: &str| {
+            crate::casting::FACES
+                .iter()
+                .position(|f| p.contains(f))
+                .expect("a face hint")
+        };
+        assert_ne!(kind(&prompts[0]), kind(&prompts[1]), "{prompts:?}");
+    }
+
+    /// Review of phase 1: the studio cast voices on the best-rated speech
+    /// model it could find, and every line then moved to that model, away
+    /// from the one the filmmaker had routed dialogue to.
+    #[test]
+    fn voices_are_cast_on_the_model_dialogue_is_routed_to() {
+        let on = |provider: &str, model: &str, id: &str| VoiceChoice {
+            provider_id: provider.into(),
+            model_id: model.into(),
+            ..voice(id, id, "", &[])
+        };
+        // Best model first, as `voice_choices` lists them.
+        let choices = [
+            on("google", "gemini-tts", "Kore"),
+            on("venice", "tts-kokoro", "af_bella"),
+            on("venice", "tts-kokoro", "am_adam"),
+        ];
+        let ids =
+            |v: Vec<VoiceChoice>| -> Vec<String> { v.into_iter().map(|c| c.voice_id).collect() };
+        assert_eq!(
+            ids(voices_to_cast_from(
+                &choices,
+                Some(("venice", "tts-kokoro"))
+            )),
+            ["af_bella", "am_adam"]
+        );
+        // Routed to a model that lists no voices: the best that does.
+        assert_eq!(
+            ids(voices_to_cast_from(&choices, Some(("openai", "tts-2")))),
+            ["Kore"]
+        );
+        assert_eq!(ids(voices_to_cast_from(&choices, None)), ["Kore"]);
+        assert!(voices_to_cast_from(&[], None).is_empty());
+    }
+
+    /// Review of phase 1: nothing stopped two casting passes over one film,
+    /// each with its own spending limit and each shooting the same faces.
+    #[tokio::test]
+    async fn a_film_is_cast_by_one_pass_at_a_time() {
+        let (_dir, store, secrets, project_id, _video) = harbor();
+        let running = store
+            .take_in_hand(format!("auto_cast:{project_id}"))
+            .expect("nothing in hand yet");
+        assert!(
+            store
+                .cast_list(&project_id)
+                .unwrap()
+                .iter()
+                .all(|m| m.studio_casting)
+        );
+        let second = store
+            .auto_cast(&secrets, &project_id, demo_cast())
+            .await
+            .expect("auto-cast");
+        assert!(second.did_nothing(), "{second:?}");
+        assert_eq!(second.notes, ["The studio is already casting this film."]);
+        drop(running);
+        assert!(
+            store
+                .cast_list(&project_id)
+                .unwrap()
+                .iter()
+                .all(|m| !m.studio_casting)
+        );
+        let done = store
+            .auto_cast(&secrets, &project_id, demo_cast())
+            .await
+            .expect("auto-cast");
+        assert_eq!(done.faces, ["Jonas", "Mara"]);
     }
 
     #[tokio::test]

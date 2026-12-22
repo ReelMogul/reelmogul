@@ -38,9 +38,46 @@ pub struct StudioStore {
     pub(crate) active_polls: Mutex<std::collections::HashSet<String>>,
     /// Render batches with a live runner (one runner per batch).
     pub(crate) active_batches: Mutex<std::collections::HashSet<String>>,
+    /// Paid work this process has in hand, by key (see [`InHand`]).
+    pub(crate) active_work: Mutex<std::collections::HashSet<String>>,
     /// Opt-in replay cache for identical generation requests (film test
     /// loop only; never enabled by the app).
     pub(crate) generation_cache: Mutex<Option<PathBuf>>,
+}
+
+/// A piece of paid work in hand in this process, so a second click, a
+/// second window or a background pass does not start (and pay for) the same
+/// thing again. Released when dropped. It does not outlive the process:
+/// work cut short by a restart is settled when the studio next opens.
+pub(crate) struct InHand<'a> {
+    store: &'a StudioStore,
+    key: String,
+}
+
+impl Drop for InHand<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut active) = self.store.active_work.lock() {
+            active.remove(&self.key);
+        }
+    }
+}
+
+impl StudioStore {
+    /// Takes `key` in hand, or `None` when it already is.
+    pub(crate) fn take_in_hand(&self, key: String) -> Option<InHand<'_>> {
+        let mut active = self.active_work.lock().ok()?;
+        // The guard is built only on success: dropping one releases the key
+        // and takes this lock.
+        if !active.insert(key.clone()) {
+            return None;
+        }
+        drop(active);
+        Some(InHand { store: self, key })
+    }
+
+    pub(crate) fn in_hand(&self, key: &str) -> bool {
+        self.active_work.lock().is_ok_and(|a| a.contains(key))
+    }
 }
 
 /// Maximum decoded size accepted by base64 media upload (48 MiB).
@@ -120,6 +157,7 @@ impl StudioStore {
             ),
             active_polls: Mutex::new(std::collections::HashSet::new()),
             active_batches: Mutex::new(std::collections::HashSet::new()),
+            active_work: Mutex::new(std::collections::HashSet::new()),
             generation_cache: Mutex::new(None),
         })
     }
