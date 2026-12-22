@@ -72,12 +72,16 @@ line and which names the action spells out. Then the scene plan
 (`scene_plan.rs`, task `breakdown`, one structured text call per scene) reads
 each scene as a script supervisor would and decides who is visible in every
 shot as framed, including characters the script names only by pronoun or role
-and those still in the room from earlier, and how each line is delivered.
+and those still in the room from earlier, how each line is delivered, and
+what the camera sees. The parser gives every shot cut from one paragraph of
+action that whole paragraph, so without the plan a close-up of the speaker is
+drawn as whatever happened just before it.
 
 Its answer is written onto the shots (`linked_element_ids`, `delivery`,
-`plan_source = scene_plan`), so every shot carries a reference for everyone in
-it. From then on the shot's cast is who the plan linked: the film review
-does not read names out of a planned shot's text. Two things the script settles outrank the plan: an on-screen speaker is in
+`description`, `plan_source = scene_plan`), so every shot carries a reference
+for everyone in it and its own picture to draw. From then on the shot's cast
+is who the plan linked: the film review does not read names out of a planned
+shot's text. Two things the script settles outrank the plan: an on-screen speaker is in
 their own shot, and a voice-over or off-screen speaker is not. With no text
 service, an unreadable answer, or the offline demo, the parser's shots are left
 as they are and the result says why. Editing a shot by hand marks it

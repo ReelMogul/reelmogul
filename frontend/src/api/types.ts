@@ -1075,7 +1075,7 @@ export type Scene = {
 /**  What planning a film's scenes did. */
 export type ScenePlanResult = {
 	scenes_planned: number,
-	/**  Shots whose on-screen cast or delivery changed. */
+	/**  Shots whose on-screen cast, delivery or picture changed. */
 	shots_changed: number,
 	cents: number,
 	job_ids: string[],

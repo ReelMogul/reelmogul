@@ -10,9 +10,13 @@
 //! reference for whoever is in it, and that is the shot where a stranger
 //! turns up.
 //!
+//! Nor does it know what each shot shows: every shot it cuts from one
+//! paragraph of action carries the whole paragraph, so a close-up of the
+//! speaker is drawn as whatever happened just before.
+//!
 //! [`StudioStore::plan_scenes`] asks a text model, scene by scene, who is on
-//! screen in each shot and how each line is delivered, and writes the answer
-//! onto the shots. The parser's result is the fallback: with no text
+//! screen in each shot, how each line is delivered and what the camera sees,
+//! and writes the answer onto the shots. The parser's result is the fallback: with no text
 //! service, an answer that does not parse, or the offline demo, the shots
 //! are left exactly as the parser made them.
 
@@ -34,10 +38,12 @@ use crate::takes::{clean_speaker, is_off_screen_speaker};
 
 /// Longest delivery note kept for a line.
 pub const MAX_DELIVERY_CHARS: usize = 120;
+/// Longest description of what a shot shows.
+pub const MAX_PICTURE_CHARS: usize = 400;
 
 const PLAN_SYSTEM: &str = "You are the script supervisor on a film. For one scene you are given \
 the cast and the scene's shots in order, each with its framing, what the script says happens, \
-and any line spoken. For every shot decide two things. \
+and any line spoken. For every shot decide three things. \
 First, who is visible on screen in that shot as framed. Use the script: a character referred to \
 by a pronoun or a role (\"she\", \"the captain\", \"a weathered hand\") is that character; a \
 character who entered earlier in the scene and has not left is still there. A close-up or single \
@@ -45,8 +51,16 @@ shows only its subject. A wide or establishing shot shows everyone present at th
 add anyone the scene does not place there. A voice-over or off-screen speaker is not on screen. \
 Second, how the line is delivered, in a few plain words (\"quietly, to herself\"), taken from the \
 script's parenthetical or the moment. Leave delivery empty when the shot has no line or nothing \
-marks how it is said. Name characters exactly as the cast list spells them. Answer with JSON \
-only, matching the schema.";
+marks how it is said. \
+Third, what the camera sees in this shot, in one or two plain sentences a photographer could \
+shoot from. Several shots are often cut from one paragraph of the script and arrive carrying \
+all of it: give each shot its own moment, as framed. A close-up of someone speaking shows \
+their face as they speak, not the action that came before it. An establishing shot shows the \
+place and who is in it. Say only what the script supports, name only the people you listed as \
+on screen, and keep the details the script gives (clothes, props, light, weather). Do not \
+mention the camera, the lens or the shot number, and do not quote the line. \
+Name characters exactly as the cast list spells them. Answer with JSON only, matching the \
+schema.";
 
 /// What the plan decided for one shot.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,13 +69,15 @@ pub struct PlannedShot {
     /// Cast names, spelled as the cast list spells them.
     pub on_screen: Vec<String>,
     pub delivery: String,
+    /// What the camera sees in this shot. Empty: the script's words stand.
+    pub picture: String,
 }
 
 /// What planning a film's scenes did.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct ScenePlanResult {
     pub scenes_planned: u32,
-    /// Shots whose on-screen cast or delivery changed.
+    /// Shots whose on-screen cast, delivery or picture changed.
     pub shots_changed: u32,
     pub cents: u32,
     pub job_ids: Vec<String>,
@@ -81,7 +97,7 @@ pub fn scene_plan_schema(cast: &[String]) -> Value {
                 "items": {
                     "type": "object",
                     "additionalProperties": false,
-                    "required": ["shot", "on_screen", "delivery"],
+                    "required": ["shot", "on_screen", "delivery", "picture"],
                     "properties": {
                         "shot": {"type": "integer", "description": "the shot's number"},
                         "on_screen": {
@@ -92,6 +108,10 @@ pub fn scene_plan_schema(cast: &[String]) -> Value {
                         "delivery": {
                             "type": "string",
                             "description": "how the line is said, a few words; empty if no line"
+                        },
+                        "picture": {
+                            "type": "string",
+                            "description": "what the camera sees in this shot, one or two sentences"
                         }
                     }
                 }
@@ -187,10 +207,22 @@ pub fn parse_scene_plan(
             .filter(|c| !c.is_control())
             .take(MAX_DELIVERY_CHARS)
             .collect();
+        let picture: String = item
+            .get("picture")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_PICTURE_CHARS)
+            .collect();
         out.push(PlannedShot {
             shot_number: n,
             on_screen,
             delivery,
+            picture,
         });
     }
     (!out.is_empty()).then_some(out)
@@ -237,8 +269,8 @@ pub fn planned_links(
 }
 
 impl StudioStore {
-    /// Plans every scene of a video: who is on screen in each shot, and how
-    /// each line is delivered.
+    /// Plans every scene of a video: who is on screen in each shot, how each
+    /// line is delivered, and what each shot shows.
     ///
     /// Never fails the breakdown it follows. Whatever goes wrong for a scene
     /// (no text service, a refused or unreadable answer) is recorded in the
@@ -367,34 +399,48 @@ impl StudioStore {
                 ids
             };
             let recast = as_set(&links) != as_set(&shot.linked_element_ids);
+            // What the shot shows, in the plan's words; the script's stand
+            // when it had none.
+            let description = if plan.picture.is_empty() {
+                shot.description.clone()
+            } else {
+                plan.picture.clone()
+            };
+            let redrawn = description != shot.description;
             // A shot somebody set by hand keeps what they set, including one
             // edited while the plan was being drawn up (`shots` was read
             // before the model was asked).
             let written = tx.execute(
                 "UPDATE shots SET linked_element_ids_json = ?2, delivery = ?3,
-                        plan_source = 'scene_plan', updated_at_ms = ?4
+                        description = ?5, plan_source = 'scene_plan', updated_at_ms = ?4
                  WHERE id = ?1 AND plan_source != 'manual'",
-                params![shot.id, serde_json::to_string(&links)?, delivery, now],
+                params![
+                    shot.id,
+                    serde_json::to_string(&links)?,
+                    delivery,
+                    now,
+                    description
+                ],
             )?;
             if written == 0 {
                 continue;
             }
-            if recast || delivery != shot.delivery {
+            if recast || redrawn || delivery != shot.delivery {
                 changed += 1;
             }
-            // A still or take made for a different cast no longer shows the shot.
-            if recast && shot.still_asset_id.is_some() {
+            // A still or take made for a different cast, or of a different
+            // picture, no longer shows the shot.
+            if (recast || redrawn) && shot.still_asset_id.is_some() {
+                let why = if recast {
+                    "Who is on screen changed"
+                } else {
+                    "What the shot shows changed"
+                };
                 tx.execute(
                     "UPDATE shots SET is_stale = 1, stale_reason = ?2 WHERE id = ?1",
-                    params![shot.id, "Who is on screen changed: redo the still"],
+                    params![shot.id, format!("{why}: redo the still")],
                 )?;
-                crate::takes::mark_shot_downstream_stale(
-                    &tx,
-                    &shot.id,
-                    &shot.video_id,
-                    "Who is on screen changed",
-                    &now,
-                )?;
+                crate::takes::mark_shot_downstream_stale(&tx, &shot.id, &shot.video_id, why, &now)?;
             }
         }
         tx.commit()?;
@@ -429,8 +475,19 @@ mod tests {
                 shot_number: 2,
                 on_screen: names(&["Mara", "Jonas"]),
                 delivery: "quietly".into(),
+                picture: String::new(),
             }]
         );
+        // The picture is kept as plain text, to a sane length.
+        let long = "x".repeat(MAX_PICTURE_CHARS + 50);
+        let raw = json!({"shots": [
+            {"shot": 1, "on_screen": [], "delivery": "", "picture": "  Jonas, close,\nspeaking. "},
+            {"shot": 2, "on_screen": [], "delivery": "", "picture": long}
+        ]})
+        .to_string();
+        let plan = parse_scene_plan(&raw, &cast, &[1, 2]).expect("plan");
+        assert_eq!(plan[0].picture, "Jonas, close, speaking.");
+        assert_eq!(plan[1].picture.chars().count(), MAX_PICTURE_CHARS);
         assert_eq!(parse_scene_plan("no json here", &cast, &[1]), None);
         assert_eq!(parse_scene_plan("{\"shots\": []}", &cast, &[1]), None);
     }
@@ -440,7 +497,10 @@ mod tests {
         let schema = scene_plan_schema(&names(&["Mara", "Jonas"]));
         let item = &schema["properties"]["shots"]["items"];
         assert_eq!(item["additionalProperties"], false);
-        assert_eq!(item["required"].as_array().map(Vec::len), Some(3));
+        assert_eq!(
+            item["required"],
+            json!(["shot", "on_screen", "delivery", "picture"])
+        );
         assert_eq!(
             item["properties"]["on_screen"]["items"]["enum"],
             json!(["Mara", "Jonas"])
@@ -489,6 +549,63 @@ mod tests {
             .filter(|e| e.kind == ElementKind::Character)
             .map(|e| e.name)
             .collect()
+    }
+
+    /// Live render 2026-12-22: the parser gives every shot cut from one
+    /// paragraph of action that whole paragraph, so Jonas's close-up was
+    /// drawn as the hand on the pencil, like the two shots before it. The
+    /// plan says what each shot shows.
+    #[tokio::test]
+    async fn the_plan_gives_each_shot_its_own_picture() {
+        let answer = json!({"shots": [
+            {"shot": 1, "on_screen": ["Mara"], "delivery": "",
+             "picture": "Mara bends over the tide table, pencil moving."},
+            {"shot": 2, "on_screen": ["Mara", "Jonas"], "delivery": "",
+             "picture": "Jonas's weathered hand comes down on Mara's pencil."},
+            {"shot": 3, "on_screen": ["Jonas"], "delivery": "barely a whisper",
+             "picture": "Jonas, close, speaking, his eyes on the letters."},
+            {"shot": 4, "on_screen": [], "delivery": "", "picture": ""}
+        ]})
+        .to_string();
+        let (_dir, store, secrets, video_id, writer) = planned_store(&answer).await;
+        let before = store.get_video_detail(&video_id).expect("detail").shots;
+        // One shot is set by hand before the plan lands.
+        let by_hand = before.iter().find(|s| s.shot_number == 1).expect("shot 1");
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE shots SET plan_source = 'manual' WHERE id = ?1",
+                params![by_hand.id],
+            )
+            .unwrap();
+
+        let plan = store
+            .plan_scenes(&secrets, &video_id, true)
+            .await
+            .expect("plan");
+        assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+        let after = store.get_video_detail(&video_id).expect("detail").shots;
+        let by = |n: u32| after.iter().find(|s| s.shot_number == n).expect("shot");
+        let was = |n: u32| before.iter().find(|s| s.shot_number == n).expect("shot");
+        assert_eq!(
+            by(2).description,
+            "Jonas's weathered hand comes down on Mara's pencil."
+        );
+        assert_eq!(
+            by(3).description,
+            "Jonas, close, speaking, his eyes on the letters."
+        );
+        // A shot set by hand keeps its words, and so does one the plan had
+        // nothing to say about.
+        assert_eq!(by(1).description, was(1).description);
+        assert_eq!(by(4).description, was(4).description);
+        assert_eq!(plan.shots_changed, 2, "{plan:?}");
+
+        // The supervisor is asked for it.
+        let sent = writer.requests_to("/v1/messages")[0].json().to_string();
+        assert!(sent.contains("what the camera sees"), "{sent}");
     }
 
     /// "A weathered hand stops her pencil": the parser sees no name, so the
