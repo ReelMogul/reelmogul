@@ -15,6 +15,18 @@ use reelmogul_core::{
     GenerationJobResult, JobExtras, JobStatus, SecretStore, StudioStore, SubmitJobRequest,
 };
 
+/// How the test film is made.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FilmOptions<'a> {
+    /// The screenplay, used as given instead of drafted, so loop iterations
+    /// compare the same story.
+    pub fixed_script: Option<&'a str>,
+    /// Make each shot's storyboard still and nothing that costs more: no
+    /// lines spoken, no video takes, no score, no sound. The film is cut
+    /// from the stills.
+    pub stills_only: bool,
+}
+
 #[derive(Default)]
 pub struct Report {
     pub rows: Vec<String>,
@@ -122,15 +134,178 @@ pub async fn run(
     (res, t.elapsed().as_secs_f32())
 }
 
-/// Makes the test film. With `fixed_script`, the screenplay is used as given
-/// instead of drafted, so loop iterations compare the same story.
+/// What a file holds, from its first bytes: stills are stored by content,
+/// not by name.
+fn image_ext(path: &Path) -> &'static str {
+    use std::io::Read;
+    let mut head = [0u8; 12];
+    let n = std::fs::File::open(path)
+        .and_then(|mut f| f.read(&mut head))
+        .unwrap_or(0);
+    match &head[..n] {
+        [0xFF, 0xD8, ..] => "jpg",
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P'] => "webp",
+        _ => "png",
+    }
+}
+
+/// Writes `film-prompts.md` into `outputs`: for every shot, who is linked,
+/// the scene's set, the shot's blocking and the exact prompts its still and
+/// its video take are made from. A film that looks wrong is read here first.
+pub fn write_prompts(store: &StudioStore, video_id: &str, outputs: &Path) -> Result<(), String> {
+    use std::fmt::Write as _;
+    let e = |x: reelmogul_core::CoreError| x.to_string();
+    let detail = store.get_video_detail(video_id).map_err(e)?;
+    let mut md = format!(
+        "# {}: what each shot is made from\n\nThe prompts are as the studio compiles them now, \
+         from the shots as they stand. A service may add to them (what each reference image \
+         is, the sound to make).\n",
+        detail.video.title
+    );
+    for scene in &detail.scenes {
+        let _ = write!(
+            md,
+            "\n## Scene {}: {}\n\nThe set: {}\n",
+            scene.scene_number,
+            scene.heading,
+            if scene.staging.trim().is_empty() {
+                "(none)"
+            } else {
+                scene.staging.trim()
+            }
+        );
+        for shot in detail.shots.iter().filter(|s| s.scene_id == scene.id) {
+            let _ = write!(
+                md,
+                "\n### Shot {}: {}\n\n- Framing: {}, {}mm, camera {}\n- Decided by: {}\n",
+                shot.shot_number,
+                shot.title.trim(),
+                shot.framing,
+                shot.lens_mm,
+                shot.camera_movement,
+                shot.plan_source
+            );
+            let linked: Vec<String> = shot
+                .linked_element_ids
+                .iter()
+                .filter_map(|id| store.get_library_element(id).ok())
+                .map(|el| format!("{} ({})", el.name, el.kind.as_str()))
+                .collect();
+            let _ = writeln!(
+                md,
+                "- Linked: {}",
+                if linked.is_empty() {
+                    "nobody and nothing".to_string()
+                } else {
+                    linked.join(", ")
+                }
+            );
+            if !shot.dialogue_line.trim().is_empty() {
+                let delivery = if shot.delivery.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", shot.delivery.trim())
+                };
+                let _ = writeln!(
+                    md,
+                    "- Line, {}{delivery}: \"{}\"",
+                    shot.dialogue_speaker.trim(),
+                    shot.dialogue_line.trim()
+                );
+            }
+            if shot.blocking.is_empty() {
+                let _ = writeln!(md, "- Blocking: none");
+            } else {
+                let blocking = serde_json::to_string_pretty(&shot.blocking).unwrap_or_default();
+                let _ = write!(md, "\nBlocking:\n\n```json\n{blocking}\n```\n");
+            }
+            match store.shot_generation_context(&shot.id) {
+                Ok(ctx) => {
+                    let refs: Vec<String> = ctx
+                        .references
+                        .iter()
+                        .map(|r| {
+                            if r.label.trim().is_empty() {
+                                format!("{:?}", r.role).to_lowercase()
+                            } else {
+                                format!(
+                                    "{} ({})",
+                                    r.label.trim(),
+                                    format!("{:?}", r.role).to_lowercase()
+                                )
+                            }
+                        })
+                        .collect();
+                    let _ = write!(
+                        md,
+                        "\nStill prompt:\n\n```text\n{}\n```\n\nVideo prompt:\n\n```text\n{}\n```\n",
+                        ctx.prompt, ctx.visual_prompt
+                    );
+                    if let Some(neg) = ctx
+                        .negative_prompt
+                        .as_deref()
+                        .filter(|n| !n.trim().is_empty())
+                    {
+                        let _ = write!(md, "\nAvoid:\n\n```text\n{}\n```\n", neg.trim());
+                    }
+                    let _ = writeln!(
+                        md,
+                        "\nReference images, in order: {}",
+                        if refs.is_empty() {
+                            "none".to_string()
+                        } else {
+                            refs.join(", ")
+                        }
+                    );
+                }
+                Err(x) => {
+                    let _ = writeln!(md, "\nThe prompts could not be compiled: {x}");
+                }
+            }
+        }
+    }
+    std::fs::write(outputs.join("film-prompts.md"), md).map_err(|x| x.to_string())
+}
+
+/// Copies each shot's storyboard still into `outputs` as
+/// `film-shot-NN-still.<ext>`, so they can be looked at side by side.
+/// Returns how many were copied.
+pub fn copy_stills(store: &StudioStore, video_id: &str, outputs: &Path) -> usize {
+    let Ok(detail) = store.get_video_detail(video_id) else {
+        return 0;
+    };
+    let mut copied = 0;
+    for shot in &detail.shots {
+        let Some(sha) = shot.still_blob_sha256.as_deref() else {
+            continue;
+        };
+        let Ok(src) = store.cas().blob_path(sha) else {
+            continue;
+        };
+        let dst = outputs.join(format!(
+            "film-shot-{:02}-still.{}",
+            shot.shot_number,
+            image_ext(&src)
+        ));
+        if std::fs::copy(&src, &dst).is_ok() {
+            copied += 1;
+        }
+    }
+    copied
+}
+
+/// Makes the test film as `opts` say (see [`FilmOptions`]).
 pub async fn film(
     store: &StudioStore,
     secrets: &SecretStore,
     outputs: &Path,
     report: &mut Report,
-    fixed_script: Option<&str>,
+    opts: FilmOptions<'_>,
 ) -> Result<(PathBuf, String), String> {
+    let FilmOptions {
+        fixed_script,
+        stills_only,
+    } = opts;
     let e = |x: reelmogul_core::CoreError| x.to_string();
     let proj = store
         .create_project_with_description(
@@ -332,6 +507,12 @@ pub async fn film(
         }
     }
     let detail = store.get_video_detail(&video.id).map_err(e)?;
+    // What each shot is about to be made from, before anything is shot: it
+    // is still there to read when a render stops half way.
+    write_prompts(store, &video.id, outputs)?;
+    if stills_only {
+        println!("stills only: no lines spoken, no video takes, no score, no sound");
+    }
     // Shoot every shot (bounded for budget safety); unshot shots would fall
     // back to placeholder slates in the cut.
     const MAX_SHOTS: usize = 16;
@@ -347,7 +528,7 @@ pub async fn film(
         // handles, and the video take is shot to that length. A shot set to
         // joint sync has its line performed by the video model instead.
         let has_line = !shot.dialogue_line.trim().is_empty();
-        if has_line && shot.sync_strategy != "joint" {
+        if has_line && shot.sync_strategy != "joint" && !stills_only {
             let t = Instant::now();
             match store
                 .generate_shot_take(secrets, &shot.id, "speech", true)
@@ -401,6 +582,9 @@ pub async fn film(
                 &x.to_string(),
             ),
         }
+        if stills_only {
+            continue;
+        }
         let t = Instant::now();
         let take = store
             .generate_shot_take(secrets, &shot.id, "video", true)
@@ -444,7 +628,15 @@ pub async fn film(
         }
     }
 
-    for (modality, what) in [("music", "score"), ("sfx", "sound")] {
+    let stills = copy_stills(store, &video.id, outputs);
+    println!("{stills} storyboard stills copied to {}", outputs.display());
+
+    let beds: &[(&str, &str)] = if stills_only {
+        &[]
+    } else {
+        &[("music", "score"), ("sfx", "sound")]
+    };
+    for &(modality, what) in beds {
         let t = Instant::now();
         match store
             .generate_video_audio_track(secrets, &video.id, modality, "", true)
