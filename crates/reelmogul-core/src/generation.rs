@@ -4647,6 +4647,7 @@ pub(crate) mod tests {
             sync_strategy: "auto".into(),
             delivery: String::new(),
             plan_source: "parser".into(),
+            blocking: crate::blocking::Blocking::default(),
         };
         // Auto never lets the video model pick the voice, even when it could.
         assert!(!plan_shot_sync(&shot, &omni).unwrap().joint);

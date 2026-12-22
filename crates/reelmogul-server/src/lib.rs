@@ -615,6 +615,15 @@ fn default_shot_dur() -> u32 {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
+struct SetSceneStagingArgs {
+    scene_id: String,
+    #[serde(default)]
+    staging: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct SetShotStillArgs {
     shot_id: String,
     asset_id: String,
@@ -1526,6 +1535,13 @@ async fn dispatch_api(
         },
         "update_shot" => match serde_json::from_value::<UpdateShotRequest>(args) {
             Ok(parsed) => run_blocking(move || store.update_shot(parsed)).await,
+            Err(err) => bad_args(err),
+        },
+        "set_scene_staging" => match serde_json::from_value::<SetSceneStagingArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || store.set_scene_staging(&parsed.scene_id, &parsed.staging))
+                    .await
+            }
             Err(err) => bad_args(err),
         },
         "set_shot_still" => match serde_json::from_value::<SetShotStillArgs>(args) {

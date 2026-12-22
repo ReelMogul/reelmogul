@@ -4574,6 +4574,7 @@ mod tests {
             sync_strategy: "auto".into(),
             delivery: String::new(),
             plan_source: "parser".into(),
+            blocking: crate::blocking::Blocking::default(),
         }
     }
 
@@ -6173,6 +6174,7 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
         store
             .update_shot(UpdateShotRequest {
                 sync_strategy: None,
+                blocking: None,
                 shot_id: shot.id.clone(),
                 title: shot.title.clone(),
                 description: shot.description.clone(),

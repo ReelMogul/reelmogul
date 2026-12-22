@@ -660,6 +660,7 @@ mod tests {
             linked_element_ids: shot.linked_element_ids.clone(),
             linked_collection_ids: shot.linked_collection_ids.clone(),
             sync_strategy: None,
+            blocking: None,
         };
         let mut longer = edit(by(1));
         longer.duration_ms += 500;
