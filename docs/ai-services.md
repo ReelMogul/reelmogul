@@ -77,8 +77,11 @@ A shot's length in the cut comes from one rule, `assembly::effective_shot_timing
 which the review also uses. A separately voiced line sets it: the line as
 spoken plus a short handle either side, never past the end of the take. The
 line always fits inside its shot (handles give way first, then the last frame
-holds), so it is never cut short and never runs over the next line. A video
-take shot after its line was voiced asks for that length.
+holds), so it is never cut short and never runs over the next line. Shooting a
+split shot voices its line first when it has not been voiced (or the line
+changed), so "shoot all" produces a film with its dialogue, and the take asks
+for the voiced length. With no speech service connected the picture is still
+shot.
 
 Takes record `has_audio` and `audio_role` (`none | ambient | dialogue`), and the
 master assembler mixes embedded take audio on the dialogue bus (joint) or

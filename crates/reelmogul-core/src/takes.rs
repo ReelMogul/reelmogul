@@ -540,7 +540,8 @@ impl StudioStore {
     /// durable job engine. Video takes open on the shot's storyboard still,
     /// carry locked cast/location references, and follow the shot's sync
     /// strategy (joint: the clip speaks the line lip-synced; split: ambience
-    /// only, dialogue comes from a cast-voice speech take). The take is
+    /// only, and the line is voiced in the cast voice first if it has not
+    /// been, so the take can be shot to its length). The take is
     /// created by the job finalizer, so work resumed after a restart lands
     /// the same way.
     pub async fn generate_shot_take(
@@ -612,16 +613,13 @@ impl StudioStore {
                 };
                 extras.audio_role =
                     Some(if plan.joint { "dialogue" } else { "ambient" }.to_string());
-                // Once the line has been voiced, shoot long enough to cover
-                // it as spoken (the cut runs the line plus its handles), not
-                // the word-count guess.
+                // The line is voiced first, in the cast voice, and the take
+                // is shot long enough to cover it as spoken (the cut runs the
+                // line plus its handles), not the word-count guess.
                 let voiced_ms = if plan.joint {
                     None
                 } else {
-                    self.list_shot_takes(&shot.id)?
-                        .iter()
-                        .find(|t| t.modality == "speech" && t.is_selected)
-                        .map(|t| t.duration_ms)
+                    self.voiced_line_ms(secrets, shot, confirm_paid).await?
                 };
                 let want_ms =
                     crate::assembly::effective_shot_timing(shot.duration_ms, None, voiced_ms)
@@ -748,6 +746,40 @@ impl StudioStore {
             ));
         }
         Ok(GeneratedTakeResult { take, job_result })
+    }
+
+    /// How long the shot's line runs as voiced, voicing it now if it has not
+    /// been (or the line changed since). `None` for a shot with no line, and
+    /// when no speech service is connected: the picture is still shot.
+    async fn voiced_line_ms(
+        &self,
+        secrets: &SecretStore,
+        shot: &Shot,
+        confirm_paid: bool,
+    ) -> Result<Option<u32>, CoreError> {
+        if shot.dialogue_line.trim().is_empty() {
+            return Ok(None);
+        }
+        let voiced = self
+            .list_shot_takes(&shot.id)?
+            .into_iter()
+            .find(|t| t.modality == "speech" && t.is_selected && !t.is_stale);
+        if let Some(take) = voiced {
+            return Ok(Some(take.duration_ms));
+        }
+        let spoken =
+            Box::pin(self.generate_shot_take_on(secrets, &shot.id, "speech", confirm_paid, None))
+                .await;
+        match spoken {
+            Ok(r) => Ok(r.take.map(|t| t.duration_ms)),
+            Err(e)
+                if crate::ai::failure_kind_of(&e.to_string())
+                    == Some(crate::ai::ProviderFailureKind::NotConnected) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// When `routed` cannot speak in the speaker's cast voice (it lists its
@@ -1829,6 +1861,74 @@ mod tests {
         assert!(out.job_result.job.note.is_none());
     }
 
+    /// Lines are voiced in the cast voice, not by the video model, so
+    /// shooting a shot has to voice its line too. Otherwise "shoot all"
+    /// leaves a film with no dialogue until each line is voiced by hand.
+    #[tokio::test]
+    async fn shooting_a_shot_voices_its_line_first() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = StudioStore::open_in_dir(dir.path()).expect("store");
+        store.set_demo_providers(true);
+        let proj = store.create_project("Harbor Light").expect("project");
+        let video = store
+            .create_video(CreateVideoRequest {
+                project_id: proj.id.clone(),
+                title: "Ep 1".to_string(),
+                synopsis: String::new(),
+                script_text:
+                    "INT. BRIDGE - NIGHT\n\nAmber consoles glow.\n\nMARA\nHold the door.\n"
+                        .to_string(),
+            })
+            .expect("video");
+        let detail = store
+            .analyze_and_populate_video(&video.id, true)
+            .expect("analyze")
+            .detail;
+        let secrets = SecretStore::isolated_file(dir.path().join("secrets.env"));
+        let silent = detail
+            .shots
+            .iter()
+            .find(|s| s.dialogue_line.is_empty())
+            .expect("action shot");
+        let spoken = detail
+            .shots
+            .iter()
+            .find(|s| !s.dialogue_line.is_empty())
+            .expect("dialogue shot");
+        let speech_takes = |shot_id: &str| -> Vec<Take> {
+            store
+                .list_shot_takes(shot_id)
+                .unwrap()
+                .into_iter()
+                .filter(|t| t.modality == "speech")
+                .collect()
+        };
+
+        store
+            .generate_shot_take(&secrets, &silent.id, "video", false)
+            .await
+            .expect("action take");
+        assert!(speech_takes(&silent.id).is_empty(), "nothing to voice");
+
+        let shot = store
+            .generate_shot_take(&secrets, &spoken.id, "video", false)
+            .await
+            .expect("dialogue take")
+            .take
+            .expect("take created");
+        assert_eq!(shot.modality, "video");
+        let voiced = speech_takes(&spoken.id);
+        assert_eq!(voiced.len(), 1, "the line was voiced");
+        assert!(voiced[0].is_selected);
+
+        // A second take reuses the line already voiced.
+        store
+            .generate_shot_take(&secrets, &spoken.id, "video", false)
+            .await
+            .expect("second take");
+        assert_eq!(speech_takes(&spoken.id).len(), 1);
+    }
+
     #[tokio::test]
     async fn take_selection_and_selective_staleness_never_invalidate_untouched_shots() {
         let dir = TempDir::new().expect("temp dir");
@@ -1911,12 +2011,18 @@ mod tests {
 
         let shot1_takes = store.list_shot_takes(&shot1.id).expect("shot1 takes");
         assert!(shot1_takes.iter().all(|t| t.is_stale));
+        // Shot 2 has its video take and the line voiced for it.
         let shot2_takes = store.list_shot_takes(&shot2.id).expect("shot2 takes");
-        assert_eq!(shot2_takes.len(), 1);
-        assert_eq!(shot2_takes[0].id, t2a.id);
+        let shot2_video: Vec<&Take> = shot2_takes
+            .iter()
+            .filter(|t| t.modality == "video")
+            .collect();
+        assert_eq!(shot2_video.len(), 1);
+        assert_eq!(shot2_video[0].id, t2a.id);
+        assert_eq!(shot2_takes.len(), 2, "video take and voiced line");
         assert!(
-            !shot2_takes[0].is_stale,
-            "untouched Shot 2 take must NOT be marked stale!"
+            shot2_takes.iter().all(|t| !t.is_stale),
+            "untouched Shot 2 takes must NOT be marked stale!"
         );
 
         let asm_after = store.get_or_create_assembly(&video.id).expect("assembly");
