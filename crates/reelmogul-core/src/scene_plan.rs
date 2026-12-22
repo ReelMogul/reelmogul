@@ -40,7 +40,7 @@ use crate::blocking::{
     BlockedSubject, Blocking, FrameSide, Gaze, MAX_STAGING_CHARS, clean_text, settle_eyelines,
 };
 use crate::error::CoreError;
-use crate::generation::{JobExtras, JobStatus, SubmitJobRequest};
+use crate::generation::{GenerationJob, JobExtras, JobStatus, SubmitJobRequest};
 use crate::library::{ElementKind, LibraryElement};
 use crate::production::{Scene, Shot};
 use crate::secrets::SecretStore;
@@ -457,13 +457,56 @@ pub fn planned_links(
     links
 }
 
+/// Whether a plan's job failed because the answer ran into its output limit.
+///
+/// A failed job carries no kind for this: a cut-off answer is an `upstream`
+/// failure like any other fault on the provider's side, so only its words
+/// tell them apart. This depends on what the adapters say: "cut off at the
+/// output limit" (Anthropic, Venice, a local server) and "was truncated
+/// (incomplete: max_output_tokens" (OpenAI, which says the same of an answer
+/// its content filter stopped; more room does nothing for that one). An
+/// adapter that words it another way is not asked again.
+fn was_cut_off(job: &GenerationJob) -> bool {
+    job.status == JobStatus::Failed
+        && job.error_message.as_deref().is_some_and(|said| {
+            said.contains("cut off at the output limit")
+                || said.contains("was truncated (incomplete: max_output_tokens")
+        })
+}
+
+/// Whether a plan's job failed because the answer came whole and was not
+/// JSON. The Anthropic adapter reads structured output before handing it on
+/// and fails the job in these words; other adapters hand the text on and the
+/// plan's own parser turns it down. Either way the answer could not be read.
+fn was_not_json(job: &GenerationJob) -> bool {
+    job.status == JobStatus::Failed
+        && job
+            .error_message
+            .as_deref()
+            .is_some_and(|said| said.contains("structured output was not valid JSON"))
+}
+
+/// Why a job failed, in the provider's own words: without the "provider
+/// error:" it was stored under or the `[kind]` tag the UI reads.
+fn failure_reason(job: &GenerationJob) -> Option<String> {
+    let said = job.error_message.as_deref()?.trim();
+    let said = said.strip_prefix("provider error: ").unwrap_or(said);
+    let said = match said.split_once("] ") {
+        Some((tag, rest)) if tag.starts_with('[') => rest,
+        _ => said,
+    };
+    let said = said.trim().trim_end_matches('.');
+    (!said.is_empty()).then(|| said.to_string())
+}
+
 impl StudioStore {
     /// Plans every scene of a video: who is on screen in each shot, how each
     /// line is delivered, and what each shot shows.
     ///
     /// Never fails the breakdown it follows. Whatever goes wrong for a scene
     /// (no text service, a refused or unreadable answer) is recorded in the
-    /// result's notes and that scene keeps the parser's shots.
+    /// result's notes and that scene keeps the parser's shots. A plan cut
+    /// off at its output limit is asked for once more, with twice the room.
     pub async fn plan_scenes(
         &self,
         secrets: &SecretStore,
@@ -494,7 +537,7 @@ impl StudioStore {
 
         // How each place has been laid out so far, by the scenes before.
         let mut laid_out: HashMap<String, String> = HashMap::new();
-        for scene in &detail.scenes {
+        'scenes: for scene in &detail.scenes {
             let place = scene.location_name.trim().to_lowercase();
             if !scene.staging.trim().is_empty() {
                 // A set somebody wrote stands for the scenes after it too.
@@ -517,62 +560,88 @@ impl StudioStore {
                 .flat_map(|s| s.linked_element_ids.iter())
                 .find(|id| kind_of.get(id.as_str()) == Some(&ElementKind::Location))
                 .and_then(|id| elements.iter().find(|e| &e.id == id));
-            let job = self
-                .run_job_with(
-                    secrets,
-                    SubmitJobRequest {
-                        project_id: Some(project_id.clone()),
-                        target_kind: "scene_plan".to_string(),
-                        target_id: Some(scene.id.clone()),
-                        confirm_paid,
-                        ..SubmitJobRequest::new(
-                            ProductionTask::Breakdown,
-                            scene_plan_prompt(
-                                scene,
-                                &shots,
-                                &cast,
-                                location,
-                                laid_out.get(&place).map(String::as_str),
-                            ),
-                        )
-                    },
-                    JobExtras {
-                        system: Some(PLAN_SYSTEM.to_string()),
-                        json_schema: Some(scene_plan_schema(&cast_names)),
-                        // Room to answer: a set and five decisions a shot
-                        // do not fit the default for structured text. A
-                        // thinking model spent all of it before its first
-                        // word and a six-shot scene went unplanned (live
-                        // run 2026-12-22).
-                        max_output_tokens: Some((4000 + 1000 * shots.len() as u32).min(16_000)),
-                        ..JobExtras::default()
-                    },
-                )
-                .await;
-            let job = match job {
-                Ok(r) => r.job,
-                Err(e) => {
-                    // The same reason would stop every later scene too.
-                    result.notes.push(format!(
-                        "scene plan unavailable from scene {}: {e}; shots keep the script parser's cast",
-                        scene.scene_number
-                    ));
-                    break;
+            let prompt = scene_plan_prompt(
+                scene,
+                &shots,
+                &cast,
+                location,
+                laid_out.get(&place).map(String::as_str),
+            );
+            // Room to answer: a set and five decisions a shot do not fit
+            // the default for structured text, and a model that thinks
+            // before it writes spends the same allowance on both (9,000 of
+            // 10,000 tokens went on thinking for a six-shot scene, and the
+            // plan stopped a third of the way in; live 2026-12-22).
+            let mut room = (8000 + 2000 * shots.len() as u32).min(32_000);
+            let mut asked_again = false;
+            let job = loop {
+                let job = self
+                    .run_job_with(
+                        secrets,
+                        SubmitJobRequest {
+                            project_id: Some(project_id.clone()),
+                            target_kind: "scene_plan".to_string(),
+                            target_id: Some(scene.id.clone()),
+                            confirm_paid,
+                            ..SubmitJobRequest::new(ProductionTask::Breakdown, prompt.clone())
+                        },
+                        JobExtras {
+                            system: Some(PLAN_SYSTEM.to_string()),
+                            json_schema: Some(scene_plan_schema(&cast_names)),
+                            max_output_tokens: Some(room),
+                            ..JobExtras::default()
+                        },
+                    )
+                    .await;
+                let job = match job {
+                    Ok(r) => r.job,
+                    Err(e) => {
+                        // The same reason would stop every later scene too.
+                        result.notes.push(format!(
+                            "scene plan unavailable from scene {}: {e}; shots keep the script parser's cast",
+                            scene.scene_number
+                        ));
+                        break 'scenes;
+                    }
+                };
+                // Every try is a job, and is paid for.
+                result.job_ids.push(job.id.clone());
+                result.cents += job.actual_cost_cents.unwrap_or(0);
+                if job.provider_id == "demo" {
+                    // The offline demo cannot read: its answer is no plan.
+                    break 'scenes;
                 }
+                if asked_again || !was_cut_off(&job) {
+                    break job;
+                }
+                // Cut off at the limit: the same question with twice the
+                // room, once. A plan that does not fit that is not asked
+                // for a third time.
+                asked_again = true;
+                room = (room * 2).min(64_000);
             };
-            result.job_ids.push(job.id.clone());
-            result.cents += job.actual_cost_cents.unwrap_or(0);
-            if job.provider_id == "demo" {
-                // The offline demo cannot read: its answer is no plan.
-                break;
-            }
             let planned = (job.status == JobStatus::Completed)
                 .then_some(job.output_text.as_deref())
                 .flatten()
                 .and_then(|raw| parse_scene_plan(raw, &cast_names, &numbers));
             let Some(planned) = planned else {
+                // Say what happened. "Could not be read" is for an answer
+                // that came whole and made no sense; said of a plan that
+                // never arrived, it sent the reader looking for a fault in
+                // the answer.
+                let what = if job.status == JobStatus::Completed || was_not_json(&job) {
+                    "could not be read".to_string()
+                } else if was_cut_off(&job) {
+                    // Only the second try gets here cut off.
+                    "was cut off at its output limit, twice".to_string()
+                } else {
+                    match failure_reason(&job) {
+                        Some(reason) => format!("failed ({reason})"),
+                        None => "did not finish".to_string(),
+                    }
+                };
                 result.notes.push(format!(
-                    "scene {}: the plan from {} could not be read; its shots keep the script parser's cast",
+                    "scene {}: the plan from {} {what}; its shots keep the script parser's cast",
                     scene.scene_number, job.model_id
                 ));
                 continue;
@@ -828,10 +897,27 @@ mod tests {
         String,
         crate::ai::mock::MockProvider,
     ) {
+        planned_store_from(
+            crate::generation::tests::anthropic_mock(answer).await,
+            script,
+        )
+        .await
+    }
+
+    /// The same studio, with a writer that answers as the test says.
+    async fn planned_store_from(
+        writer: crate::ai::mock::MockProvider,
+        script: &str,
+    ) -> (
+        TempDir,
+        StudioStore,
+        SecretStore,
+        String,
+        crate::ai::mock::MockProvider,
+    ) {
         let dir = TempDir::new().expect("temp dir");
         let store = StudioStore::open_in_dir(dir.path().join("studio")).expect("store");
         let secrets = SecretStore::isolated_file(dir.path().join("secrets.env"));
-        let writer = crate::generation::tests::anthropic_mock(answer).await;
         store
             .set_base_url_override("anthropic", &writer.base_url)
             .unwrap();
@@ -852,6 +938,87 @@ mod tests {
             .analyze_and_populate_video(&video.id, true)
             .expect("analyze");
         (dir, store, secrets, video.id, writer)
+    }
+
+    /// A writer whose first `cut` answers stop at the output limit, part of
+    /// the way through the plan, and whose later answers are the whole plan.
+    async fn writer_cut_off(cut: usize, answer: &str) -> crate::ai::mock::MockProvider {
+        use crate::ai::mock::{MockProvider, MockRoute};
+        use serde_json::json;
+        let half = &answer[..answer.len() / 2];
+        MockProvider::start(vec![
+            MockRoute::json(
+                "GET",
+                "/v1/models",
+                200,
+                json!({"data": [{"id": "claude-opus-5-5", "type": "model", "display_name": "Claude Opus 5.5",
+                                 "capabilities": {"structured_outputs": {"supported": true},
+                                                  "image_input": {"supported": true}}}],
+                       "has_more": false}),
+            ),
+            MockRoute::json(
+                "POST",
+                "/v1/messages",
+                200,
+                json!({"model": "claude-opus-5-5", "stop_reason": "max_tokens",
+                       "content": [{"type": "text", "text": half}],
+                       "usage": {"input_tokens": 40, "output_tokens": 9000}}),
+            )
+            .times(cut),
+            MockRoute::json(
+                "POST",
+                "/v1/messages",
+                200,
+                json!({"model": "claude-opus-5-5", "stop_reason": "end_turn",
+                       "content": [{"type": "text", "text": answer}],
+                       "usage": {"input_tokens": 40, "output_tokens": 25}}),
+            ),
+        ])
+        .await
+    }
+
+    /// A model that thinks before it writes spends the same allowance on
+    /// both. Live stills 2026-12-22: the second scene's plan used about
+    /// nine of its ten thousand tokens thinking, stopped mid-sentence, and
+    /// six shots were drawn with no plan. A plan cut off at the limit is
+    /// asked for once more, with more room.
+    #[tokio::test]
+    async fn a_plan_cut_off_at_the_limit_is_asked_for_again_with_more_room() {
+        let writer = writer_cut_off(1, &blocked_answer()).await;
+        let (_dir, store, secrets, video_id, writer) = planned_store_from(writer, SCRIPT).await;
+        let plan = store
+            .plan_scenes(&secrets, &video_id, true)
+            .await
+            .expect("plan");
+        assert_eq!(plan.scenes_planned, 1, "{:?}", plan.notes);
+        assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+        let sent = writer.requests_to("/v1/messages");
+        assert_eq!(sent.len(), 2);
+        let room = |i: usize| sent[i].json()["max_tokens"].as_u64().unwrap_or(0);
+        assert!(room(1) >= 2 * room(0), "{} then {}", room(0), room(1));
+        // Both tries are jobs, and both are paid for.
+        assert_eq!(plan.job_ids.len(), 2);
+    }
+
+    /// When it is cut off again, that is what the note says: "could not be
+    /// read" sent the reader looking for a fault in the answer.
+    #[tokio::test]
+    async fn a_plan_that_stays_cut_off_says_so_and_stops() {
+        let writer = writer_cut_off(usize::MAX, &blocked_answer()).await;
+        let (_dir, store, secrets, video_id, writer) = planned_store_from(writer, SCRIPT).await;
+        let plan = store
+            .plan_scenes(&secrets, &video_id, true)
+            .await
+            .expect("plan");
+        assert_eq!(plan.scenes_planned, 0);
+        assert_eq!(writer.requests_to("/v1/messages").len(), 2);
+        assert_eq!(plan.notes.len(), 1);
+        assert!(plan.notes[0].contains("cut off"), "{:?}", plan.notes);
+        assert!(
+            !plan.notes[0].contains("could not be read"),
+            "{:?}",
+            plan.notes
+        );
     }
 
     /// Two scenes in one room are one room. Each scene is planned on its
