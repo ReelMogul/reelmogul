@@ -164,7 +164,8 @@ pub struct IdentityOutlier {
 /// over the shots that have them.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, Type)]
 pub struct FilmScores {
-    /// Duration-weighted mean of [`ShotReview::score`].
+    /// The duration-weighted mean of [`ShotReview::score`], blended with
+    /// `continuity` as far as that was measured (see [`overall_score`]).
     pub overall: f32,
     pub identity: Option<f32>,
     pub wardrobe: Option<f32>,
@@ -184,9 +185,9 @@ pub struct FilmScores {
     /// Rhythm of the cut (see [`check_pacing`]).
     #[serde(default)]
     pub pacing: Option<f32>,
-    /// Mean of the cross-shot dimensions above that were measured. When
-    /// present, `overall` is 80% the shots' mean and 20% this: a film of
-    /// fine shots that do not hold together is not a fine film.
+    /// Mean of the cross-shot dimensions above that were measured. It
+    /// counts for up to a fifth of `overall`: a film of fine shots that do
+    /// not hold together is not a fine film.
     #[serde(default)]
     pub continuity: Option<f32>,
     /// People on screen that no shot called for, over the whole film.
@@ -194,8 +195,31 @@ pub struct FilmScores {
     pub unexpected_people: Option<u32>,
 }
 
-/// Share of `overall` that comes from the cross-shot dimensions.
+/// Share of `overall` that comes from the cross-shot dimensions when all of
+/// them were measured.
 pub const CONTINUITY_WEIGHT: f32 = 0.2;
+
+/// The film's overall score and how it holds together.
+///
+/// `across` is the cross-shot dimensions (same face, one voice, pacing);
+/// their mean is the continuity score. It moves the shots' mean by
+/// [`CONTINUITY_WEIGHT`] scaled by how many of them were measured, so one
+/// clean dimension out of three counts for a third of the weight.
+pub fn overall_score<const N: usize>(
+    shots_mean: f32,
+    across: [Option<f32>; N],
+) -> (f32, Option<f32>) {
+    let measured: Vec<f32> = across.into_iter().flatten().collect();
+    if measured.is_empty() || N == 0 {
+        return (shots_mean, None);
+    }
+    let continuity = measured.iter().sum::<f32>() / measured.len() as f32;
+    let weight = CONTINUITY_WEIGHT * measured.len() as f32 / N as f32;
+    (
+        (1.0 - weight) * shots_mean + weight * continuity,
+        Some(continuity),
+    )
+}
 
 /// Measured properties of the master.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, Type)]
@@ -2834,12 +2858,6 @@ impl StudioStore {
                 .iter()
                 .map(|c| (c.score, c.shots_checked.len() as u64)),
         );
-        let held_together: Vec<f32> = [cross_shot_identity, voice_score, pacing_score]
-            .into_iter()
-            .flatten()
-            .collect();
-        let continuity = (!held_together.is_empty())
-            .then(|| held_together.iter().sum::<f32>() / held_together.len() as f32);
         let shots_mean = film_score(
             &shots_out
                 .iter()
@@ -2847,10 +2865,10 @@ impl StudioStore {
                 .map(|(i, s)| (s.score, dur(i)))
                 .collect::<Vec<_>>(),
         );
+        let (overall, continuity) =
+            overall_score(shots_mean, [cross_shot_identity, voice_score, pacing_score]);
         let scores = FilmScores {
-            overall: continuity.map_or(shots_mean, |c| {
-                (1.0 - CONTINUITY_WEIGHT) * shots_mean + CONTINUITY_WEIGHT * c
-            }),
+            overall,
             cross_shot_identity,
             voice: voice_score,
             pacing: pacing_score,
@@ -4625,6 +4643,31 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
         // Nothing known: nothing claimed.
         assert_eq!(check_voices(&[line(1, "MARA", None)]), (Vec::new(), None));
         assert_eq!(check_voices(&[]), (Vec::new(), None));
+    }
+
+    /// How the film holds together counts for a fifth of the overall score
+    /// when all three of its dimensions were measured, and for
+    /// proportionally less when fewer were: one clean dimension is thin
+    /// evidence and must not lift a film of bad shots.
+    #[test]
+    fn overall_leans_on_continuity_only_as_far_as_it_was_measured() {
+        // Nothing measured across shots: the shots' mean stands.
+        assert_eq!(overall_score(3.0, [None, None, None]), (3.0, None));
+        // Pacing alone, spotless: a third of the weight, not all of it.
+        let (overall, continuity) = overall_score(3.0, [None, None, Some(10.0)]);
+        assert_eq!(continuity, Some(10.0));
+        assert!(
+            (overall - (3.0 + (10.0 - 3.0) * 0.2 / 3.0)).abs() < 1e-4,
+            "{overall}"
+        );
+        assert!(overall < 3.5);
+        // All three: the full fifth.
+        let (overall, continuity) = overall_score(9.0, [Some(4.0), Some(5.0), Some(9.0)]);
+        assert_eq!(continuity, Some(6.0));
+        assert!(
+            (overall - (0.8 * 9.0 + 0.2 * 6.0)).abs() < 1e-4,
+            "{overall}"
+        );
     }
 
     #[test]
