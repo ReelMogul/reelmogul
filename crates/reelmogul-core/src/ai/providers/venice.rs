@@ -2213,7 +2213,7 @@ mod tests {
             "{prompt}"
         );
         assert!(
-            prompt.contains("Image 2 is the location Harbor."),
+            prompt.contains("Image 2 is the location Harbor, for the setting only"),
             "{prompt}"
         );
         assert!(prompt.contains("Avoid: text."), "{prompt}");

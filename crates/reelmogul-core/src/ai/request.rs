@@ -188,11 +188,18 @@ pub fn reference_legend(refs: &[ImageInput], first_index: usize) -> String {
                 RefRole::Style => "the visual style reference",
                 RefRole::Object => "the object",
             };
+            // A place's picture often has somebody in it, and a model
+            // asked to match the picture brings them along.
+            let only = if r.role == RefRole::Location {
+                ", for the setting only: leave out anyone pictured in it"
+            } else {
+                ""
+            };
             let label = r.label.trim();
             if label.is_empty() {
-                format!("Image {} is {what}.", first_index + i)
+                format!("Image {} is {what}{only}.", first_index + i)
             } else {
-                format!("Image {} is {what} {label}.", first_index + i)
+                format!("Image {} is {what} {label}{only}.", first_index + i)
             }
         })
         .collect::<Vec<_>>()
@@ -724,9 +731,17 @@ mod tests {
             &[img(RefRole::Character, "Mara"), img(RefRole::Location, "")],
             2,
         );
+        // Live baseline 2026-12-22: the location's picture had a man sitting
+        // in it, and he turned up in three shots. A place is a place only.
         assert_eq!(
             legend,
-            "Image 2 is the character Mara. Image 3 is the location."
+            "Image 2 is the character Mara. Image 3 is the location, for the \
+             setting only: leave out anyone pictured in it."
+        );
+        assert_eq!(
+            reference_legend(&[img(RefRole::Location, "Harbor")], 1),
+            "Image 1 is the location Harbor, for the setting only: leave out \
+             anyone pictured in it."
         );
         assert_eq!(
             img(RefRole::Style, "").data_url(),

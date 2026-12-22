@@ -176,7 +176,10 @@ pub async fn film(
         }
         let mut req = SubmitJobRequest::new(
             ProductionTask::DesignReference,
-            format!("Location reference: {name}, {desc}. Cinematic, natural light, no text."),
+            format!(
+                "Location reference: {name}, {desc}. The place alone, with nobody in it. \
+                 Cinematic, natural light, no text."
+            ),
         );
         req.project_id = Some(proj.id.clone());
         req.confirm_paid = true;
