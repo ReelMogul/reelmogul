@@ -431,7 +431,8 @@ impl ProviderFailure {
                 _ => ProviderFailureKind::BadRequest,
             }
         };
-        let msg = provider_message.trim();
+        let gist = html_gist(provider_message);
+        let msg = gist.as_deref().unwrap_or(provider_message).trim();
         let msg = if msg.is_empty() {
             format!("HTTP {status}")
         } else {
@@ -467,6 +468,44 @@ pub fn failure_kind_of(err_message: &str) -> Option<ProviderFailureKind> {
     ]
     .into_iter()
     .find(|k| k.as_str() == kind)
+}
+
+/// What a web page says, when a gateway answered an API call with one: its
+/// title, else its text on one line. `None` for anything that is not a page.
+fn html_gist(body: &str) -> Option<String> {
+    // ASCII lowercasing keeps every byte offset.
+    let lower = body.to_ascii_lowercase();
+    let start = lower.trim_start();
+    if !(start.starts_with("<!doctype") || start.starts_with("<html")) {
+        return None;
+    }
+    let one_line = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let (Some(a), Some(b)) = (lower.find("<title>"), lower.find("</title>")) {
+        let title = body.get(a + "<title>".len()..b).map(one_line);
+        if let Some(title) = title.filter(|t| !t.is_empty()) {
+            return Some(title);
+        }
+    }
+    // No title: the text between the tags, without scripts and styles.
+    let mut text = String::new();
+    let mut rest = 0;
+    while rest < body.len() {
+        let Some(open) = lower[rest..].find('<').map(|i| rest + i) else {
+            text.push_str(&body[rest..]);
+            break;
+        };
+        text.push_str(&body[rest..open]);
+        text.push(' ');
+        let skip_to = ["script", "style"].iter().find_map(|tag| {
+            lower[open..]
+                .starts_with(&format!("<{tag}"))
+                .then(|| lower[open..].find(&format!("</{tag}")).map(|i| open + i))
+                .flatten()
+        });
+        let from = skip_to.unwrap_or(open);
+        rest = lower[from..].find('>').map_or(body.len(), |i| from + i + 1);
+    }
+    Some(one_line(&text))
 }
 
 fn truncate(s: &str, max_chars: usize) -> String {
@@ -573,6 +612,24 @@ mod tests {
             ProviderFailure::from_http(400, "bad field").kind,
             K::BadRequest
         );
+    }
+
+    /// A gateway answers with a web page, not JSON. The page is not a
+    /// message: it filled the render log and every table it was printed in.
+    #[test]
+    fn an_html_error_page_is_reported_by_its_title() {
+        let page = "<html><head>\n<meta http-equiv=\"content-type\" content=\"text/html;charset=utf-8\">\n<title>413 Request Entity Too Large</title>\n</head>\n<body text=#000000 bgcolor=#ffffff>\n<h1>Error: Request Entity Too Large</h1>\n<h2>Your client issued a request that was too large.\n</h2>\n<h2></h2>\n<script>(function(){var a=1;})()</script></body></html>";
+        let f = ProviderFailure::from_http(413, page);
+        assert_eq!(f.message, "HTTP 413: 413 Request Entity Too Large");
+        // No title: the text of the page, on one line, without the markup.
+        let f = ProviderFailure::from_http(
+            502,
+            "<html>\n<body>\n<h1>Bad   Gateway</h1>\n<p>try later</p></body></html>",
+        );
+        assert_eq!(f.message, "HTTP 502: Bad Gateway try later");
+        // A plain message is untouched, even one that mentions a tag.
+        let f = ProviderFailure::from_http(400, "prompt must not contain <script> tags");
+        assert_eq!(f.message, "HTTP 400: prompt must not contain <script> tags");
     }
 
     #[test]

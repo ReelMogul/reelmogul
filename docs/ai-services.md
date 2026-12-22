@@ -88,6 +88,13 @@ The order of what is kept does not change. A character with no reference is
 the one whose face changes, so no character is dropped to keep a second view
 of a place.
 
+Every picture sent to a service (a reference, an opening frame, a frame for
+the critic) is read through `StudioStore::load_image`, which sends a copy no
+heavier than `media::WIRE_IMAGE_MAX_BYTES` (1.5 MB): a JPEG at most 2048
+pixels on its long edge. Image models return 2.7K PNGs of nine megabytes;
+three of those in one request overran a service's request limit. The stored
+picture is never changed.
+
 ## Casting
 
 A character is a Library element; its face is the element's reference images.

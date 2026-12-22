@@ -1967,7 +1967,8 @@ impl StudioStore {
         Ok(id)
     }
 
-    /// Loads image bytes for references from CAS.
+    /// Loads image bytes for references from CAS, in a size a request can
+    /// carry (see [`crate::media::fit_image_for_request`]).
     fn load_image(
         &self,
         asset_id: &str,
@@ -1990,6 +1991,11 @@ impl StudioStore {
             return Ok(None);
         }
         let bytes = fs::read(self.cas.blob_path(&sha)?)?;
+        let (bytes, mime) = match crate::media::fit_image_for_request(&bytes) {
+            Ok(Some(small)) => (small, "image/jpeg".to_string()),
+            // It fits, or it could not be shrunk: it goes as it is.
+            Ok(None) | Err(_) => (bytes, mime),
+        };
         Ok(Some(ImageInput {
             mime_type: mime,
             bytes: Arc::new(bytes),
@@ -3336,6 +3342,43 @@ pub(crate) mod tests {
         let store = StudioStore::open_in_dir(dir).expect("open store");
         store.set_demo_providers(false);
         store
+    }
+
+    /// Every picture sent to a service goes through `load_image`, so this is
+    /// where a nine-megabyte reference becomes something a request can carry.
+    #[test]
+    fn a_huge_reference_goes_out_as_a_small_jpeg() {
+        let dir = TempDir::new().expect("temp dir");
+        let store = open_store(&dir.path().join("studio"));
+        let big = dir.path().join("mara.png");
+        crate::media::tests::huge_png(&big);
+        let asset = store
+            .import_media_file(&big, None, "test", "{}")
+            .expect("import");
+        let sent = store
+            .load_image(&asset.id, RefRole::Character, "Mara")
+            .expect("load")
+            .expect("an image");
+        assert_eq!(sent.mime_type, "image/jpeg");
+        assert!(
+            sent.bytes.len() <= crate::media::WIRE_IMAGE_MAX_BYTES,
+            "{} bytes",
+            sent.bytes.len()
+        );
+        assert_eq!(sent.label, "Mara");
+
+        // A picture that fits goes out exactly as it is stored.
+        let fine = dir.path().join("fine.png");
+        crate::media::generate_demo_image(&fine, "#336699", 640, 360).expect("demo image");
+        let asset = store
+            .import_media_file(&fine, None, "test", "{}")
+            .expect("import");
+        let sent = store
+            .load_image(&asset.id, RefRole::Location, "Office")
+            .expect("load")
+            .expect("an image");
+        assert_eq!(sent.mime_type, "image/png");
+        assert_eq!(sent.bytes.as_slice(), std::fs::read(&fine).expect("read"));
     }
 
     #[test]
