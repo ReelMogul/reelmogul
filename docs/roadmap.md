@@ -63,9 +63,10 @@ make sure every model receives them.
 
 | Step | What exists | Where |
 |---|---|---|
-| A0 Measure | The critic names every person on screen as a cast member, an extra or a stranger, and a stranger is a high-severity fault. A cross-shot pass compares each character's appearances with their reference. Voice and pacing checks read the takes. The film is heard shot by shot, so a line is placed by the audio it is in. The scorecard adds "holds together" (same face, one voice, pacing, only the cast on screen) and says how many shots nobody could judge | `review.rs` |
+| A0 Measure | The critic names every person on screen as a cast member, an extra or a stranger, and a stranger is a high-severity fault. A cross-shot pass compares each character's appearances with their reference. Voice and pacing checks read the takes. The film is heard shot by shot, so a line is placed by the audio it is in. The critic says where each person's eyes are (in the scene, on the lens, hidden); a look into the lens that the blocking did not ask for is a high-severity fault and caps the shot's adherence. The scorecard adds "holds together" (same face, one voice, pacing, only the cast on screen, eyes in the scene) and says how many shots nobody could judge | `review.rs` |
 | A1 Cheap fixes | Cast references go to Venice as reference-to-video; voices are cast per speech model; the assembler and the review share one shot length; V.O. and O.S. stay on the speaker | `venice.rs`, `takes.rs`, `assembly.rs` |
-| A2 Scene plan (presence and picture) | A script supervisor's pass per scene sets who is on screen in each shot (pronouns, listeners, non-speakers), each line's delivery, and what the camera sees in that shot. The parser's result stands when the pass fails or only the offline demo is connected. Coverage and blocking are not built | `scene_plan.rs` |
+| A2 Scene plan (presence and picture) | A script supervisor's pass per scene sets who is on screen in each shot (pronouns, listeners, non-speakers), each line's delivery, and what the camera sees in that shot. The parser's result stands when the pass fails or only the offline demo is connected. Coverage is not built | `scene_plan.rs` |
+| A2 Scene plan (blocking) | The same pass lays the scene's set out once (where its fixed things are, with nobody in it) and blocks every shot in it: where the camera is, where each person is and on which side of frame, what each looks at and which way that is on screen, what is in front of them and behind. Eyelines are then settled by rule so two people who face each other look opposite ways from shot to shot. A later scene in the same place is given the earlier set. Every still and video prompt says all of it, after the framing, and ends by saying nobody looks into the lens. A face reference is sent as a face only: stance and gaze come from the words. A scene's set and a shot's blocking can be edited in the Storyboard | `blocking.rs`, `scene_plan.rs`, `production.rs`, `BlockingEditor.tsx` |
 | A3 Reference pack | References are chosen by view and framing: the speaker's face first, one view of every other character, then everything else, sized to the model's slots. No face crops by camera angle, no scene master yet | `refpack.rs` |
 | B1 Character Studio | A room with the brief, the character's sides, casting rounds on a contact sheet (keep, pass, call back, cast), the identity set (front, three-quarter, profile, full length), voice auditions on the character's own lines, confirm and lock. After a script breakdown the studio offers to cast provisionally, with the price, and waits for a yes when it costs money. The Storyboard and Director's Room warn about uncast characters and never block | `casting.rs`, `auto_cast.rs`, `frontend/src/components/character/` |
 | C1 Verbs | Thirteen verbs with what goes in, what comes out and what a model must declare; Decide and Transcribe are tasks on the ledger. Converse is not a task. The wire form is a schema in `specs/`; nothing speaks it yet | `ai/verbs.rs`, [verbs.md](verbs.md), `specs/rmverbs.schema.json` |
@@ -110,8 +111,10 @@ What still fails, in order of how much it shows:
   frame. The engine falls back once and then stops, and the shot now says
   what happened and offers to shoot again.
 - The room is not the same room from every angle: the last shot grows a
-  bulkhead the others do not have. That is A4 (a scene master) and the
-  blocking half of A2, both unbuilt.
+  bulkhead the others do not have. The blocking half of A2 is built since
+  (below) and puts the windows, console and door on the same walls in
+  every shot; A4 (a scene master) is still unbuilt, so the room's details
+  are redrawn each time.
 - Wardrobe drifts in the details: the raincoat is zipped in one shot and
   open in the next, and gains drawstrings. That is B2 (looks), unbuilt.
 
@@ -123,6 +126,44 @@ some lifelike faces as references, and says so on the first poll, not when
 the take is queued; a transcript of the whole film slid lines out of their
 shots, and over music alone the speech model made words up; every shot cut
 from one paragraph of script was drawn as the whole paragraph.
+
+### Blocking, measured on stills
+
+The same film's eleven storyboard stills, drawn on Venice on 2026-12-22
+before and after the blocking half of A2, both judged by the same review
+code. No video was made, so the overall mark (3.0 both times) says only
+that nothing moves.
+
+| | Before | After |
+|---|---|---|
+| Eyes in the scene | 9.1 | 10.0 |
+| Looks into the lens | 1 | 0 |
+| Only the cast on screen | 10.0 | 10.0 |
+| Composition | 5.8 | 5.9 |
+| Location | 6.6 | 5.6 |
+
+The critic's count understates what changed. Before, the four speaking
+close-ups were frontal heads against the window wall, the eyes a few
+degrees off the lens, and the window was behind whoever was in the shot.
+After, MARA's eyes are on the radar scope or the lighthouse, JONAS and
+MARA look opposite ways in their singles, and the windows, the console and
+the door are on the same walls in all eleven shots.
+
+What still fails:
+
+- Three of five close-ups are drawn as medium shots. Saying the framing
+  before the room fixed two of them.
+- Location is marked down: the room now follows the plan's set, not the
+  location's reference picture, where the two differ. A scene master (A4)
+  would make them one thing.
+- A model that thinks before it writes can spend a plan's whole allowance
+  thinking. The plan asks for more room and asks once more when cut off;
+  the Google and Ollama adapters do not yet report a cut-off answer.
+
+Found by rendering and fixed along the way: a set that said where MARA
+sits put a woman in a shot of the empty room; the second scene's plan came
+back as the first third of its JSON and was handed on as whole, so six
+shots were drawn unplanned.
 
 ## Track A: Continuity
 
