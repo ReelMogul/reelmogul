@@ -2019,15 +2019,25 @@ impl StudioStore {
             0 => 6,
             n => n as usize,
         };
-        let mut references = Vec::new();
+        // Only images can be sent, and the start frame goes in its own slot.
+        // When what is left does not fit, the cut is by what each image is
+        // for, never by where the list happens to end.
+        let mut usable: Vec<(LabeledRef, ImageInput)> = Vec::new();
         for r in refs_meta
             .iter()
             .filter(|r| Some(&r.asset_id) != extras.start_frame_asset_id.as_ref())
         {
-            if references.len() >= max_refs {
-                break;
-            }
             if let Some(img) = self.load_image(&r.asset_id, r.role, &r.label)? {
+                usable.push((r.clone(), img));
+            }
+        }
+        let labels: Vec<LabeledRef> = usable.iter().map(|(r, _)| r.clone()).collect();
+        let kept = crate::refpack::fit_to_slots(&labels, max_refs);
+        let mut kept = kept.iter().peekable();
+        let mut references = Vec::with_capacity(max_refs.min(usable.len()));
+        for (r, img) in usable {
+            if kept.peek().is_some_and(|k| **k == r) {
+                kept.next();
                 references.push(img);
             }
         }

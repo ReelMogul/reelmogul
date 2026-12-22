@@ -15,7 +15,7 @@ use crate::CoreError;
 
 /// What a reference image is for. Adapters without role fields describe roles
 /// in the prompt ("image 2 is the character Mara").
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
 #[serde(rename_all = "snake_case")]
 pub enum RefRole {
     Character,

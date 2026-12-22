@@ -21,6 +21,7 @@ pub mod library;
 pub mod media;
 pub mod production;
 pub mod project;
+pub mod refpack;
 pub mod review;
 pub mod secrets;
 pub mod storage;

@@ -51,6 +51,16 @@ lifecycle so retiring models are flagged before they fail.
   catalog order. Judgement calls instead take the cheapest model at tier 4 or
   better.
 
+## Reference packs
+
+A shot links more reference images than most models accept. When they do not
+all fit a model's `max_reference_images`, `refpack::fit_to_slots` chooses by
+what each image is for: one image of every character first, then one of
+everything else the shot links (location, style, props), then second views.
+The order of what is kept does not change. A character with no reference is
+the one whose face changes, so no character is dropped to keep a second view
+of a place.
+
 ## Audio/video sync
 
 A shot with dialogue can be produced two ways:
