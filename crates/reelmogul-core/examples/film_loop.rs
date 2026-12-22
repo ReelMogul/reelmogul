@@ -237,6 +237,20 @@ fn compare(prev: &FilmReview, cur: &FilmReview, prev_name: &str) -> String {
         people(p.unexpected_people),
         people(c.unexpected_people)
     );
+    let judged = |r: &FilmReview| match r.scores.shots_not_judged {
+        Some(n) => format!(
+            "{} of {}",
+            r.shots.len().saturating_sub(n as usize),
+            r.shots.len()
+        ),
+        None => "n/a".to_string(),
+    };
+    let _ = writeln!(
+        md,
+        "| Shots whose pictures were judged | {} | {} | |",
+        judged(prev),
+        judged(cur)
+    );
     let _ = writeln!(
         md,
         "\nIssues: {} before, {} now (high severity: {} before, {} now).\n",
@@ -391,6 +405,12 @@ async fn main() {
         review.issues.len(),
         f64::from(review.cost.cents) / 100.0
     );
+    if let Some(n) = review.scores.shots_not_judged.filter(|n| *n > 0) {
+        println!(
+            "THE PICTURES IN {n} OF {} SHOTS WERE NOT JUDGED: the scores cover only the rest.",
+            review.shots.len()
+        );
+    }
     let score = |v: Option<f32>| v.map_or("n/a".to_string(), |x| format!("{x:.1}"));
     println!(
         "Holds together {}: same face across shots {}, one voice per character {}, pacing {}, only the cast on screen {}, people nobody called for {}",

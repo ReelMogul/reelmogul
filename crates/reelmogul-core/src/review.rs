@@ -193,6 +193,11 @@ pub struct FilmScores {
     /// People on screen that no shot called for, over the whole film.
     #[serde(default)]
     pub unexpected_people: Option<u32>,
+    /// Shots whose pictures no critic judged, though the review asked for
+    /// it: the critic failed, or only the offline placeholder answered.
+    /// The picture scores say nothing about these shots.
+    #[serde(default)]
+    pub shots_not_judged: Option<u32>,
     /// Only the people each shot called for are on screen: ten times the
     /// share of critiqued shots with nobody extra ([`expected_cast_score`]).
     #[serde(default)]
@@ -2440,11 +2445,14 @@ impl StudioStore {
                                         }
                                         vision[i] = Some(critique);
                                     }
-                                    Err(msg) => issues.push(ReviewIssue {
+                                    // A shot nobody looked at is not a
+                                    // footnote: its scores say nothing
+                                    // about its pictures.
+                                    Err(why) => issues.push(ReviewIssue {
                                         shot_number: Some(shot.shot_number),
                                         category: IssueCategory::Pipeline,
-                                        severity: Severity::Low,
-                                        detail: msg,
+                                        severity: Severity::High,
+                                        detail: format!("The pictures were not judged: {why}"),
                                         likely_cause: None,
                                         source: IssueSource::Pipeline,
                                     }),
@@ -2901,6 +2909,9 @@ impl StudioStore {
             pacing: pacing_score,
             continuity,
             expected_cast,
+            shots_not_judged: opts
+                .vision
+                .then(|| (shots_out.len() - critiqued().count()) as u32),
             unexpected_people: critiqued()
                 .next()
                 .is_some()
@@ -3564,19 +3575,17 @@ impl StudioStore {
             .await?;
         let job = res.job;
         let result = if job.status != JobStatus::Completed {
-            Err(format!(
-                "vision critique failed: {}",
-                job.error_message
-                    .as_deref()
-                    .unwrap_or("job did not complete")
-            ))
+            Err(job
+                .error_message
+                .clone()
+                .unwrap_or_else(|| "the critic did not finish".to_string()))
         } else {
             match job
                 .output_text
                 .as_deref()
                 .and_then(|raw| parse_critic_json(raw, &cast_names))
             {
-                None => Err("critic returned invalid JSON".to_string()),
+                None => Err("the critic's answer could not be read".to_string()),
                 Some(mut parsed) => {
                     let placeholder = job.provider_id == "demo";
                     // Every person must be someone. A placeholder answer
@@ -3792,6 +3801,12 @@ pub fn render_markdown(r: &FilmReview) -> String {
         fmt_opt(r.scores.artifacts),
         fmt_opt(r.scores.dialogue),
     ));
+    if let Some(n) = r.scores.shots_not_judged.filter(|n| *n > 0) {
+        s.push_str(&format!(
+            "**The pictures in {n} of {} shots were not judged.** The picture scores cover only the rest, and the overall score leans on what could be measured without looking.\n\n",
+            r.shots.len(),
+        ));
+    }
     if r.scores.continuity.is_some() {
         s.push_str(&format!(
             "**Holds together {}/10** — same face across shots {}, one voice per character {}, pacing {}, only the cast on screen {}, people nobody called for {}\n\n",
@@ -4471,6 +4486,100 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
         assert!(mentions("we see mara.", "Mara"));
         assert!(!mentions("tamara walks in", "Mara"));
         assert!(mentions("tamara and mara", "Mara"));
+    }
+
+    /// Reproduces the 2026-12-22 Venice baseline: every critique came back
+    /// HTTP 413, and the review still printed "overall 8.3/10" with one Low
+    /// note. A review that could not look at the pictures has to say so
+    /// where nobody can miss it.
+    #[tokio::test]
+    async fn a_review_whose_critic_failed_says_the_pictures_were_not_judged() {
+        use crate::ai::mock::{MockProvider, MockRoute};
+        use crate::production::CreateVideoRequest;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = StudioStore::open_in_dir(dir.path().join("studio")).expect("store");
+        store.set_demo_providers(false);
+        let secrets = SecretStore::isolated_file(dir.path().join("secrets.env"));
+        let critic = MockProvider::start(vec![
+            MockRoute::json(
+                "GET",
+                "/v1/models",
+                200,
+                json!({"data": [{"id": "claude-opus-5-5", "type": "model", "display_name": "Claude Opus 5.5",
+                                 "capabilities": {"structured_outputs": {"supported": true},
+                                                  "image_input": {"supported": true}}}],
+                       "has_more": false}),
+            ),
+            MockRoute {
+                status: 413,
+                ..MockRoute::bytes(
+                    "POST",
+                    "/v1/messages",
+                    "text/html",
+                    b"<html><head>\n<title>413 Request Entity Too Large</title>\n</head>\n<body>\n<h1>Error: Request Entity Too Large</h1>\n</body></html>".to_vec(),
+                )
+            },
+        ])
+        .await;
+        store
+            .set_base_url_override("anthropic", &critic.base_url)
+            .unwrap();
+        store
+            .connect_key(&secrets, "sk-ant-api03-test-key", None)
+            .await
+            .expect("critic connects");
+        let proj = store.create_project("Harbor Light").expect("project");
+        let video = store
+            .create_video(CreateVideoRequest {
+                project_id: proj.id.clone(),
+                title: "Harbor Light".to_string(),
+                synopsis: String::new(),
+                script_text:
+                    "INT. HARBOR OFFICE - NIGHT\n\nRain on the glass.\n\nMARA\nNothing out there.\n\nJONAS\nLook again.\n"
+                        .to_string(),
+            })
+            .expect("video");
+        let detail = store
+            .analyze_and_populate_video(&video.id, true)
+            .expect("analyze")
+            .detail;
+        let n = detail.shots.len() as u32;
+        assert!(n >= 2);
+
+        let review = store
+            .review_video(
+                &secrets,
+                &video.id,
+                ReviewOptions {
+                    out_dir: Some(dir.path().join("out")),
+                    ..ReviewOptions::default()
+                },
+            )
+            .await
+            .expect("review");
+
+        assert_eq!(review.scores.shots_not_judged, Some(n));
+        assert!(review.scores.identity.is_none());
+        let unjudged: Vec<&ReviewIssue> = review
+            .issues
+            .iter()
+            .filter(|i| i.category == IssueCategory::Pipeline && i.severity == Severity::High)
+            .collect();
+        assert_eq!(unjudged.len(), n as usize, "{:#?}", review.issues);
+        for issue in &unjudged {
+            assert!(
+                issue.detail.starts_with("The pictures were not judged: "),
+                "{}",
+                issue.detail
+            );
+            assert!(issue.detail.contains("413 Request Entity Too Large"));
+            assert!(!issue.detail.contains('<') && !issue.detail.contains('\n'));
+        }
+        let md = render_markdown(&review);
+        assert!(
+            md.contains(&format!("The pictures in {n} of {n} shots were not judged")),
+            "{md}"
+        );
     }
 
     /// The critic is shown the whole cast, must name every person, and a
