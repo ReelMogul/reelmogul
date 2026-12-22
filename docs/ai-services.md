@@ -113,6 +113,17 @@ shot holds to.
 - **Cast list and warnings**: what each character lacks (a face, a voice), and
   for a film, which shots that affects. Warnings advise; they never block.
 
+**Provisional casting** (`auto_cast.rs`, `StudioStore::auto_cast`): so a film
+can be shot the moment its script is broken down, every character its shots
+use who lacks a face or a voice is given one: a brief drafted from the script
+(one structured text call for the whole cast), one headshot cast as the face,
+a voice no other character speaks in (chosen against the brief by a text
+model, else by the voice's description), and a full-length view. What the
+studio picks is marked `provisional` and shows up in the cast warnings until
+the filmmaker confirms or recasts. It never touches a face or voice already
+chosen, and it stops starting paid work at a spend limit (50 cents unless the
+caller raises it).
+
 Recasting a face or a voice marks the stills and takes made with the old one
 to redo. Headshots, views and readings land through `finalize_job`
 (`casting_candidate`, `identity_view.<view>`, `voice_audition`), so one that

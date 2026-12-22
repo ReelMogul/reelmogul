@@ -11,8 +11,8 @@ use std::time::Instant;
 
 use reelmogul_core::ai::{self, ProductionTask};
 use reelmogul_core::{
-    CreateElementRequest, CreateVideoRequest, ElementKind, ElementLifecycle, GenerationJobResult,
-    JobExtras, JobStatus, SecretStore, StudioStore, SubmitJobRequest,
+    AutoCastOptions, CreateElementRequest, CreateVideoRequest, ElementKind, ElementLifecycle,
+    GenerationJobResult, JobExtras, JobStatus, SecretStore, StudioStore, SubmitJobRequest,
 };
 
 #[derive(Default)]
@@ -139,7 +139,10 @@ pub async fn film(
         )
         .map_err(e)?;
 
-    // Cast, location and voices, each with generated reference art, locked.
+    // The characters are only named and described here. Their faces and
+    // voices come from the studio's own casting once the script is broken
+    // down, as they would for a filmmaker who has cast nobody yet. The
+    // location gets reference art and is locked.
     let cast = [
         (
             ElementKind::Character,
@@ -157,7 +160,6 @@ pub async fn film(
             "cramped harbor control room at night, green radar screens, rain-streaked windows",
         ),
     ];
-    let mut ids = Vec::new();
     for (kind, name, desc) in cast {
         let el = store
             .create_library_element(CreateElementRequest {
@@ -169,14 +171,12 @@ pub async fn film(
                 initial_asset_ids: Vec::new(),
             })
             .map_err(e)?;
-        let what = if kind == ElementKind::Location {
-            "Location reference"
-        } else {
-            "Character reference sheet"
-        };
+        if kind == ElementKind::Character {
+            continue;
+        }
         let mut req = SubmitJobRequest::new(
             ProductionTask::DesignReference,
-            format!("{what}: {name}, {desc}. Cinematic, natural light, no text."),
+            format!("Location reference: {name}, {desc}. Cinematic, natural light, no text."),
         );
         req.project_id = Some(proj.id.clone());
         req.confirm_paid = true;
@@ -206,50 +206,6 @@ pub async fn film(
         store
             .set_element_lifecycle(&el.id, ElementLifecycle::Locked)
             .map_err(e)?;
-        ids.push((name, el.id));
-    }
-    for (name, voice_desc, voices) in [
-        (
-            "MARA",
-            "low, warm, slightly hoarse alto; calm under pressure",
-            [
-                ("google", "", "Kore"),
-                ("venice", "tts-elevenlabs-turbo-v2-5", "Matilda"),
-                ("venice", "tts-kokoro", "af_bella"),
-                ("openai", "", "marin"),
-            ],
-        ),
-        (
-            "JONAS",
-            "deep, slow baritone with a gravelly edge",
-            [
-                ("google", "", "Charon"),
-                ("venice", "tts-elevenlabs-turbo-v2-5", "Bill"),
-                ("venice", "tts-kokoro", "am_adam"),
-                ("openai", "", "cedar"),
-            ],
-        ),
-    ] {
-        let voice = store
-            .create_library_element(CreateElementRequest {
-                project_id: Some(proj.id.clone()),
-                kind: ElementKind::Voice,
-                name: format!("{name} voice"),
-                description: voice_desc.into(),
-                prompt_notes: voice_desc.into(),
-                initial_asset_ids: Vec::new(),
-            })
-            .map_err(e)?;
-        if let Some((_, cid)) = ids.iter().find(|(n, _)| *n == name) {
-            store
-                .cast_character_voice(cid, Some(&voice.id))
-                .map_err(e)?;
-        }
-        // One voice per speech model: a service's models have different
-        // voices. An empty model casts for any model of the service.
-        for (provider, model, v) in voices {
-            let _ = store.set_voice_casting(&voice.id, provider, model, v);
-        }
     }
 
     // Screenplay: fixed (loop iterations) or drafted around the locked cast.
@@ -308,7 +264,70 @@ pub async fn film(
         }
         report.spent_cents += plan.cents;
     }
-    let detail = breakdown.detail;
+    // The product's own casting: a brief, a face, a voice of their own and
+    // a full-length view for every character the shots use.
+    let t = Instant::now();
+    let casting = store
+        .auto_cast(
+            secrets,
+            &proj.id,
+            AutoCastOptions {
+                budget_cents: 300,
+                confirm_paid: true,
+            },
+        )
+        .await
+        .map_err(e)?;
+    report.record(
+        "studio",
+        "auto-cast",
+        "",
+        if casting.notes.is_empty() {
+            "ok"
+        } else {
+            "partial"
+        },
+        casting.cents,
+        t.elapsed().as_secs_f32(),
+        &format!(
+            "faces: {}; voices: {}; full-length views: {}",
+            casting.faces.join(", "),
+            casting.voices.join(", "),
+            casting.views.join(", ")
+        ),
+    );
+    for note in &casting.notes {
+        println!("  casting note: {note}");
+    }
+    for member in store.cast_list(&proj.id).map_err(e)? {
+        let c = store.character_casting(&member.element_id).map_err(e)?;
+        println!(
+            "cast {}: {:?}, views {:?}, voice {}",
+            member.name,
+            member.cast_state,
+            member.views,
+            c.voices
+                .iter()
+                .map(|v| format!("{}/{}", v.model_id, v.voice_id))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        for a in &c.element.assets {
+            if let Ok(src) = store.cas().blob_path(&a.asset.blob_sha256) {
+                let ext = Path::new(&a.asset.filename)
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    .unwrap_or("png");
+                let stem = format!(
+                    "film-cast-{}-{}",
+                    member.name.to_lowercase().replace(' ', "-"),
+                    a.angle_label.to_lowercase().replace([' ', ','], "-")
+                );
+                let _ = std::fs::copy(&src, outputs.join(format!("{stem}.{ext}")));
+            }
+        }
+    }
+    let detail = store.get_video_detail(&video.id).map_err(e)?;
     // Shoot every shot (bounded for budget safety); unshot shots would fall
     // back to placeholder slates in the cut.
     const MAX_SHOTS: usize = 16;

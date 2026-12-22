@@ -466,7 +466,8 @@ pub fn casting_brief(element: &LibraryElement, traits: &CharacterTraits) -> Stri
         parts.push(&seen);
     }
     parts.push(element.prompt_notes.trim());
-    let said: Vec<&str> = parts.into_iter().filter(|s| !s.is_empty()).collect();
+    let mut said: Vec<&str> = parts.into_iter().filter(|s| !s.is_empty()).collect();
+    said.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     if said.is_empty() {
         format!("a film character named {}", element.name.trim())
     } else {
@@ -1807,6 +1808,25 @@ mod tests {
             .expect("character")
     }
 
+    fn blank_character(name: &str) -> LibraryElement {
+        LibraryElement {
+            id: "el-1".into(),
+            scope: "project".into(),
+            project_id: None,
+            kind: ElementKind::Character,
+            name: name.into(),
+            description: String::new(),
+            prompt_notes: String::new(),
+            current_revision: 1,
+            lifecycle: ElementLifecycle::Draft,
+            cover_blob_sha256: None,
+            assets: Vec::new(),
+            revisions: Vec::new(),
+            created_at_ms: String::new(),
+            updated_at_ms: String::new(),
+        }
+    }
+
     fn pictures(e: &LibraryElement) -> Vec<(String, bool)> {
         e.assets
             .iter()
@@ -1848,6 +1868,21 @@ mod tests {
         );
         assert!(p.ends_with("Direction for this round: tired."), "{p}");
         assert!(!headshot_prompt("x", FACES[0], PHOTOREAL, " ").contains("Direction"));
+
+        // A description filed twice is said once.
+        let twice = LibraryElement {
+            description: "radar operator in her 40s".into(),
+            prompt_notes: "Radar operator in her 40s".into(),
+            ..blank_character("MARA")
+        };
+        assert_eq!(
+            casting_brief(&twice, &CharacterTraits::default()),
+            "radar operator in her 40s"
+        );
+        assert_eq!(
+            casting_brief(&blank_character("MARA"), &CharacterTraits::default()),
+            "a film character named MARA"
+        );
 
         let again = callback_prompt(POSES[1], PHOTOREAL, "shorter hair");
         assert!(again.starts_with("The same person as in the reference image"));

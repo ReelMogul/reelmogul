@@ -9,6 +9,7 @@
 
 pub mod ai;
 pub mod assembly;
+pub mod auto_cast;
 pub mod batches;
 pub mod cas;
 pub mod casting;
@@ -34,6 +35,7 @@ pub use assembly::{
     AnimaticShotInput, MasterAssemblyPlan, MasterShotInput, compile_animatic_mp4,
     compile_master_mp4, validate_animatic_plan,
 };
+pub use auto_cast::{AUTO_CAST_BUDGET_CENTS, AutoCastOptions, AutoCastResult};
 pub use batches::{BatchAction, BatchFallback, BatchHold, BatchStatus, RenderBatch};
 pub use cas::{
     BlobSlice, CasStore, ParsedRange, StoredBlob, parse_byte_range, parse_byte_range_rfc9110,
