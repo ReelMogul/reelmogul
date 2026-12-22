@@ -2107,6 +2107,29 @@ impl StudioStore {
         }))
     }
 
+    /// A take's opening frame, in the shot's shape: image-to-video models
+    /// follow the frame's. Cropping writes a PNG, which can be over the size
+    /// a request carries even when what it was cut from was not, so the
+    /// crop is fitted again.
+    fn opening_frame(&self, asset_id: &str, aspect: &str) -> Result<Option<ImageInput>, CoreError> {
+        let Some(mut img) = self.load_image(asset_id, RefRole::Object, "opening frame")? else {
+            return Ok(None);
+        };
+        if let Ok(Some(png)) = media::crop_image_to_aspect(&img.bytes, aspect) {
+            match media::fit_image_for_request(&png) {
+                Ok(Some(jpeg)) => {
+                    img.bytes = Arc::new(jpeg);
+                    img.mime_type = "image/jpeg".to_string();
+                }
+                _ => {
+                    img.bytes = Arc::new(png);
+                    img.mime_type = "image/png".to_string();
+                }
+            }
+        }
+        Ok(Some(img))
+    }
+
     fn build_operation(
         &self,
         req: &SubmitJobRequest,
@@ -2175,18 +2198,7 @@ impl StudioStore {
             Modality::Video => {
                 let start_frame = match &extras.start_frame_asset_id {
                     Some(id) if spec.has(Capability::VideoImage) => {
-                        self.load_image(id, RefRole::Object, "opening frame")?
-                            .map(|mut img| {
-                                // Image-to-video models follow the opening
-                                // frame's shape; give them the shot's.
-                                if let Ok(Some(png)) =
-                                    media::crop_image_to_aspect(&img.bytes, &aspect)
-                                {
-                                    img.bytes = Arc::new(png);
-                                    img.mime_type = "image/png".to_string();
-                                }
-                                img
-                            })
+                        self.opening_frame(id, &aspect)?
                     }
                     _ => None,
                 };
@@ -2792,7 +2804,28 @@ impl StudioStore {
                     .await?
                     .1);
             }
+            // One step of something larger: its answer is only used by
+            // the step that asked, so it is run again from there.
+            "scene_plan" | "character_brief" | "voice_pick" | "review_transcript" => {
+                let whence = match job.target_kind.as_str() {
+                    "scene_plan" => "Analyze the script again in the Writer's Room.",
+                    "review_transcript" => "Run the review again.",
+                    "character_brief" => "Draft the brief again in Character Studio.",
+                    _ => "Let the studio cast again in Character Studio.",
+                };
+                return Err(CoreError::InvalidInput(format!(
+                    "This job was one step of a larger one and cannot be retried on its \
+                     own. {whence}"
+                )));
+            }
             _ => {}
+        }
+        if let Some(job) = self.retry_casting_job(secrets, &job, confirm_paid).await? {
+            let output_asset = match job.output_asset_id.as_deref() {
+                Some(id) => self.media_asset(id)?,
+                None => None,
+            };
+            return Ok(GenerationJobResult { job, output_asset });
         }
         let params_json: String = {
             let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
@@ -3483,6 +3516,19 @@ pub(crate) mod tests {
             sent.bytes.len()
         );
         assert_eq!(sent.label, "Mara");
+
+        // Review of phase 1: an opening frame cropped to the shot's shape
+        // was written out again as a PNG, back over the limit.
+        let frame = store
+            .opening_frame(&asset.id, "1:1")
+            .expect("load")
+            .expect("an image");
+        assert!(
+            frame.bytes.len() <= crate::media::WIRE_IMAGE_MAX_BYTES,
+            "{} bytes as {}",
+            frame.bytes.len(),
+            frame.mime_type
+        );
 
         // A picture that fits goes out exactly as it is stored.
         let fine = dir.path().join("fine.png");

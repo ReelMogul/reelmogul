@@ -588,6 +588,18 @@ impl StudioStore {
         asset_res
     }
 
+    /// One media asset by id, if it exists.
+    pub(crate) fn media_asset(&self, asset_id: &str) -> Result<Option<MediaAsset>, CoreError> {
+        let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, blob_sha256, thumbnail_sha256, kind, mime_type,
+                    filename, byte_size, width, height, duration_ms, source, created_at_ms
+             FROM media_assets WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![asset_id], map_media_asset_row)?;
+        rows.next().transpose()?.transpose()
+    }
+
     /// Lists media assets, optionally filtered to a single project (`Some(id)`),
     /// or all studio assets (`None`).
     pub fn list_media_assets(

@@ -360,16 +360,28 @@ impl StudioStore {
             } else {
                 plan.delivery.clone()
             };
-            let recast = links != shot.linked_element_ids;
+            // The same cast in another order is the same cast.
+            let as_set = |ids: &[String]| {
+                let mut ids = ids.to_vec();
+                ids.sort();
+                ids
+            };
+            let recast = as_set(&links) != as_set(&shot.linked_element_ids);
+            // A shot somebody set by hand keeps what they set, including one
+            // edited while the plan was being drawn up (`shots` was read
+            // before the model was asked).
+            let written = tx.execute(
+                "UPDATE shots SET linked_element_ids_json = ?2, delivery = ?3,
+                        plan_source = 'scene_plan', updated_at_ms = ?4
+                 WHERE id = ?1 AND plan_source != 'manual'",
+                params![shot.id, serde_json::to_string(&links)?, delivery, now],
+            )?;
+            if written == 0 {
+                continue;
+            }
             if recast || delivery != shot.delivery {
                 changed += 1;
             }
-            tx.execute(
-                "UPDATE shots SET linked_element_ids_json = ?2, delivery = ?3,
-                        plan_source = 'scene_plan', updated_at_ms = ?4
-                 WHERE id = ?1",
-                params![shot.id, serde_json::to_string(&links)?, delivery, now],
-            )?;
             // A still or take made for a different cast no longer shows the shot.
             if recast && shot.still_asset_id.is_some() {
                 tx.execute(
@@ -553,6 +565,43 @@ mod tests {
         assert_eq!(cast.as_array().map(Vec::len), Some(2), "{cast}");
         let job = store.get_job(&plan.job_ids[0]).expect("job");
         assert_eq!(job.task, Some(ProductionTask::Breakdown));
+    }
+
+    /// Review of phase 1: the plan overwrote who is on screen in a shot the
+    /// filmmaker had set by hand.
+    #[tokio::test]
+    async fn a_shot_set_by_hand_keeps_what_was_set() {
+        let answer = json!({"shots": [
+            {"shot": 1, "on_screen": ["Mara", "Jonas"], "delivery": ""},
+            {"shot": 2, "on_screen": ["Mara", "Jonas"], "delivery": ""},
+            {"shot": 3, "on_screen": ["Jonas"], "delivery": ""},
+            {"shot": 4, "on_screen": [], "delivery": ""}
+        ]})
+        .to_string();
+        let (_dir, store, secrets, video_id, _writer) = planned_store(&answer).await;
+        let before = store.get_video_detail(&video_id).expect("detail").shots;
+        let hand = before
+            .iter()
+            .find(|s| s.description.contains("weathered hand"))
+            .expect("the hand shot");
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE shots SET plan_source = 'manual' WHERE id = ?1",
+                rusqlite::params![hand.id],
+            )
+            .unwrap();
+        }
+        let plan = store
+            .plan_scenes(&secrets, &video_id, true)
+            .await
+            .expect("plan");
+        let after = store.get_video_detail(&video_id).expect("detail").shots;
+        let kept = after.iter().find(|s| s.id == hand.id).expect("shot");
+        assert_eq!(kept.plan_source, "manual");
+        assert_eq!(kept.linked_element_ids, hand.linked_element_ids);
+        // Shot 1 gained JONAS; the hand shot is not counted as changed.
+        assert_eq!(plan.shots_changed, 1, "{plan:?}");
     }
 
     #[tokio::test]

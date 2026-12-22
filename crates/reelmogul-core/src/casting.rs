@@ -1716,6 +1716,56 @@ impl StudioStore {
 }
 
 impl StudioStore {
+    /// Does again the casting work behind a failed job: the same headshot,
+    /// view or reading, asked for the way it was the first time (the ledger
+    /// keeps neither the voice nor the picture's shape). `None` when the
+    /// job is not casting work.
+    pub(crate) async fn retry_casting_job(
+        &self,
+        secrets: &SecretStore,
+        job: &GenerationJob,
+        confirm_paid: bool,
+    ) -> Result<Option<GenerationJob>, CoreError> {
+        let Some(target) = job.target_id.as_deref().filter(|t| !t.is_empty()) else {
+            return Ok(None);
+        };
+        let done = |job_id: Option<String>, error: String| -> Result<GenerationJob, CoreError> {
+            match job_id {
+                Some(id) => self.get_job(&id),
+                None => Err(CoreError::Provider(error)),
+            }
+        };
+        match job.target_kind.as_str() {
+            "casting_candidate" => {
+                let shot = self.shoot_candidate(secrets, target, confirm_paid).await?;
+                done(shot.job_id, shot.error).map(Some)
+            }
+            "voice_audition" => {
+                let a = self.voice_audition(target)?;
+                let heard = self
+                    .audition_voice(
+                        secrets,
+                        &a.element_id,
+                        &VoicePick::new(&a.provider_id, &a.model_id, &a.voice_id),
+                        Some(&a.line),
+                        confirm_paid,
+                    )
+                    .await?;
+                done(heard.job_id, heard.error).map(Some)
+            }
+            kind => match kind
+                .strip_prefix("identity_view.")
+                .and_then(ViewRole::parse)
+            {
+                Some(view) => self
+                    .generate_identity_view(secrets, target, view, confirm_paid)
+                    .await
+                    .map(Some),
+                None => Ok(None),
+            },
+        }
+    }
+
     /// Marks the audition of the voice just cast. A character has one cast
     /// voice per speech model, so only that model's earlier mark is cleared.
     pub(crate) fn mark_cast_audition(
@@ -2457,6 +2507,103 @@ mod tests {
             .await
             .expect("shot again");
         assert_eq!(shot.state, CandidateState::Ready);
+    }
+
+    /// Review of phase 1: Retry on a failed casting job re-ran it from what
+    /// the ledger kept, which has neither the voice nor the picture's
+    /// shape. A retried reading came back in the model's default voice,
+    /// filed under the voice that was asked for.
+    #[tokio::test]
+    async fn retrying_a_failed_casting_job_does_the_same_work_again() {
+        let (_dir, store, secrets, project_id, _video) = harbor();
+        let mara = character(&store, &project_id, "Mara");
+        let heard = store
+            .audition_voice(
+                &secrets,
+                &mara.id,
+                &VoicePick::new("demo", "demo-audio-v1", "demo-high"),
+                None,
+                false,
+            )
+            .await
+            .expect("audition");
+        let job_id = heard.job_id.clone().expect("job");
+        // As if the reading had failed at the service.
+        let fail = |job_id: &str, table: &str, row: &str| {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE generation_jobs SET status = 'failed', error_message = 'timed out',
+                        output_asset_id = NULL WHERE id = ?1",
+                params![job_id],
+            )
+            .unwrap();
+            conn.execute(
+                &format!(
+                    "UPDATE {table} SET state = 'failed', asset_id = NULL, error = 'timed out'
+                     WHERE id = ?1"
+                ),
+                params![row],
+            )
+            .unwrap();
+        };
+        fail(&job_id, "voice_auditions", &heard.id);
+        let again = store
+            .retry_job(&secrets, &job_id, false)
+            .await
+            .expect("retry");
+        assert_eq!(again.job.status, JobStatus::Completed);
+        assert!(again.output_asset.is_some());
+        let voices: String = {
+            let conn = store.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT params_json FROM generation_jobs WHERE id = ?1",
+                params![again.job.id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert!(voices.contains("demo-high"), "the same voice: {voices}");
+        let readings = store.voice_auditions(&mara.id).expect("auditions");
+        let landed = readings
+            .iter()
+            .find(|a| a.job_id.as_deref() == Some(again.job.id.as_str()))
+            .expect("the new reading is on file");
+        assert_eq!(landed.voice_id, "demo-high");
+        assert_eq!(landed.state, CandidateState::Ready);
+
+        // A headshot is shot again as a headshot, on the same frame.
+        let round = store
+            .run_casting_round(&secrets, &mara.id, "", 1, &[], false)
+            .await
+            .expect("round");
+        let shot = &round.candidates[0];
+        let shot_job = shot.job_id.clone().expect("job");
+        fail(&shot_job, "casting_candidates", &shot.id);
+        let again = store
+            .retry_job(&secrets, &shot_job, false)
+            .await
+            .expect("retry");
+        assert_eq!(again.job.target_kind, "casting_candidate");
+        let frame = &store.casting_rounds(&mara.id).expect("rounds")[0].candidates[0];
+        assert_eq!(frame.state, CandidateState::Ready);
+        assert_eq!(frame.job_id.as_deref(), Some(again.job.id.as_str()));
+        assert!(again.output_asset.is_some());
+
+        // Work that was one step of something larger says where to run it.
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE generation_jobs SET status = 'failed', target_kind = 'scene_plan'
+                 WHERE id = ?1",
+                params![shot_job],
+            )
+            .unwrap();
+        }
+        let err = store
+            .retry_job(&secrets, &shot_job, false)
+            .await
+            .expect_err("not retried on its own");
+        assert!(err.to_string().contains("Writer's Room"), "{err}");
     }
 
     /// Review of phase 1: voices are cast per speech model, but casting one
