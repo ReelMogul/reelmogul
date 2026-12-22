@@ -193,6 +193,18 @@ pub struct FilmScores {
     /// People on screen that no shot called for, over the whole film.
     #[serde(default)]
     pub unexpected_people: Option<u32>,
+    /// Only the people each shot called for are on screen: ten times the
+    /// share of critiqued shots with nobody extra ([`expected_cast_score`]).
+    #[serde(default)]
+    pub expected_cast: Option<f32>,
+}
+
+/// Ten times the share of critiqued shots that show nobody the shot did not
+/// call for. `None` when no shot was critiqued.
+pub fn expected_cast_score(shots_critiqued: usize, shots_with_strangers: usize) -> Option<f32> {
+    (shots_critiqued > 0).then(|| {
+        10.0 * shots_critiqued.saturating_sub(shots_with_strangers) as f32 / shots_critiqued as f32
+    })
 }
 
 /// Share of `overall` that comes from the cross-shot dimensions when all of
@@ -201,7 +213,8 @@ pub const CONTINUITY_WEIGHT: f32 = 0.2;
 
 /// The film's overall score and how it holds together.
 ///
-/// `across` is the cross-shot dimensions (same face, one voice, pacing);
+/// `across` is the cross-shot dimensions (same face, one voice, pacing,
+/// nobody extra on screen);
 /// their mean is the continuity score. It moves the shots' mean by
 /// [`CONTINUITY_WEIGHT`] scaled by how many of them were measured, so one
 /// clean dimension out of three counts for a third of the weight.
@@ -2865,14 +2878,29 @@ impl StudioStore {
                 .map(|(i, s)| (s.score, dur(i)))
                 .collect::<Vec<_>>(),
         );
-        let (overall, continuity) =
-            overall_score(shots_mean, [cross_shot_identity, voice_score, pacing_score]);
+        // A stranger standing in for a character is never compared with
+        // that character across shots (the shot does not link them), so
+        // strangers count against how the film holds together directly.
+        let expected_cast = expected_cast_score(
+            critiqued().count(),
+            critiqued().filter(|(_, v)| v.unexpected_people > 0).count(),
+        );
+        let (overall, continuity) = overall_score(
+            shots_mean,
+            [
+                cross_shot_identity,
+                voice_score,
+                pacing_score,
+                expected_cast,
+            ],
+        );
         let scores = FilmScores {
             overall,
             cross_shot_identity,
             voice: voice_score,
             pacing: pacing_score,
             continuity,
+            expected_cast,
             unexpected_people: critiqued()
                 .next()
                 .is_some()
@@ -3766,11 +3794,12 @@ pub fn render_markdown(r: &FilmReview) -> String {
     ));
     if r.scores.continuity.is_some() {
         s.push_str(&format!(
-            "**Holds together {}/10** — same face across shots {}, one voice per character {}, pacing {}, people nobody called for {}\n\n",
+            "**Holds together {}/10** — same face across shots {}, one voice per character {}, pacing {}, only the cast on screen {}, people nobody called for {}\n\n",
             fmt_opt(r.scores.continuity),
             fmt_opt(r.scores.cross_shot_identity),
             fmt_opt(r.scores.voice),
             fmt_opt(r.scores.pacing),
+            fmt_opt(r.scores.expected_cast),
             r.scores
                 .unexpected_people
                 .map_or_else(|| "–".to_string(), |n| n.to_string()),
@@ -4896,7 +4925,13 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
         assert!(review.scores.continuity.is_some());
         // The mock critic sees MARA in all five shots; two do not call for her.
         assert_eq!(review.scores.unexpected_people, Some(2));
+        // Two of five shots show somebody extra, and that counts against
+        // how the film holds together.
+        assert_eq!(review.scores.expected_cast, Some(6.0));
+        assert_eq!(expected_cast_score(11, 3), Some(10.0 * 8.0 / 11.0));
+        assert_eq!(expected_cast_score(0, 0), None);
         let md = render_markdown(&review);
+        assert!(md.contains("only the cast on screen 6.0"), "{md}");
         assert!(md.contains("## Cast across shots"), "{md}");
         assert!(md.contains("Holds together"), "{md}");
     }

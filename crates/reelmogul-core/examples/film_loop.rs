@@ -222,6 +222,7 @@ fn compare(prev: &FilmReview, cur: &FilmReview, prev_name: &str) -> String {
         ),
         ("One voice per character", p.voice, c.voice),
         ("Pacing", p.pacing, c.pacing),
+        ("Only the cast on screen", p.expected_cast, c.expected_cast),
     ] {
         let change = match (b, n) {
             (Some(b), Some(n)) => delta(n, b),
@@ -392,11 +393,12 @@ async fn main() {
     );
     let score = |v: Option<f32>| v.map_or("n/a".to_string(), |x| format!("{x:.1}"));
     println!(
-        "Holds together {}: same face across shots {}, one voice per character {}, pacing {}, people nobody called for {}",
+        "Holds together {}: same face across shots {}, one voice per character {}, pacing {}, only the cast on screen {}, people nobody called for {}",
         score(review.scores.continuity),
         score(review.scores.cross_shot_identity),
         score(review.scores.voice),
         score(review.scores.pacing),
+        score(review.scores.expected_cast),
         review
             .scores
             .unexpected_people
