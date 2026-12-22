@@ -159,9 +159,14 @@ export async function withStudio(
   fs.mkdirSync(ARTIFACTS_DIR, { recursive: true });
   let server: ChildProcess | null = startServer(dataDir, port, token);
   const consoleErrors: string[] = [];
+  let serverDown = false;
   const pageErrors: string[] = [];
   page.on("console", (msg) => {
-    if (msg.type() === "error") consoleErrors.push(msg.text());
+    if (msg.type() !== "error") return;
+    // While the harness has the server stopped for a restart, a page that is
+    // polling is refused. That is the harness's doing, not the app's.
+    if (serverDown && msg.text().includes("net::ERR_CONNECTION_REFUSED")) return;
+    consoleErrors.push(msg.text());
   });
   page.on("pageerror", (err) => pageErrors.push(err.message));
   try {
@@ -177,9 +182,13 @@ export async function withStudio(
       consoleErrors,
       pageErrors,
       restart: async () => {
+        serverDown = true;
         await stopProcess(server);
         server = startServer(dataDir, port, token);
         await waitForHealth(url, server);
+        // Console messages arrive a beat after the request that caused them.
+        await page.waitForTimeout(100);
+        serverDown = false;
       },
     });
     expect(consoleErrors, "unexpected browser console errors").toEqual([]);
