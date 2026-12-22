@@ -117,7 +117,8 @@ impl Modality {
             | ProductionTask::DirectorNotes
             | ProductionTask::ContinuityReview
             | ProductionTask::Decide
-            | ProductionTask::Breakdown => Self::Text,
+            | ProductionTask::Breakdown
+            | ProductionTask::Transcribe => Self::Text,
             ProductionTask::DesignReference | ProductionTask::StoryboardStill => Self::Image,
             ProductionTask::ShotTake => Self::Video,
             ProductionTask::Dialogue => Self::Speech,
@@ -575,6 +576,7 @@ fn provider_rank(task: ProductionTask, provider_id: &str) -> usize {
         ProductionTask::Dialogue => &["google", "venice", "ollama", "openai"],
         ProductionTask::Score => &["google", "venice"],
         ProductionTask::Sound => &["venice"],
+        ProductionTask::Transcribe => &["openai", "venice"],
     };
     order
         .iter()
@@ -1229,7 +1231,7 @@ impl StudioStore {
     // Task routing
     // ------------------------------------------------------------------
 
-    fn stored_route(
+    pub(crate) fn stored_route(
         &self,
         task: ProductionTask,
     ) -> Result<Option<(String, String, String)>, CoreError> {
@@ -1907,6 +1909,65 @@ impl StudioStore {
                 self.fail_job(&job_id, &err, ctx.api_key.as_deref(), maybe_charged)
             }
         }
+    }
+
+    /// Opens a job for work that does not go through [`Self::run_job_with`]
+    /// because what it sends is not a prompt (a transcript is made from the
+    /// film's audio). The budget check, the confirmation rule and the ledger
+    /// are the same as for any job. Returns the job id; close it with
+    /// [`Self::finish_ledgered_job`].
+    pub(crate) fn begin_ledgered_job(
+        &self,
+        req: &SubmitJobRequest,
+        task: ProductionTask,
+        spec: &ModelSpec,
+        estimated_cents: u32,
+    ) -> Result<String, CoreError> {
+        self.insert_running_job(
+            req,
+            task,
+            spec,
+            &req.prompt,
+            &StoredJobParams::default(),
+            estimated_cents,
+        )
+    }
+
+    /// Closes a job opened with [`Self::begin_ledgered_job`]: `Ok` carries
+    /// its text, what it cost in cents and whether that cost is a guess.
+    pub(crate) fn finish_ledgered_job(
+        &self,
+        job_id: &str,
+        outcome: Result<(&str, u32, bool), &CoreError>,
+        secret: Option<&str>,
+    ) -> Result<GenerationJob, CoreError> {
+        match outcome {
+            Ok((text, cents, cost_unknown)) => {
+                let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+                conn.execute(
+                    "UPDATE generation_jobs
+                     SET status = 'completed', actual_cost_cents = ?2, output_text = ?3,
+                         error_message = NULL, completed_at_ms = ?4, progress = 1.0,
+                         cost_unknown = ?5
+                     WHERE id = ?1 AND status = 'running'",
+                    params![
+                        job_id,
+                        i64::from(cents),
+                        text,
+                        unix_millis().to_string(),
+                        cost_unknown
+                    ],
+                )?;
+            }
+            Err(err) => {
+                let maybe_charged = matches!(
+                    ai::failure_kind_of(&err.to_string()),
+                    Some(ProviderFailureKind::Network | ProviderFailureKind::Upstream)
+                );
+                self.fail_job(job_id, err, secret, maybe_charged)?;
+            }
+        }
+        self.get_job(job_id)
     }
 
     fn insert_running_job(

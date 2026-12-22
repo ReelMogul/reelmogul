@@ -15,6 +15,7 @@ pub mod quality;
 pub mod request;
 pub mod routing;
 pub mod spec;
+pub mod verbs;
 
 use crate::CoreError;
 pub use request::{
@@ -31,6 +32,7 @@ pub use spec::{
     Capability, EstimateUnits, Lifecycle, ModelConstraints, ModelSpec, ModelVariant, NativeAudio,
     PROVIDER_IDS, Pricing, ServiceCategory, VoiceOption, canonical_provider_id, estimate_cents,
 };
+pub use verbs::{Verb, VerbStatus};
 
 /// Researched baseline catalog for one provider (no network).
 pub fn catalog_for(provider_id: &str) -> Vec<ModelSpec> {

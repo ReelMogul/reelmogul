@@ -43,10 +43,13 @@ pub enum ProductionTask {
     /// The script supervisor's pass over a scene: who is on screen in each
     /// shot and how each line is delivered (structured JSON).
     Breakdown,
+    /// The film's audio into words with their times, so each spoken line
+    /// can be checked against the script.
+    Transcribe,
 }
 
 impl ProductionTask {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Screenplay,
         Self::DirectorNotes,
         Self::ContinuityReview,
@@ -58,6 +61,7 @@ impl ProductionTask {
         Self::Sound,
         Self::Decide,
         Self::Breakdown,
+        Self::Transcribe,
     ];
 
     /// Tasks that must be proven working before first-run setup can finish.
@@ -76,6 +80,7 @@ impl ProductionTask {
             Self::Sound => "sound",
             Self::Decide => "decide",
             Self::Breakdown => "breakdown",
+            Self::Transcribe => "transcribe",
         }
     }
 
@@ -90,7 +95,7 @@ impl ProductionTask {
     pub const fn need(self) -> StudioNeed {
         match self {
             Self::Screenplay | Self::DirectorNotes | Self::Breakdown => StudioNeed::Writing,
-            Self::ContinuityReview | Self::Decide => StudioNeed::Judging,
+            Self::ContinuityReview | Self::Decide | Self::Transcribe => StudioNeed::Judging,
             Self::DesignReference | Self::StoryboardStill => StudioNeed::Images,
             Self::ShotTake => StudioNeed::Video,
             Self::Dialogue => StudioNeed::Voices,
@@ -131,6 +136,7 @@ impl ProductionTask {
             Self::Dialogue => &[&[C::Speech]],
             Self::Score => &[&[C::Music]],
             Self::Sound => &[&[C::Sfx]],
+            Self::Transcribe => &[&[C::Transcribe]],
         }
     }
 
@@ -144,7 +150,8 @@ impl ProductionTask {
             | Self::Score
             | Self::Sound
             | Self::Decide
-            | Self::Breakdown => &[],
+            | Self::Breakdown
+            | Self::Transcribe => &[],
             Self::DesignReference => &[C::ImageReference],
             Self::StoryboardStill => &[C::ImageReference],
             Self::ShotTake => &[

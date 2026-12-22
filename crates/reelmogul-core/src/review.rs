@@ -51,9 +51,7 @@ use crate::ai::{
     TranscriptWord,
 };
 use crate::decide::DecideRequest;
-use crate::generation::{
-    CONFIRM_PAID_THRESHOLD_CENTS, JobExtras, JobStatus, LabeledRef, Modality, SubmitJobRequest,
-};
+use crate::generation::{JobExtras, JobStatus, LabeledRef, Modality, SubmitJobRequest};
 use crate::library::{ElementKind, LibraryElement};
 use crate::media::{self, MediaKind};
 use crate::production::Shot;
@@ -2083,10 +2081,16 @@ fn path_str(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
-/// Transcription models in preference order (Whisper first). Providers with
-/// an open account alert go last: transcription is interchangeable, so a
-/// provider that's out of credits shouldn't block the review.
-fn rank_transcribers(models: &[ModelSpec], alerted: &[String]) -> Vec<ModelSpec> {
+/// Transcription models in preference order: the one routed for the task
+/// (`(provider, model)`), then by rating (models with word timings rate
+/// highest). Providers with an open account alert go last: transcription is
+/// interchangeable, so a provider that's out of credits shouldn't block the
+/// review.
+fn rank_transcribers(
+    models: &[ModelSpec],
+    alerted: &[String],
+    routed: Option<(&str, &str)>,
+) -> Vec<ModelSpec> {
     let mut usable: Vec<&ModelSpec> = models
         .iter()
         .filter(|m| m.has(Capability::Transcribe) && m.lifecycle.is_callable())
@@ -2094,7 +2098,8 @@ fn rank_transcribers(models: &[ModelSpec], alerted: &[String]) -> Vec<ModelSpec>
     usable.sort_by_key(|m| {
         (
             alerted.contains(&m.provider_id),
-            !(m.provider_id == "openai" && m.model_id == "whisper-1"),
+            routed != Some((m.provider_id.as_str(), m.model_id.as_str())),
+            std::cmp::Reverse(ai::evaluate_fit(m, ProductionTask::Transcribe).quality),
         )
     });
     usable.into_iter().cloned().collect()
@@ -2550,7 +2555,14 @@ impl StudioStore {
             match audio {
                 Err(e) => notes.push(format!("transcription unavailable: {e}")),
                 Ok(wav) => match self
-                    .transcribe_master(secrets, wav, duration_s, opts.confirm_paid)
+                    .transcribe_master(
+                        secrets,
+                        &project_id,
+                        video_id,
+                        wav,
+                        duration_s,
+                        opts.confirm_paid,
+                    )
                     .await
                 {
                     Err(e) => notes.push(format!("transcription unavailable: {e}")),
@@ -3637,15 +3649,26 @@ impl StudioStore {
         })
     }
 
+    /// Transcribes the film's audio as a job on the ledger
+    /// ([`ProductionTask::Transcribe`], `target_kind` `review_transcript`).
     async fn transcribe_master(
         &self,
         secrets: &SecretStore,
+        project_id: &str,
+        video_id: &str,
         wav: &[u8],
         duration_s: f64,
         confirm_paid: bool,
     ) -> Result<(TranscriptInfo, Vec<TranscriptWord>, u32, bool), CoreError> {
         let models = self.connected_models(secrets)?;
-        let ranked = rank_transcribers(&models, &self.alerted_providers()?);
+        let routed = self
+            .stored_route(ProductionTask::Transcribe)?
+            .map(|(provider, model, _)| (provider, model));
+        let ranked = rank_transcribers(
+            &models,
+            &self.alerted_providers()?,
+            routed.as_ref().map(|(p, m)| (p.as_str(), m.as_str())),
+        );
         if ranked.is_empty() {
             return Err(CoreError::NotFound(
                 "no connected model offers transcription".into(),
@@ -3658,7 +3681,14 @@ impl StudioStore {
                 continue;
             }
             match self
-                .transcribe_with(secrets, &spec, wav, duration_s, confirm_paid)
+                .transcribe_with(
+                    secrets,
+                    &spec,
+                    (project_id, video_id),
+                    wav,
+                    duration_s,
+                    confirm_paid,
+                )
                 .await
             {
                 Ok(done) => return Ok(done),
@@ -3684,6 +3714,7 @@ impl StudioStore {
         &self,
         secrets: &SecretStore,
         spec: &ModelSpec,
+        (project_id, video_id): (&str, &str),
         wav: &[u8],
         duration_s: f64,
         confirm_paid: bool,
@@ -3701,20 +3732,24 @@ impl StudioStore {
                 ..EstimateUnits::default()
             },
         );
-        let budget = self.get_budget_summary()?;
-        if est > budget.remaining_cents {
-            return Err(CoreError::BudgetExceeded(format!(
-                "transcription needs about {est}¢, {}¢ left",
-                budget.remaining_cents
-            )));
-        }
-        if est > CONFIRM_PAID_THRESHOLD_CENTS && !confirm_paid {
-            return Err(CoreError::BudgetExceeded(format!(
-                "transcription costs about {est}¢; pass confirm_paid"
-            )));
-        }
         let ctx = self.provider_ctx(&spec.provider_id, secrets)?;
-        let out = ai::transcribe(
+        // The job row is where the budget is checked and the spend recorded.
+        let job_id = self.begin_ledgered_job(
+            &SubmitJobRequest {
+                project_id: Some(project_id.to_string()),
+                target_kind: "review_transcript".into(),
+                target_id: Some(video_id.to_string()),
+                confirm_paid,
+                ..SubmitJobRequest::new(
+                    ProductionTask::Transcribe,
+                    format!("Transcribe the film's audio ({duration_s:.1} s)"),
+                )
+            },
+            ProductionTask::Transcribe,
+            spec,
+            est,
+        )?;
+        let sent = ai::transcribe(
             &ctx,
             spec,
             &TranscribeRequest {
@@ -3728,11 +3763,19 @@ impl StudioStore {
                 prompt: None,
             },
         )
-        .await?;
+        .await;
+        let out = match sent {
+            Ok(out) => out,
+            Err(err) => {
+                self.finish_ledgered_job(&job_id, Err(&err), ctx.api_key.as_deref())?;
+                return Err(err);
+            }
+        };
         let (cents, unknown) = match out.cost_usd {
             Some(usd) => (usd_cents(usd), false),
             None => (est, est > 0),
         };
+        self.finish_ledgered_job(&job_id, Ok((out.text.trim(), cents, unknown)), None)?;
         let info = TranscriptInfo {
             provider: spec.provider_id.clone(),
             model: out.model.clone(),
@@ -4486,6 +4529,131 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
         assert!(mentions("we see mara.", "Mara"));
         assert!(!mentions("tamara walks in", "Mara"));
         assert!(mentions("tamara and mara", "Mara"));
+    }
+
+    /// A transcript used to be paid for outside the ledger: no job row, its
+    /// spend missing from the budget, nothing to see in the Production Office.
+    #[tokio::test]
+    async fn a_transcript_is_a_job_on_the_ledger() {
+        use crate::ai::mock::{MockProvider, MockRoute};
+        use crate::generation::JobStatus;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = StudioStore::open_in_dir(dir.path().join("studio")).expect("store");
+        store.set_demo_providers(false);
+        let secrets = SecretStore::isolated_file(dir.path().join("secrets.env"));
+        let openai = MockProvider::start(vec![
+            MockRoute::json(
+                "GET",
+                "/v1/models",
+                200,
+                json!({"object": "list", "data": [
+                    {"id": "whisper-1", "object": "model", "owned_by": "openai"},
+                    {"id": "gpt-6.2-sol", "object": "model", "owned_by": "openai"}
+                ]}),
+            ),
+            MockRoute::json(
+                "POST",
+                "/v1/audio/transcriptions",
+                200,
+                json!({"task": "transcribe", "language": "english", "duration": 100.0,
+                       "text": " We're late. ",
+                       "words": [{"word": "We're", "start": 0.1, "end": 0.42},
+                                 {"word": "late.", "start": 0.5, "end": 0.9}]}),
+            ),
+        ])
+        .await;
+        store
+            .set_base_url_override("openai", &format!("{}/v1", openai.base_url))
+            .unwrap();
+        store
+            .connect_key(&secrets, "sk-proj-test-key", None)
+            .await
+            .expect("connects");
+        let proj = store.create_project("Harbor Light").expect("project");
+        let before = store.get_budget_summary().expect("budget");
+
+        let (info, words, cents, unknown) = store
+            .transcribe_master(
+                &secrets,
+                &proj.id,
+                "video_1",
+                b"RIFF-not-really",
+                100.0,
+                false,
+            )
+            .await
+            .expect("transcript");
+        assert_eq!(info.text, "We're late.");
+        assert_eq!(words.len(), 2);
+        // whisper-1 is $0.006 a minute: 100 seconds is one cent.
+        assert_eq!((cents, unknown), (1, false));
+
+        let jobs = store.list_jobs(Some(&proj.id), 10).expect("jobs");
+        assert_eq!(jobs.len(), 1, "{jobs:#?}");
+        let job = &jobs[0];
+        assert_eq!(job.task, Some(ProductionTask::Transcribe));
+        assert_eq!(job.status, JobStatus::Completed);
+        assert_eq!(
+            (job.provider_id.as_str(), job.model_id.as_str()),
+            ("openai", "whisper-1")
+        );
+        assert_eq!(job.target_kind, "review_transcript");
+        assert_eq!(job.actual_cost_cents, Some(1));
+        assert_eq!(job.output_text.as_deref(), Some("We're late."));
+        let after = store.get_budget_summary().expect("budget");
+        assert_eq!(after.total_spent_cents, before.total_spent_cents + 1);
+        assert_eq!(after.active_jobs, 0);
+
+        // With no money left it is refused before anything is sent.
+        store
+            .update_budget_limit(after.total_spent_cents)
+            .expect("limit");
+        let err = store
+            .transcribe_master(
+                &secrets,
+                &proj.id,
+                "video_1",
+                b"RIFF-not-really",
+                100.0,
+                false,
+            )
+            .await
+            .expect_err("over budget");
+        assert!(matches!(err, CoreError::BudgetExceeded(_)), "{err}");
+        assert_eq!(openai.requests_to("/v1/audio/transcriptions").len(), 1);
+        assert_eq!(store.list_jobs(Some(&proj.id), 10).expect("jobs").len(), 1);
+    }
+
+    /// The transcriber the filmmaker routed comes first, then the best
+    /// rated, and a service with an account problem goes last.
+    #[test]
+    fn transcribers_rank_by_route_then_rating() {
+        let model = |provider: &str, id: &str| ModelSpec {
+            capabilities: vec![Capability::Transcribe],
+            ..ModelSpec::new(provider, id, id)
+        };
+        let models = vec![
+            model("openai", "gpt-transcribe"),
+            model("venice", "some-transcriber"),
+            model("openai", "whisper-1"),
+        ];
+        let ids = |v: Vec<ModelSpec>| v.into_iter().map(|m| m.model_id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(rank_transcribers(&models, &[], None)),
+            ["whisper-1", "gpt-transcribe", "some-transcriber"]
+        );
+        assert_eq!(
+            ids(rank_transcribers(
+                &models,
+                &[],
+                Some(("venice", "some-transcriber"))
+            )),
+            ["some-transcriber", "whisper-1", "gpt-transcribe"]
+        );
+        assert_eq!(
+            ids(rank_transcribers(&models, &["openai".to_string()], None)),
+            ["some-transcriber", "whisper-1", "gpt-transcribe"]
+        );
     }
 
     /// Reproduces the 2026-12-22 Venice baseline: every critique came back

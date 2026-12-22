@@ -38,6 +38,7 @@ export const TASK_LABEL: Record<ProductionTask, string> = {
   sound: "Sound effects",
   decide: "Judgement calls",
   breakdown: "Scene plans",
+  transcribe: "Transcripts",
 };
 
 /** One unit of each task, for a single render or job. */
@@ -53,6 +54,7 @@ export const TASK_ONE: Record<ProductionTask, string> = {
   sound: "Sound effects",
   decide: "Judgement call",
   breakdown: "Scene plan",
+  transcribe: "Transcript",
 };
 
 /** What to do about a provider failure, in the interface's voice. */

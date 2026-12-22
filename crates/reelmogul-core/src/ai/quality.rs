@@ -31,6 +31,7 @@ enum Work {
     Speech,
     Music,
     Sfx,
+    Transcribe,
 }
 
 const fn work_of(task: ProductionTask) -> Work {
@@ -45,6 +46,7 @@ const fn work_of(task: ProductionTask) -> Work {
         ProductionTask::Dialogue => Work::Speech,
         ProductionTask::Score => Work::Music,
         ProductionTask::Sound => Work::Sfx,
+        ProductionTask::Transcribe => Work::Transcribe,
     }
 }
 
@@ -112,6 +114,11 @@ const MUSIC: &[Row] = &[
 
 const SFX: &[Row] = &[(&["elevenlabs"], 5), (&["mmaudio"], 3)];
 
+/// A transcript is only as useful as its word timings: with them each line
+/// is checked inside its own shot, without them against the whole film.
+/// ("transcribe" is listed before "scribe", which it contains.)
+const TRANSCRIBE: &[Row] = &[(&["transcribe"], 4), (&["whisper"], 5), (&["scribe"], 5)];
+
 /// Quality tier of `spec` for `task`, from 1 to 5.
 pub fn tier(spec: &ModelSpec, task: ProductionTask) -> u8 {
     if spec.provider_id == "demo" {
@@ -124,6 +131,7 @@ pub fn tier(spec: &ModelSpec, task: ProductionTask) -> u8 {
         Work::Speech => SPEECH,
         Work::Music => MUSIC,
         Work::Sfx => SFX,
+        Work::Transcribe => TRANSCRIBE,
     };
     let id = spec.model_id.to_ascii_lowercase();
     table

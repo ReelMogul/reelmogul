@@ -34,9 +34,17 @@ lifecycle so retiring models are flagged before they fail.
   catalog per provider, refreshed by live discovery.
 - **ProductionTask**: what the studio is trying to do (`screenplay`,
   `director_notes`, `continuity_review`, `design_reference`, `storyboard_still`,
-  `shot_take`, `dialogue`, `score`, `sound`, `decide`, `breakdown`). Each task declares
-  *required* capabilities (all-of groups of any-of) and *preferred*
-  capabilities.
+  `shot_take`, `dialogue`, `score`, `sound`, `decide`, `breakdown`,
+  `transcribe`). Each task declares *required* capabilities (all-of groups of
+  any-of) and *preferred* capabilities.
+- **Verb**: what a task asks a service to do, as a contract of what goes in
+  and what comes out (`ai/verbs.rs`, [verbs.md](verbs.md)). Tasks map to
+  verbs, verbs to models.
+- **Transcribe**: the film's audio into words with their times, for the
+  review's dialogue check. Its input is audio, not a prompt, so it does not
+  go through `run_job_with`; it opens and closes a job row itself
+  (`begin_ledgered_job`, `finish_ledgered_job`), which is where its cost is
+  checked against the budget and recorded.
 - **Decide**: a judgement call with a closed set of answers (yes/no, A-D,
   shot numbers) and a one-sentence reason, optionally over images
   (`StudioStore::decide`). Decisions never define the film's look, so they may

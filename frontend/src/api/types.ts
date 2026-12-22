@@ -747,7 +747,12 @@ export type ProductionTask =
  *  The script supervisor's pass over a scene: who is on screen in each
  *  shot and how each line is delivered (structured JSON).
  */
-"breakdown";
+"breakdown" | 
+/**
+ *  The film's audio into words with their times, so each spoken line
+ *  can be checked against the script.
+ */
+"transcribe";
 
 /**  Summary of a persisted ReelMogul project. */
 export type Project = {
