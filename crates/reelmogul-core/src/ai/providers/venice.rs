@@ -24,6 +24,9 @@
 //!   capability to the upstream id. Sound comes from the listing's
 //!   `audio`/`audio_configurable` constraints. Lip sync is never claimed
 //!   because the listing does not state it. Jobs are queued and polled.
+//!   A take with cast references uses the reference shape when the family
+//!   has one, the storyboard still leading the references as the layout:
+//!   image-to-video carries no cast references, so faces drift.
 //! - **Speech**: `/audio/speech` returns audio directly. All lines of a
 //!   request are joined into one input spoken with the first line's voice
 //!   (Venice TTS has no multi-speaker mode).
@@ -1107,14 +1110,24 @@ struct VideoPlan {
     body: Value,
 }
 
+/// Picks the input shape for a take.
+///
+/// A shot with cast in it goes reference-to-video when the family has that
+/// shape, even with a storyboard still: image-to-video carries no cast
+/// references, so faces drift from the still's small figures. The still then
+/// leads the references as the layout (see [`video_references`]).
 fn plan_video(spec: &ModelSpec, req: &VideoRequest) -> Result<VideoPlan, CoreError> {
+    let can_reference = spec.has(Capability::VideoReference);
+    let has_cast = req.references.iter().any(|r| r.role == RefRole::Character);
     let shape = if req.start_frame.is_some() {
         if req.end_frame.is_some() && spec.has(Capability::VideoFirstLast) {
             Capability::VideoFirstLast
+        } else if has_cast && can_reference && req.end_frame.is_none() {
+            Capability::VideoReference
         } else {
             Capability::VideoImage
         }
-    } else if !req.references.is_empty() && spec.has(Capability::VideoReference) {
+    } else if !req.references.is_empty() && can_reference {
         Capability::VideoReference
     } else {
         Capability::VideoText
@@ -1147,6 +1160,37 @@ fn plan_video(spec: &ModelSpec, req: &VideoRequest) -> Result<VideoPlan, CoreErr
     Ok(VideoPlan { shape, model, body })
 }
 
+/// Images for a reference-to-video take, in the order sent, and the prompt
+/// text that says what each is. The storyboard still (when there is one and
+/// room for it beside a reference) leads as the layout. When the model takes
+/// fewer images than the shot has, faces are kept before anything else.
+fn video_references(spec: &ModelSpec, req: &VideoRequest) -> (Vec<ImageInput>, String) {
+    let max = spec.constraints.max_reference_images.max(1) as usize;
+    let layout = req.start_frame.as_ref().filter(|_| max >= 2);
+    let room = max - usize::from(layout.is_some());
+    let (cast, rest): (Vec<&ImageInput>, Vec<&ImageInput>) = req
+        .references
+        .iter()
+        .partition(|r| r.role == RefRole::Character);
+    let subjects: Vec<ImageInput> = cast.into_iter().chain(rest).take(room).cloned().collect();
+    let mut images = Vec::with_capacity(subjects.len() + 1);
+    let mut legend = String::new();
+    if let Some(still) = layout {
+        images.push(still.clone());
+        legend.push_str(
+            "Image 1 is the storyboard frame for this shot: match its composition, \
+             framing and setting.",
+        );
+    }
+    let subject_legend = reference_legend(&subjects, images.len() + 1);
+    if !legend.is_empty() && !subject_legend.is_empty() {
+        legend.push(' ');
+    }
+    legend.push_str(&subject_legend);
+    images.extend(subjects);
+    (images, legend)
+}
+
 pub async fn video(
     ctx: &ProviderCtx,
     spec: &ModelSpec,
@@ -1157,13 +1201,11 @@ pub async fn video(
         model,
         mut body,
     } = plan_video(spec, req)?;
-    let refs: &[ImageInput] = if shape == Capability::VideoReference {
-        let max = spec.constraints.max_reference_images.max(1) as usize;
-        &req.references[..req.references.len().min(max)]
+    let (refs, legend) = if shape == Capability::VideoReference {
+        video_references(spec, req)
     } else {
-        &[]
+        (Vec::new(), String::new())
     };
-    let legend = reference_legend(refs, 1);
     let sound = if spec.native_audio == NativeAudio::None {
         String::new()
     } else {
@@ -1177,7 +1219,9 @@ pub async fn video(
     {
         body["negative_prompt"] = json!(neg);
     }
-    if let Some(start) = &req.start_frame {
+    if shape != Capability::VideoReference
+        && let Some(start) = &req.start_frame
+    {
         body["image_url"] = json!(start.data_url());
     }
     if shape == Capability::VideoFirstLast
@@ -2157,7 +2201,8 @@ mod tests {
         let req = VideoRequest {
             prompt: "Mara turns to the sea.".into(),
             start_frame: Some(img(RefRole::Style, "")),
-            references: vec![img(RefRole::Character, "Mara")],
+            // No cast in the shot: the still alone drives the take.
+            references: vec![img(RefRole::Location, "Harbor office")],
             duration_s: 4.5,
             aspect_ratio: "16:9".into(),
             audio: AudioIntent::Dialogue {
@@ -2217,6 +2262,81 @@ mod tests {
         assert_eq!(retrieve["delete_media_on_completion"], false);
         assert!(retrieve.get("model").is_none());
         assert_bearer_only(&mock);
+    }
+
+    /// Film-loop regression (iter-001, shots 7 and 8): a shot with a
+    /// storyboard still was sent image-to-video, which carries no cast
+    /// references, so the lead came out as a different woman. A shot with
+    /// cast in it goes reference-to-video, the still leading as the layout.
+    #[tokio::test]
+    async fn video_with_cast_keeps_faces_by_sending_references() {
+        let mock = MockProvider::start(vec![
+            MockRoute::json("POST", "/api/v1/video/quote", 200, json!({"quote": 2.5})),
+            MockRoute::json(
+                "POST",
+                "/api/v1/video/queue",
+                200,
+                json!({"model": "seedance-2-0-reference-to-video-basic", "queue_id": "q3"}),
+            ),
+        ])
+        .await;
+        let c = ctx(&mock.base_url);
+        let sd = spec("seedance-2-0");
+        let still = ImageInput {
+            mime_type: "image/png".into(),
+            bytes: Arc::new(vec![9, 9, 9]),
+            role: RefRole::Style,
+            label: String::new(),
+        };
+        let req = VideoRequest {
+            prompt: "Mara turns to the sea.".into(),
+            start_frame: Some(still),
+            references: vec![
+                img(RefRole::Location, "Harbor office"),
+                img(RefRole::Character, "Mara"),
+                img(RefRole::Character, "Jonas"),
+                img(RefRole::Character, "Ilya"),
+                img(RefRole::Character, "Tomas"),
+            ],
+            duration_s: 5.0,
+            aspect_ratio: "16:9".into(),
+            ..VideoRequest::default()
+        };
+        // The quote prices the same model the take will use.
+        assert_eq!(quote(&c, &sd, &req).await.unwrap(), Some(2.5));
+        assert_eq!(
+            mock.requests_to("/api/v1/video/quote")[0].json()["model"],
+            "seedance-2-0-reference-to-video-basic"
+        );
+
+        video(&c, &sd, &req).await.unwrap();
+        let sent = mock.requests_to("/api/v1/video/queue")[0].json();
+        assert_eq!(sent["model"], "seedance-2-0-reference-to-video-basic");
+        assert!(sent.get("image_url").is_none(), "not image-to-video");
+        assert_eq!(sent["aspect_ratio"], "16:9");
+        let urls = sent["reference_image_urls"].as_array().unwrap();
+        // The model takes four images: the still, then faces before places.
+        assert_eq!(urls.len(), 4);
+        assert_eq!(urls[0], "data:image/png;base64,CQkJ");
+        let prompt = sent["prompt"].as_str().unwrap();
+        assert!(
+            prompt.contains("Image 1 is the storyboard frame"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("Image 2 is the character Mara."),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("Image 4 is the character Ilya."),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("Harbor office"), "{prompt}");
+        assert!(!prompt.contains("Tomas"), "{prompt}");
+
+        // A model with no reference-to-video shape still animates the still.
+        let plan = plan_video(&spec("veo3.1-fast"), &req).unwrap();
+        assert_eq!(plan.shape, Capability::VideoImage);
     }
 
     #[tokio::test]
