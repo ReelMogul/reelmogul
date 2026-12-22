@@ -612,7 +612,21 @@ impl StudioStore {
                 };
                 extras.audio_role =
                     Some(if plan.joint { "dialogue" } else { "ambient" }.to_string());
-                let secs = ((shot.duration_ms as f32) / 1000.0).clamp(1.0, 15.0);
+                // Once the line has been voiced, shoot long enough to cover
+                // it as spoken (the cut runs the line plus its handles), not
+                // the word-count guess.
+                let voiced_ms = if plan.joint {
+                    None
+                } else {
+                    self.list_shot_takes(&shot.id)?
+                        .iter()
+                        .find(|t| t.modality == "speech" && t.is_selected)
+                        .map(|t| t.duration_ms)
+                };
+                let want_ms =
+                    crate::assembly::effective_shot_timing(shot.duration_ms, None, voiced_ms)
+                        .duration_ms;
+                let secs = ((want_ms as f32) / 1000.0).clamp(1.0, 15.0);
                 (
                     ProductionTask::ShotTake,
                     ctx.visual_prompt.clone(),

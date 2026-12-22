@@ -480,29 +480,23 @@ pub fn master_shot_windows(
     (out, fade_ms, cursor.max(200))
 }
 
-/// The duration the assembler gives a shot and what it shows, replicating
-/// `assemble_video_master` (selected video take with trims, else the
-/// storyboard still, else a slate).
-pub fn planned_shot_input(shot: &Shot, selected_video: Option<&Take>) -> (u32, ShotSource) {
-    if let Some(vt) = selected_video {
-        let safe_trim_in = vt.trim_in_ms.min(vt.duration_ms.saturating_sub(200));
-        let eff = match vt.trim_out_ms {
-            Some(out) => out.saturating_sub(safe_trim_in).max(200),
-            None => {
-                let base = if safe_trim_in > 0 {
-                    vt.duration_ms.saturating_sub(safe_trim_in)
-                } else {
-                    shot.duration_ms
-                };
-                base.clamp(200, 60_000)
-            }
-        };
-        (eff, ShotSource::VideoTake)
+/// The duration the assembler gives a shot and what it shows: the selected
+/// video take, else the storyboard still, else a slate. The length comes
+/// from the assembler's own rule ([`crate::assembly::shot_timing`]).
+pub fn planned_shot_input(
+    shot: &Shot,
+    selected_video: Option<&Take>,
+    selected_speech: Option<&Take>,
+) -> (u32, ShotSource) {
+    let source = if selected_video.is_some() {
+        ShotSource::VideoTake
     } else if shot.still_blob_sha256.is_some() {
-        (shot.duration_ms.max(200), ShotSource::Still)
+        ShotSource::Still
     } else {
-        (shot.duration_ms.max(200), ShotSource::Slate)
-    }
+        ShotSource::Slate
+    };
+    let timing = crate::assembly::shot_timing(shot, selected_video, selected_speech);
+    (timing.duration_ms, source)
 }
 
 /// `n` evenly spaced sample times inside the clean window, at least
@@ -1542,7 +1536,12 @@ impl StudioStore {
             .shots
             .iter()
             .zip(&selected_video)
-            .map(|(s, t)| planned_shot_input(s, *t))
+            .map(|(s, t)| {
+                let speech = takes
+                    .iter()
+                    .find(|t| t.shot_id == s.id && t.modality == "speech" && t.is_selected);
+                planned_shot_input(s, *t, speech)
+            })
             .collect();
         let durations: Vec<u32> = planned.iter().map(|p| p.0).collect();
         let (windows, fade_ms, expected_ms) =
@@ -2924,28 +2923,41 @@ mod tests {
     #[test]
     fn planned_durations_follow_assembler_rules() {
         let s = shot(3000, false);
-        assert_eq!(planned_shot_input(&s, None), (3000, ShotSource::Slate));
         assert_eq!(
-            planned_shot_input(&shot(3000, true), None),
+            planned_shot_input(&s, None, None),
+            (3000, ShotSource::Slate)
+        );
+        assert_eq!(
+            planned_shot_input(&shot(3000, true), None, None),
             (3000, ShotSource::Still)
         );
         // Untrimmed take: the shot's planned duration.
         assert_eq!(
-            planned_shot_input(&s, Some(&take(5000, 0, None))),
+            planned_shot_input(&s, Some(&take(5000, 0, None)), None),
             (3000, ShotSource::VideoTake)
         );
         // Trim-in only: rest of the take.
         assert_eq!(
-            planned_shot_input(&s, Some(&take(5000, 1000, None))).0,
+            planned_shot_input(&s, Some(&take(5000, 1000, None)), None).0,
             4000
         );
         // Trim-out: the trimmed range.
         assert_eq!(
-            planned_shot_input(&s, Some(&take(5000, 500, Some(2500)))).0,
+            planned_shot_input(&s, Some(&take(5000, 500, Some(2500))), None).0,
             2000
         );
         // Trim-in clamped to leave 200 ms.
-        assert_eq!(planned_shot_input(&s, Some(&take(1000, 5000, None))).0, 200);
+        assert_eq!(
+            planned_shot_input(&s, Some(&take(1000, 5000, None)), None).0,
+            200
+        );
+        // A separately voiced line sets the length (the assembler's rule).
+        let mut line = take(4000, 0, None);
+        line.modality = "speech".into();
+        assert_eq!(
+            planned_shot_input(&s, Some(&take(8000, 0, None)), Some(&line)).0,
+            crate::assembly::LINE_LEAD_MS + 4000 + crate::assembly::LINE_TAIL_MS
+        );
     }
 
     // Captured from `ffmpeg 9.1` running the analysis graph on a clip with

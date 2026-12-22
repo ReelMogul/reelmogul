@@ -73,6 +73,13 @@ video model that speaks in-picture picks its own voice on every take, so a
 character would sound different shot to shot. Joint is used only when the shot
 is set to it, and needs a routed video model with `video_native_audio` +
 `video_lip_sync`.
+A shot's length in the cut comes from one rule, `assembly::effective_shot_timing`,
+which the review also uses. A separately voiced line sets it: the line as
+spoken plus a short handle either side, never past the end of the take. The
+line always fits inside its shot (handles give way first, then the last frame
+holds), so it is never cut short and never runs over the next line. A video
+take shot after its line was voiced asks for that length.
+
 Takes record `has_audio` and `audio_role` (`none | ambient | dialogue`), and the
 master assembler mixes embedded take audio on the dialogue bus (joint) or
 ambience bus (split) instead of discarding it.
