@@ -623,6 +623,40 @@ pub fn account_problem_words(kind: ProviderFailureKind) -> &'static str {
     }
 }
 
+/// What to shoot again when a take was refused for what it showed.
+///
+/// A video model's moderation refuses some reference pictures (a lifelike
+/// face it takes for a real person's) that it accepts inside an opening
+/// frame. The refusal can come when the request is queued or, as on Venice,
+/// on the first poll after it was accepted. The storyboard still already
+/// has the cast in it, so the take is shot from the still alone, once, and
+/// its job says so. `None` when there is nothing to drop or no still.
+fn from_the_still_alone(failed: &GenerationJob, extras: &JobExtras) -> Option<JobExtras> {
+    let refused = failed.status == JobStatus::Failed
+        && failed.failure_kind == Some(ProviderFailureKind::Safety);
+    let had_faces = extras
+        .references
+        .iter()
+        .any(|r| r.role == RefRole::Character);
+    if !(refused
+        && failed.modality == Modality::Video
+        && extras.start_frame_asset_id.is_some()
+        && had_faces)
+    {
+        return None;
+    }
+    let said = "The video model refused the cast's reference pictures, so this take was shot \
+                from the storyboard frame alone. Check the faces.";
+    Some(JobExtras {
+        references: Vec::new(),
+        note: Some(match extras.note.as_deref().filter(|n| !n.is_empty()) {
+            Some(n) => format!("{n} {said}"),
+            None => said.to_string(),
+        }),
+        ..extras.clone()
+    })
+}
+
 fn fallback_note(from: &str, kind: ProviderFailureKind, to: &ModelSpec) -> String {
     format!(
         "Ran on {} ({}) because {} {}.",
@@ -1715,7 +1749,15 @@ impl StudioStore {
             .as_deref()
             .is_some_and(|p| !p.trim().is_empty());
         if task.look_defining() || pinned || req.target_kind == "onboarding_probe" {
-            return self.run_job_once(secrets, req, extras, &[], None).await;
+            let result = self
+                .run_job_once(secrets, req.clone(), extras.clone(), &[], None)
+                .await?;
+            let Some(plain) = from_the_still_alone(&result.job, &extras) else {
+                return Ok(result);
+            };
+            let mut req = req;
+            req.reference_asset_ids.clear();
+            return self.run_job_once(secrets, req, plain, &[], None).await;
         }
         // Skip providers already known to be unusable, when another can do it.
         let mut exclude = self.alerted_providers()?;
@@ -2210,20 +2252,11 @@ impl StudioStore {
         })
     }
 
-    /// Records the remote work behind a job. An adapter that had to do
-    /// something other than what was asked (`state.note`) has that added to
-    /// the job's note, where the filmmaker reads it.
     fn store_remote(&self, job_id: &str, remote: &RemoteJob) -> Result<(), CoreError> {
-        let said = remote.state["note"].as_str().filter(|n| !n.is_empty());
         let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
         conn.execute(
-            "UPDATE generation_jobs
-             SET remote_json = ?2,
-                 note = CASE WHEN ?3 IS NULL THEN note
-                             WHEN note IS NULL OR note = '' THEN ?3
-                             ELSE note || ' ' || ?3 END
-             WHERE id = ?1",
-            params![job_id, serde_json::to_string(remote)?, said],
+            "UPDATE generation_jobs SET remote_json = ?2 WHERE id = ?1",
+            params![job_id, serde_json::to_string(remote)?],
         )?;
         Ok(())
     }
@@ -3449,6 +3482,149 @@ pub(crate) mod tests {
             .expect("an image");
         assert_eq!(sent.mime_type, "image/png");
         assert_eq!(sent.bytes.as_slice(), std::fs::read(&fine).expect("read"));
+    }
+
+    /// Live baseline 2026-12-22, shots 7 to 11: with an old man's face among
+    /// the references, the video model's moderation refused every take. The
+    /// queue accepted each request and the refusal came back on the first
+    /// poll (HTTP 422, "blocked by content moderation"), so each shot was
+    /// left a held still. Such a take is shot once more from the storyboard
+    /// still alone, which already has the cast in it, and its job says so.
+    #[tokio::test]
+    async fn a_take_refused_with_its_references_is_shot_from_the_still_alone() {
+        let dir = TempDir::new().expect("tmp");
+        let store = open_store(&dir.path().join("studio"));
+        let secrets = SecretStore::isolated_file(dir.path().join("secrets.env"));
+        let mp4 = media_bytes(dir.path(), "t.mp4", |p| {
+            media::generate_demo_video(p, "#10b981", 2.0, 440)
+        });
+        let listing = |models: Value| {
+            MockRoute::json("GET", "/api/v1/models", 200, json!({ "data": models })).times(1)
+        };
+        let shape = |id: &str, kind: &str| {
+            json!({"id": id, "type": "video", "model_spec": {"name": "Seedance 2.0",
+                "constraints": {"model_type": kind, "aspect_ratios": ["16:9"],
+                    "resolutions": ["720p"], "durations": ["4s", "5s"],
+                    "audio": true, "audio_configurable": true}, "traits": []}})
+        };
+        let refusal = json!({"error": "Your input was blocked by content moderation."});
+        let venice = |refusals: usize| {
+            let mp4 = mp4.clone();
+            let refusal = refusal.clone();
+            async move {
+                MockProvider::start(vec![
+                    MockRoute::json(
+                        "GET",
+                        "/api/v1/api_keys/rate_limits",
+                        200,
+                        json!({"data": {"accessPermitted": true}}),
+                    ),
+                    listing(json!([{"id": "qwen-3-8-27b", "type": "text",
+                        "model_spec": {"name": "Qwen 3.8",
+                            "capabilities": {"supportsResponseSchema": true}}}])),
+                    listing(json!([])),
+                    listing(json!([])),
+                    listing(json!([
+                        shape("seedance-2-0-text-to-video-basic", "text-to-video"),
+                        shape("seedance-2-0-image-to-video-basic", "image-to-video"),
+                        shape("seedance-2-0-reference-to-video-basic", "image-to-video"),
+                    ])),
+                    listing(json!([])),
+                    listing(json!([])),
+                    listing(json!([])),
+                    MockRoute::json("POST", "/api/v1/video/quote", 200, json!({"quote": 0.4})),
+                    MockRoute::json("POST", "/api/v1/video/queue", 200, json!({"queue_id": "q"})),
+                    MockRoute::json("POST", "/api/v1/video/retrieve", 422, refusal).times(refusals),
+                    MockRoute::bytes("POST", "/api/v1/video/retrieve", "video/mp4", mp4),
+                ])
+                .await
+            }
+        };
+        let mock = venice(1).await;
+        store
+            .set_base_url_override("venice", &format!("{}/api/v1", mock.base_url))
+            .unwrap();
+        store
+            .connect_key(&secrets, "venice-test-key", Some("venice"))
+            .await
+            .expect("venice connects");
+        let picture = |name: &str, color: &str| {
+            let p = dir.path().join(name);
+            media::generate_demo_image(&p, color, 640, 360).expect("demo image");
+            store
+                .import_media_file(&p, None, "test", "{}")
+                .expect("import")
+        };
+        let still = picture("still.png", "#334455");
+        let face = picture("jonas.png", "#aa8866");
+        let take = || {
+            let mut req = SubmitJobRequest::new(
+                ProductionTask::ShotTake,
+                "Jonas stares at the letters.".to_string(),
+            );
+            req.confirm_paid = true;
+            req.duration_secs = Some(5.0);
+            let extras = JobExtras {
+                start_frame_asset_id: Some(still.id.clone()),
+                references: vec![LabeledRef {
+                    asset_id: face.id.clone(),
+                    role: RefRole::Character,
+                    label: "Jonas".into(),
+                }],
+                ..JobExtras::default()
+            };
+            (req, extras)
+        };
+
+        let (req, extras) = take();
+        let done = store.run_job_with(&secrets, req, extras).await.unwrap();
+        assert_eq!(done.job.status, JobStatus::Completed, "{:?}", done.job);
+        let note = done
+            .job
+            .note
+            .as_deref()
+            .expect("the job says what happened");
+        assert!(
+            note.contains("refused the cast's reference pictures"),
+            "{note}"
+        );
+        assert!(done.output_asset.is_some());
+        let sent = mock.requests_to("/api/v1/video/queue");
+        assert_eq!(sent.len(), 2);
+        let (first, second) = (sent[0].json(), sent[1].json());
+        assert_eq!(first["model"], "seedance-2-0-reference-to-video-basic");
+        assert_eq!(first["reference_image_urls"].as_array().unwrap().len(), 2);
+        assert_eq!(second["model"], "seedance-2-0-image-to-video-basic");
+        assert!(second["image_url"].as_str().is_some());
+        assert!(second.get("reference_image_urls").is_none());
+        assert!(
+            !second["prompt"].as_str().unwrap().contains("Image 1"),
+            "no legend without references"
+        );
+
+        // A still refused too is not asked a third time: the refusal stands.
+        let mock = venice(5).await;
+        store
+            .set_base_url_override("venice", &format!("{}/api/v1", mock.base_url))
+            .unwrap();
+        let (mut req, extras) = take();
+        req.prompt = "Jonas looks up from the letters.".into();
+        let refused = store.run_job_with(&secrets, req, extras).await.unwrap();
+        assert_eq!(refused.job.status, JobStatus::Failed);
+        assert_eq!(refused.job.failure_kind, Some(ProviderFailureKind::Safety));
+        assert_eq!(mock.requests_to("/api/v1/video/queue").len(), 2);
+
+        // A take with no cast references has nothing to drop: one request.
+        let mock = venice(5).await;
+        store
+            .set_base_url_override("venice", &format!("{}/api/v1", mock.base_url))
+            .unwrap();
+        let (mut req, mut extras) = take();
+        req.prompt = "The beam sweeps the empty desk.".into();
+        extras.references.clear();
+        let refused = store.run_job_with(&secrets, req, extras).await.unwrap();
+        assert_eq!(refused.job.status, JobStatus::Failed);
+        assert_eq!(mock.requests_to("/api/v1/video/queue").len(), 1);
     }
 
     #[test]

@@ -117,10 +117,13 @@ three of those in one request overran a service's request limit. The stored
 picture is never changed.
 
 A video model's moderation sometimes refuses reference pictures (a lifelike
-face it takes for a real person's) that it accepts as an opening frame. On
-Venice, a reference-to-video request refused for its content is sent once
-more as image-to-video from the storyboard still, which already has the cast
-in it, and the job's note says so (`venice::video`).
+face it takes for a real person's) that it accepts inside an opening frame.
+A take refused for what it showed, when it had both a storyboard still and
+cast references, is shot once more from the still alone, which already has
+the cast in it. The second job's note says the references were refused and
+to check the faces; the first stays on the ledger as failed
+(`generation::from_the_still_alone`). A still that is refused too is not
+asked a third time.
 
 ## Casting
 
