@@ -1117,7 +1117,17 @@ struct VideoPlan {
 /// references, so faces drift from the still's small figures. The still then
 /// leads the references as the layout (see [`video_references`]).
 fn plan_video(spec: &ModelSpec, req: &VideoRequest) -> Result<VideoPlan, CoreError> {
-    let can_reference = spec.has(Capability::VideoReference);
+    plan_video_as(spec, req, true)
+}
+
+/// [`plan_video`], with reference-to-video ruled out when `references` is
+/// false (see [`video`] for when it is).
+fn plan_video_as(
+    spec: &ModelSpec,
+    req: &VideoRequest,
+    references: bool,
+) -> Result<VideoPlan, CoreError> {
+    let can_reference = references && spec.has(Capability::VideoReference);
     let has_cast = req.references.iter().any(|r| r.role == RefRole::Character);
     let shape = if req.start_frame.is_some() {
         if req.end_frame.is_some() && spec.has(Capability::VideoFirstLast) {
@@ -1196,11 +1206,50 @@ pub async fn video(
     spec: &ModelSpec,
     req: &VideoRequest,
 ) -> Result<Submission, CoreError> {
+    let plan = plan_video(spec, req)?;
+    let with_references = plan.shape == Capability::VideoReference;
+    match queue_video(ctx, spec, req, plan).await {
+        // A video model's moderation refuses some reference pictures (a
+        // lifelike face it takes for a real person's) that it accepts as
+        // the opening frame. The storyboard still already has the cast in
+        // it, so the take is shot from the still alone, once, and says so.
+        Err(err)
+            if with_references
+                && req.start_frame.is_some()
+                && failure_kind_of(&err.to_string()) == Some(ProviderFailureKind::Safety) =>
+        {
+            let plain = plan_video_as(spec, req, false)?;
+            if plain.shape != Capability::VideoImage {
+                return Err(err);
+            }
+            match queue_video(ctx, spec, req, plain).await? {
+                Submission::Pending(mut job) => {
+                    job.state["note"] = json!(format!(
+                        "{} refused the cast's reference pictures, so this take was shot \
+                         from the storyboard frame alone. Check the faces.",
+                        spec.display_name
+                    ));
+                    Ok(Submission::Pending(job))
+                }
+                done => Ok(done),
+            }
+        }
+        other => other,
+    }
+}
+
+/// Queues one take in the shape `plan` chose.
+async fn queue_video(
+    ctx: &ProviderCtx,
+    spec: &ModelSpec,
+    req: &VideoRequest,
+    plan: VideoPlan,
+) -> Result<Submission, CoreError> {
     let VideoPlan {
         shape,
         model,
         mut body,
-    } = plan_video(spec, req)?;
+    } = plan;
     let (refs, legend) = if shape == Capability::VideoReference {
         video_references(spec, req)
     } else {
@@ -2262,6 +2311,106 @@ mod tests {
         assert_eq!(retrieve["delete_media_on_completion"], false);
         assert!(retrieve.get("model").is_none());
         assert_bearer_only(&mock);
+    }
+
+    /// Live baseline 2026-12-22, shots 7 to 11: once an old man's face was
+    /// among the references, the video model's moderation refused every
+    /// reference-to-video request (HTTP 422, "blocked by content
+    /// moderation") and each shot was left a still. A request refused for
+    /// what it carries is shot again from the storyboard still alone, which
+    /// already has the cast's faces in it, and the job says so.
+    #[tokio::test]
+    async fn video_refused_for_its_references_is_shot_from_the_still_alone() {
+        let refusal = || {
+            MockRoute::json(
+                "POST",
+                "/api/v1/video/queue",
+                422,
+                json!({"error": "Your input was blocked by content moderation."}),
+            )
+        };
+        let mock = MockProvider::start(vec![
+            refusal().times(1),
+            MockRoute::json(
+                "POST",
+                "/api/v1/video/queue",
+                200,
+                json!({"model": "seedance-2-0-image-to-video-basic", "queue_id": "q9"}),
+            ),
+        ])
+        .await;
+        let c = ctx(&mock.base_url);
+        let sd = spec("seedance-2-0");
+        let still = ImageInput {
+            mime_type: "image/png".into(),
+            bytes: Arc::new(vec![9, 9, 9]),
+            role: RefRole::Style,
+            label: String::new(),
+        };
+        let req = VideoRequest {
+            prompt: "Jonas stares at the letters.".into(),
+            start_frame: Some(still),
+            references: vec![
+                img(RefRole::Character, "Mara"),
+                img(RefRole::Character, "Jonas"),
+            ],
+            duration_s: 5.0,
+            aspect_ratio: "16:9".into(),
+            ..VideoRequest::default()
+        };
+        let Submission::Pending(job) = video(&c, &sd, &req).await.expect("shot from the still")
+        else {
+            panic!("a queued take");
+        };
+        assert_eq!(job.remote_id, "q9");
+        let note = job.state["note"]
+            .as_str()
+            .expect("the job says what happened");
+        assert!(
+            note.contains("refused the cast's reference pictures"),
+            "{note}"
+        );
+
+        let sent = mock.requests_to("/api/v1/video/queue");
+        assert_eq!(sent.len(), 2);
+        let (first, second) = (sent[0].json(), sent[1].json());
+        assert_eq!(first["model"], "seedance-2-0-reference-to-video-basic");
+        assert_eq!(first["reference_image_urls"].as_array().unwrap().len(), 3);
+        assert_eq!(second["model"], "seedance-2-0-image-to-video-basic");
+        assert_eq!(second["image_url"], "data:image/png;base64,CQkJ");
+        assert!(second.get("reference_image_urls").is_none());
+        let prompt = second["prompt"].as_str().unwrap();
+        assert!(
+            prompt.starts_with("Jonas stares at the letters."),
+            "{prompt}"
+        );
+        assert!(
+            !prompt.contains("Image 1"),
+            "no legend without references: {prompt}"
+        );
+
+        // With no still there is nothing to fall back to: the refusal stands.
+        let mock = MockProvider::start(vec![refusal()]).await;
+        let c = ctx(&mock.base_url);
+        let err = video(
+            &c,
+            &sd,
+            &VideoRequest {
+                start_frame: None,
+                ..req.clone()
+            },
+        )
+        .await
+        .expect_err("refused");
+        assert!(err.to_string().contains("content moderation"), "{err}");
+        assert_eq!(mock.requests_to("/api/v1/video/queue").len(), 1);
+
+        // A refusal of the still itself is not asked a third time.
+        let mock = MockProvider::start(vec![refusal()]).await;
+        let c = ctx(&mock.base_url);
+        let err = video(&c, &sd, &req).await.expect_err("refused twice");
+        assert!(err.to_string().contains("content moderation"), "{err}");
+        assert_eq!(mock.requests_to("/api/v1/video/queue").len(), 2);
     }
 
     /// Film-loop regression (iter-001, shots 7 and 8): a shot with a

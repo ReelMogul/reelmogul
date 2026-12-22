@@ -116,6 +116,12 @@ pixels on its long edge. Image models return 2.7K PNGs of nine megabytes;
 three of those in one request overran a service's request limit. The stored
 picture is never changed.
 
+A video model's moderation sometimes refuses reference pictures (a lifelike
+face it takes for a real person's) that it accepts as an opening frame. On
+Venice, a reference-to-video request refused for its content is sent once
+more as image-to-video from the storyboard still, which already has the cast
+in it, and the job's note says so (`venice::video`).
+
 ## Casting
 
 A character is a Library element; its face is the element's reference images.

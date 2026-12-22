@@ -2210,11 +2210,20 @@ impl StudioStore {
         })
     }
 
+    /// Records the remote work behind a job. An adapter that had to do
+    /// something other than what was asked (`state.note`) has that added to
+    /// the job's note, where the filmmaker reads it.
     fn store_remote(&self, job_id: &str, remote: &RemoteJob) -> Result<(), CoreError> {
+        let said = remote.state["note"].as_str().filter(|n| !n.is_empty());
         let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
         conn.execute(
-            "UPDATE generation_jobs SET remote_json = ?2 WHERE id = ?1",
-            params![job_id, serde_json::to_string(remote)?],
+            "UPDATE generation_jobs
+             SET remote_json = ?2,
+                 note = CASE WHEN ?3 IS NULL THEN note
+                             WHEN note IS NULL OR note = '' THEN ?3
+                             ELSE note || ' ' || ?3 END
+             WHERE id = ?1",
+            params![job_id, serde_json::to_string(remote)?, said],
         )?;
         Ok(())
     }
