@@ -5,6 +5,19 @@ import { invoke } from "@tauri-apps/api/core";
 import { setMediaBaseUrl } from "../lib/mediaUrl";
 import type {
   ApplyDirectorProposalResult,
+  AutoCastResult,
+  CandidateState,
+  CastMember,
+  CastWarning,
+  CastingCandidate,
+  CastingRound,
+  CharacterCasting,
+  CharacterSheet,
+  CharacterTraits,
+  ViewRole,
+  VoiceAudition,
+  VoiceChoice,
+  VoicePick,
   AssembleMasterResult,
   AssemblyConfig,
   AssemblyTrackResult,
@@ -276,6 +289,53 @@ export const api = {
     }),
   getVoiceCasting: (voiceElementId: string) =>
     callApi<VoiceCasting>("get_voice_casting", { voiceElementId }),
+
+  // Character Studio
+  getCastList: (projectId: string) =>
+    callApi<CastMember[]>("get_cast_list", { projectId }),
+  getCastWarnings: (videoId: string) =>
+    callApi<CastWarning[]>("get_cast_warnings", { videoId }),
+  getCharacterCasting: (elementId: string) =>
+    callApi<CharacterCasting>("get_character_casting", { elementId }),
+  setCharacterTraits: (elementId: string, traits: CharacterTraits) =>
+    callApi<CharacterSheet>("set_character_traits", { elementId, traits }),
+  draftCharacterBrief: (elementId: string, confirmPaid = false) =>
+    callApi<CharacterTraits>("draft_character_brief", { elementId, confirmPaid }),
+  /** Returns at once; the headshots land on the round as each finishes. */
+  openCastingRound: (
+    elementId: string,
+    opts: { note?: string; count?: number; callBack?: string[]; confirmPaid?: boolean } = {},
+  ) =>
+    callApi<CastingRound>("open_casting_round", {
+      elementId,
+      note: opts.note ?? "",
+      count: opts.count ?? null,
+      callBack: opts.callBack ?? [],
+      confirmPaid: opts.confirmPaid ?? false,
+    }),
+  retryCastingCandidate: (candidateId: string, confirmPaid = false) =>
+    callApi<CastingCandidate>("retry_casting_candidate", { candidateId, confirmPaid }),
+  markCastingCandidate: (candidateId: string, state: CandidateState) =>
+    callApi<CastingCandidate>("mark_casting_candidate", { candidateId, state }),
+  castCandidate: (candidateId: string) =>
+    callApi<CharacterCasting>("cast_candidate", { candidateId }),
+  generateIdentityView: (elementId: string, view: ViewRole, confirmPaid = false) =>
+    callApi<CharacterCasting>("generate_identity_view", { elementId, view, confirmPaid }),
+  getVoiceChoices: (elementId: string) =>
+    callApi<VoiceChoice[]>("get_voice_choices", { elementId }),
+  auditionVoice: (
+    elementId: string,
+    voice: VoicePick,
+    line: string | null = null,
+    confirmPaid = false,
+  ) => callApi<VoiceAudition>("audition_voice", { elementId, voice, line, confirmPaid }),
+  castVoice: (elementId: string, voice: VoicePick) =>
+    callApi<CharacterCasting>("cast_voice", { elementId, voice }),
+  confirmCast: (elementId: string) =>
+    callApi<CharacterCasting>("confirm_cast", { elementId }),
+  lockCast: (elementId: string) => callApi<CharacterCasting>("lock_cast", { elementId }),
+  autoCast: (projectId: string, confirmPaid = false) =>
+    callApi<AutoCastResult>("auto_cast", { projectId, confirmPaid }),
   getBudgetSummary: () => callApi<BudgetSummary>("get_budget_summary"),
   updateBudgetLimit: (limitCents: number) =>
     callApi<BudgetSummary>("update_budget_limit", { limitCents }),

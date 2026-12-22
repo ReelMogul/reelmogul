@@ -42,6 +42,21 @@ export type AssemblyTrackResult = {
 	job_result: GenerationJobResult,
 };
 
+/**  What an auto-cast did, by character name. */
+export type AutoCastResult = {
+	/**  Given a brief drafted from the script. */
+	briefs: string[],
+	/**  Given a face. */
+	faces: string[],
+	/**  Given a voice. */
+	voices: string[],
+	/**  Given a full-length view. */
+	views: string[],
+	cents: number,
+	/**  What was left undone, and why. */
+	notes: string[],
+};
+
 /**  What the user chose for a held batch. */
 export type BatchAction = 
 /**  Try the same model again (after adding credits or fixing the key). */
@@ -97,6 +112,15 @@ export type BudgetSummary = {
 	active_jobs: number,
 };
 
+/**  Where a headshot or a reading stands. */
+export type CandidateState = 
+/**  Being made. */
+"pending" | 
+/**  Made, not yet judged. */
+"ready" | "kept" | "rejected" | 
+/**  The one chosen. */
+"cast" | "failed";
+
 /**  One atomic thing a model can do. */
 export type Capability = 
 /**  Long-form prose / screenplay writing. */
@@ -137,6 +161,119 @@ export type Capability =
 "sfx" | 
 /**  Speech → text. */
 "transcribe";
+
+/**  One character on the cast list. */
+export type CastMember = {
+	element_id: string,
+	name: string,
+	cover_blob_sha256: string | null,
+	lifecycle: ElementLifecycle,
+	cast_state: CastState,
+	has_face: boolean,
+	/**  Identity views on file (face front, three-quarter, profile, full body). */
+	views: ViewRole[],
+	has_voice: boolean,
+	/**  Lines this character speaks in the project's scripts. */
+	line_count: number,
+	/**  Shots this character is on screen in. */
+	shot_count: number,
+	/**  What shooting still lacks ("a face", "a voice"). Empty when ready. */
+	missing: string[],
+};
+
+/**  How far a character's casting has got. */
+export type CastState = 
+/**  No face chosen. Shots generate this character from words alone. */
+"uncast" | 
+/**
+ *  The studio picked a face and voice so that every shot has references.
+ *  Nobody has looked at them yet.
+ */
+"provisional" | 
+/**  The filmmaker chose this face. */
+"cast";
+
+/**  A character a film is about to shoot without everything it needs. */
+export type CastWarning = {
+	element_id: string,
+	name: string,
+	/**  Shots of this film the character is seen or heard in. */
+	shot_numbers: number[],
+	/**  What will go wrong, in plain words. */
+	problems: string[],
+};
+
+/**  One headshot in a casting round. */
+export type CastingCandidate = {
+	id: string,
+	round_id: string,
+	element_id: string,
+	slot: number,
+	job_id: string | null,
+	asset_id: string | null,
+	blob_sha256: string | null,
+	/**  The earlier face this one was called back from. */
+	reference_asset_id: string | null,
+	state: CandidateState,
+	/**  Why it failed. */
+	error: string,
+};
+
+/**  One round of headshots for a role. */
+export type CastingRound = {
+	id: string,
+	element_id: string,
+	round_number: number,
+	/**  The direction given for the round. */
+	note: string,
+	candidates: CastingCandidate[],
+	created_at_ms: string,
+};
+
+/**  Everything Character Studio shows for one character. */
+export type CharacterCasting = {
+	element: LibraryElement,
+	sheet: CharacterSheet,
+	member: CastMember,
+	sides: SideLine[],
+	rounds: CastingRound[],
+	auditions: VoiceAudition[],
+	/**  The voice cast for each speech model. */
+	voices: ProviderVoice[],
+};
+
+/**  A character's brief and cast state. */
+export type CharacterSheet = {
+	element_id: string,
+	traits?: CharacterTraits,
+	cast_state?: CastState,
+	/**  Empty until the sheet is first written. */
+	updated_at_ms?: string,
+};
+
+/**
+ *  The brief: who the character is to look at and listen to. Free text per
+ *  trait, drawn from the script and Bible and edited by the filmmaker. Empty
+ *  traits are left out of prompts.
+ */
+export type CharacterTraits = {
+	/**  Apparent age ("early 40s"). */
+	age?: string,
+	/**  How they present ("woman", "man", "boy of ten"). */
+	presents_as?: string,
+	/**  Height and frame ("tall, wiry"). */
+	build?: string,
+	/**  Face: shape, skin, eyes, anything that marks it. */
+	face?: string,
+	/**  Hair: colour, length, style; facial hair. */
+	hair?: string,
+	/**  What they usually wear. */
+	wardrobe?: string,
+	/**  How they carry themselves and speak. */
+	manner?: string,
+	/**  How they sound ("low, warm, slightly hoarse"). */
+	voice?: string,
+};
 
 /**  Apple Photos-style Collection grouping any mix of Media Assets and/or Library Elements. */
 export type Collection = {
@@ -959,6 +1096,18 @@ export type Shot = {
 	plan_source?: string,
 };
 
+/**  A line the character speaks, to read against. */
+export type SideLine = {
+	video_id: string,
+	video_title: string,
+	scene_heading: string,
+	shot_number: number,
+	/**  Heard, not seen: voice-over or off screen. */
+	off_screen: boolean,
+	line: string,
+	delivery: string,
+};
+
 /**  User-facing grouping of tasks (rows on the setup board). */
 export type StudioNeed = "writing" | "images" | "video" | "voices" | "music" | "sound" | 
 /**  Checking the work: continuity review and judgement calls. */
@@ -1166,6 +1315,30 @@ export type VideoDetail = {
 	shots: Shot[],
 };
 
+/**
+ *  What a reference image of a character shows, read from the label it was
+ *  filed under ("Face, front", "Full body", "Headshot").
+ */
+export type ViewRole = "face_front" | "face_three_quarter" | "face_profile" | "full_body" | 
+/**  Anything else: an unlabelled upload, a mood frame. */
+"other";
+
+/**  A line read in a voice. */
+export type VoiceAudition = {
+	id: string,
+	element_id: string,
+	provider_id: string,
+	model_id: string,
+	voice_id: string,
+	line: string,
+	job_id: string | null,
+	asset_id: string | null,
+	blob_sha256: string | null,
+	state: CandidateState,
+	error: string,
+	created_at_ms: string,
+};
+
 /**  One character's voice casting, for the Library UI. */
 export type VoiceCasting = {
 	voice_element_id: string,
@@ -1175,10 +1348,29 @@ export type VoiceCasting = {
 	character_element_ids: string[],
 };
 
+/**  A voice a connected speech model offers. */
+export type VoiceChoice = {
+	provider_id: string,
+	model_id: string,
+	model_name: string,
+	voice_id: string,
+	label: string,
+	description: string,
+	/**  Other characters already cast in this voice on this model. */
+	taken_by: string[],
+};
+
 /**  Selectable voice offered by a speech model. */
 export type VoiceOption = {
 	id: string,
 	label: string,
 	/**  Short character note ("bright", "gravelly", "warm baritone"). */
 	description: string,
+};
+
+/**  One voice of one speech model. */
+export type VoicePick = {
+	providerId: string,
+	modelId: string,
+	voiceId: string,
 };

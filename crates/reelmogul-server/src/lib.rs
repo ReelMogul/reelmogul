@@ -21,11 +21,13 @@ use base64::Engine as _;
 use reelmogul_core::ai::ProductionTask;
 use reelmogul_core::ai::providers::ollama::{self, PullProgress, RecommendedModel};
 use reelmogul_core::{
-    AssemblyConfig, BatchAction, BlobSlice, CoreError, CreateElementRequest, CreateVideoRequest,
-    DirectionScope, ElementKind, ElementLifecycle, GenerationJobResult, MediaAsset, Modality,
-    ParsedRange, ProposedChange, SecretStore, StudioSettings, StudioStore, SubmitJobRequest,
-    UpdateAssemblyRequest, UpdateElementRequest, UpdateShotRequest, UpsertCreativeDirectionRequest,
-    UpsertProjectBibleRequest, parse_byte_range_rfc9110, read_blob_range, style_presets,
+    AssemblyConfig, AutoCastOptions, BatchAction, BlobSlice, CandidateState, CharacterTraits,
+    CoreError, CreateElementRequest, CreateVideoRequest, DirectionScope, ElementKind,
+    ElementLifecycle, GenerationJobResult, MediaAsset, Modality, ParsedRange, ProposedChange,
+    SecretStore, StudioSettings, StudioStore, SubmitJobRequest, UpdateAssemblyRequest,
+    UpdateElementRequest, UpdateShotRequest, UpsertCreativeDirectionRequest,
+    UpsertProjectBibleRequest, ViewRole, VoicePick, parse_byte_range_rfc9110, read_blob_range,
+    style_presets,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -215,6 +217,118 @@ struct SetVoiceCastingArgs {
 #[serde(deny_unknown_fields)]
 struct VoiceElementArgs {
     voice_element_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+struct CharacterArgs {
+    element_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+struct PaidCharacterArgs {
+    element_id: String,
+    #[serde(default)]
+    confirm_paid: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+struct CharacterTraitsArgs {
+    element_id: String,
+    traits: CharacterTraits,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+struct CastingRoundArgs {
+    element_id: String,
+    #[serde(default)]
+    note: String,
+    /// Headshots to make; the studio's usual round when left out.
+    #[serde(default)]
+    count: Option<u32>,
+    /// Earlier candidates to see again instead of new faces.
+    #[serde(default)]
+    call_back: Vec<String>,
+    #[serde(default)]
+    confirm_paid: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+struct CandidateArgs {
+    candidate_id: String,
+    #[serde(default)]
+    confirm_paid: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+struct MarkCandidateArgs {
+    candidate_id: String,
+    state: CandidateState,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+struct IdentityViewArgs {
+    element_id: String,
+    view: ViewRole,
+    #[serde(default)]
+    confirm_paid: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+struct AuditionArgs {
+    element_id: String,
+    voice: VoicePick,
+    /// The line to read; the character's first line when left out.
+    #[serde(default)]
+    line: Option<String>,
+    #[serde(default)]
+    confirm_paid: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+struct CastVoiceArgs {
+    element_id: String,
+    voice: VoicePick,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+struct ProjectCastArgs {
+    project_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+struct AutoCastArgs {
+    project_id: String,
+    #[serde(default)]
+    confirm_paid: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+struct VideoCastArgs {
+    video_id: String,
 }
 
 /// Local Ollama runtime status for onboarding.
@@ -1671,6 +1785,153 @@ async fn dispatch_api(
                 Err(err) => bad_args(err),
             }
         }
+        // ---- Character Studio ----
+        "get_cast_list" => match serde_json::from_value::<ProjectCastArgs>(args) {
+            Ok(parsed) => run_blocking(move || store.cast_list(&parsed.project_id)).await,
+            Err(err) => bad_args(err),
+        },
+        "get_cast_warnings" => match serde_json::from_value::<VideoCastArgs>(args) {
+            Ok(parsed) => run_blocking(move || store.cast_warnings(&parsed.video_id)).await,
+            Err(err) => bad_args(err),
+        },
+        "get_character_casting" => match serde_json::from_value::<CharacterArgs>(args) {
+            Ok(parsed) => run_blocking(move || store.character_casting(&parsed.element_id)).await,
+            Err(err) => bad_args(err),
+        },
+        "set_character_traits" => match serde_json::from_value::<CharacterTraitsArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || store.set_character_traits(&parsed.element_id, &parsed.traits))
+                    .await
+            }
+            Err(err) => bad_args(err),
+        },
+        "draft_character_brief" => match serde_json::from_value::<PaidCharacterArgs>(args) {
+            Ok(parsed) => api_result(
+                store
+                    .draft_brief(&state.secrets, &parsed.element_id, parsed.confirm_paid)
+                    .await,
+            ),
+            Err(err) => bad_args(err),
+        },
+        // Opens the round and returns it at once, its headshots still being
+        // made; they land on the sheet as each finishes.
+        "open_casting_round" => match serde_json::from_value::<CastingRoundArgs>(args) {
+            Ok(parsed) => {
+                let opened = store.open_casting_round(
+                    &parsed.element_id,
+                    &parsed.note,
+                    parsed.count.unwrap_or(reelmogul_core::casting::ROUND_SIZE),
+                    &parsed.call_back,
+                );
+                if let Ok(round) = &opened {
+                    for candidate in &round.candidates {
+                        let (store, secrets, id) = (
+                            Arc::clone(&state.store),
+                            Arc::clone(&state.secrets),
+                            candidate.id.clone(),
+                        );
+                        tokio::spawn(async move {
+                            // A failure is recorded on the candidate itself.
+                            let _ = store
+                                .shoot_candidate(&secrets, &id, parsed.confirm_paid)
+                                .await;
+                        });
+                    }
+                }
+                api_result(opened)
+            }
+            Err(err) => bad_args(err),
+        },
+        "retry_casting_candidate" => match serde_json::from_value::<CandidateArgs>(args) {
+            Ok(parsed) => api_result(
+                store
+                    .shoot_candidate(&state.secrets, &parsed.candidate_id, parsed.confirm_paid)
+                    .await,
+            ),
+            Err(err) => bad_args(err),
+        },
+        "mark_casting_candidate" => match serde_json::from_value::<MarkCandidateArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || store.mark_candidate(&parsed.candidate_id, parsed.state)).await
+            }
+            Err(err) => bad_args(err),
+        },
+        "cast_candidate" => match serde_json::from_value::<CandidateArgs>(args) {
+            Ok(parsed) => run_blocking(move || store.cast_candidate(&parsed.candidate_id)).await,
+            Err(err) => bad_args(err),
+        },
+        "generate_identity_view" => match serde_json::from_value::<IdentityViewArgs>(args) {
+            Ok(parsed) => {
+                let made = store
+                    .generate_identity_view(
+                        &state.secrets,
+                        &parsed.element_id,
+                        parsed.view,
+                        parsed.confirm_paid,
+                    )
+                    .await;
+                api_result(match made {
+                    Ok(job) if job.status == reelmogul_core::JobStatus::Failed => {
+                        Err(CoreError::Provider(job.error_message.unwrap_or_else(
+                            || "the picture did not finish".to_string(),
+                        )))
+                    }
+                    Ok(_) => store.character_casting(&parsed.element_id),
+                    Err(e) => Err(e),
+                })
+            }
+            Err(err) => bad_args(err),
+        },
+        "get_voice_choices" => match serde_json::from_value::<CharacterArgs>(args) {
+            Ok(parsed) => {
+                let secrets = Arc::clone(&state.secrets);
+                run_blocking(move || store.voice_choices(&secrets, &parsed.element_id)).await
+            }
+            Err(err) => bad_args(err),
+        },
+        "audition_voice" => match serde_json::from_value::<AuditionArgs>(args) {
+            Ok(parsed) => api_result(
+                store
+                    .audition_voice(
+                        &state.secrets,
+                        &parsed.element_id,
+                        &parsed.voice,
+                        parsed.line.as_deref(),
+                        parsed.confirm_paid,
+                    )
+                    .await,
+            ),
+            Err(err) => bad_args(err),
+        },
+        "cast_voice" => match serde_json::from_value::<CastVoiceArgs>(args) {
+            Ok(parsed) => {
+                run_blocking(move || store.cast_voice(&parsed.element_id, &parsed.voice)).await
+            }
+            Err(err) => bad_args(err),
+        },
+        "confirm_cast" => match serde_json::from_value::<CharacterArgs>(args) {
+            Ok(parsed) => run_blocking(move || store.confirm_cast(&parsed.element_id)).await,
+            Err(err) => bad_args(err),
+        },
+        "lock_cast" => match serde_json::from_value::<CharacterArgs>(args) {
+            Ok(parsed) => run_blocking(move || store.lock_cast(&parsed.element_id)).await,
+            Err(err) => bad_args(err),
+        },
+        "auto_cast" => match serde_json::from_value::<AutoCastArgs>(args) {
+            Ok(parsed) => api_result(
+                store
+                    .auto_cast(
+                        &state.secrets,
+                        &parsed.project_id,
+                        AutoCastOptions {
+                            confirm_paid: parsed.confirm_paid,
+                            ..AutoCastOptions::default()
+                        },
+                    )
+                    .await,
+            ),
+            Err(err) => bad_args(err),
+        },
         other => (
             StatusCode::NOT_FOUND,
             Json(json!({ "err": format!("unknown API command: {other}") })),
@@ -2184,7 +2445,13 @@ mod tests {
             .register::<ApplyDirectorProposalResult>()
             .register::<ImportProjectResult>()
             .register::<ImportLibraryResult>()
-            .register::<ExportArchiveResult>();
+            .register::<ExportArchiveResult>()
+            .register::<reelmogul_core::CastMember>()
+            .register::<reelmogul_core::CastWarning>()
+            .register::<reelmogul_core::CharacterCasting>()
+            .register::<reelmogul_core::VoiceChoice>()
+            .register::<VoicePick>()
+            .register::<reelmogul_core::AutoCastResult>();
 
         let body = Typescript::default()
             .export(&types, specta_serde::Format)
@@ -2224,5 +2491,48 @@ mod tests {
             .err()
             .expect("unknown field must be rejected");
         assert!(err.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn character_studio_args_take_what_the_client_sends() {
+        // A round needs only the character; the rest has defaults.
+        let round: CastingRoundArgs =
+            serde_json::from_value(serde_json::json!({ "elementId": "el-1" })).expect("round");
+        assert_eq!(round.count, None);
+        assert!(round.note.is_empty() && round.call_back.is_empty() && !round.confirm_paid);
+        let round: CastingRoundArgs = serde_json::from_value(serde_json::json!({
+            "elementId": "el-1", "note": "older", "count": null,
+            "callBack": ["cand-1"], "confirmPaid": true
+        }))
+        .expect("call-back round");
+        assert_eq!(round.call_back, ["cand-1"]);
+
+        let audition: AuditionArgs = serde_json::from_value(serde_json::json!({
+            "elementId": "el-1",
+            "voice": { "providerId": "venice", "modelId": "tts-kokoro", "voiceId": "af_bella" },
+            "line": null
+        }))
+        .expect("audition");
+        assert_eq!(audition.voice.voice_id, "af_bella");
+        assert!(audition.line.is_none());
+
+        let view: IdentityViewArgs = serde_json::from_value(serde_json::json!({
+            "elementId": "el-1", "view": "full_body"
+        }))
+        .expect("view");
+        assert_eq!(view.view, ViewRole::FullBody);
+        let mark: MarkCandidateArgs = serde_json::from_value(serde_json::json!({
+            "candidateId": "cand-1", "state": "kept"
+        }))
+        .expect("mark");
+        assert_eq!(mark.state, CandidateState::Kept);
+        // A voice with a stray field is refused, like every other argument.
+        assert!(
+            serde_json::from_value::<CastVoiceArgs>(serde_json::json!({
+                "elementId": "el-1",
+                "voice": { "providerId": "venice", "modelId": "m", "voiceId": "v", "x": 1 }
+            }))
+            .is_err()
+        );
     }
 }
