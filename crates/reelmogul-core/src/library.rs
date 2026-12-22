@@ -230,6 +230,9 @@ pub struct UpdateElementRequest {
 pub struct CastVoice {
     pub description: String,
     pub voice_id: Option<String>,
+    /// A voice has been picked for this speaker on at least one model,
+    /// whether or not on the model asked about.
+    pub is_cast: bool,
 }
 
 /// One character's voice casting, for the Library UI.
@@ -310,6 +313,9 @@ impl StudioStore {
         if model_id.len() > 200 || model_id.chars().any(char::is_control) {
             return Err(CoreError::InvalidInput("invalid model id".into()));
         }
+        if !model_id.is_empty() {
+            self.settle_service_wide_voice(voice_element_id, provider_id)?;
+        }
         {
             let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
             let kind: String = conn
@@ -348,6 +354,53 @@ impl StudioStore {
             }
         }
         self.get_voice_casting(voice_element_id)
+    }
+
+    /// Turns a voice cast for "any model of the service" (casting made
+    /// before voices were kept per model) into one row per model that offers
+    /// it. Done the first time a model of that service is cast on its own:
+    /// otherwise the service-wide row would keep answering for the model the
+    /// filmmaker just changed or cleared.
+    fn settle_service_wide_voice(
+        &self,
+        voice_element_id: &str,
+        provider_id: &str,
+    ) -> Result<(), CoreError> {
+        let wide: Option<String> = {
+            let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+            conn.query_row(
+                "SELECT voice_id FROM voice_castings
+                 WHERE voice_element_id = ?1 AND provider_id = ?2 AND model_id = ''",
+                params![voice_element_id, provider_id],
+                |r| r.get(0),
+            )
+            .optional()?
+        };
+        let Some(wide) = wide else {
+            return Ok(());
+        };
+        let models: Vec<String> = self
+            .provider_models(provider_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|m| m.offers_voice(&wide))
+            .map(|m| m.model_id)
+            .collect();
+        let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        for model_id in models {
+            conn.execute(
+                "INSERT OR IGNORE INTO voice_castings
+                     (voice_element_id, provider_id, model_id, voice_id)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![voice_element_id, provider_id, model_id, wide],
+            )?;
+        }
+        conn.execute(
+            "DELETE FROM voice_castings
+             WHERE voice_element_id = ?1 AND provider_id = ?2 AND model_id = ''",
+            params![voice_element_id, provider_id],
+        )?;
+        Ok(())
     }
 
     /// Reads a Voice element's casting.
@@ -429,9 +482,9 @@ impl StudioStore {
                 }
             })
             .unwrap_or_default();
+        let cast = self.get_voice_casting(&voice_elem_id)?.provider_voices;
         let voice_id = match model {
             Some((provider, model_id)) => {
-                let cast = self.get_voice_casting(&voice_elem_id)?.provider_voices;
                 let pick = |m: &str| {
                     cast.iter()
                         .find(|pv| pv.provider_id == provider && pv.model_id == m)
@@ -444,6 +497,7 @@ impl StudioStore {
         Ok(CastVoice {
             description,
             voice_id,
+            is_cast: !cast.is_empty(),
         })
     }
 
