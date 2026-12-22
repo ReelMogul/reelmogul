@@ -7,8 +7,9 @@
 //! declare to be asked. Needs (the filmmaker's words) map to tasks, tasks to
 //! verbs, verbs to models. A vendor, an aggregator, a local server and
 //! ReelMogul Cloud are all the same thing to the studio: something that does
-//! some of these verbs. `docs/verbs.md` is this file in prose, and a test
-//! keeps the two in step.
+//! some of these verbs. `docs/verbs.md` is this file in prose and
+//! `specs/rmverbs.schema.json` is the verbs as documents on the wire. Tests
+//! keep all three in step.
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -284,6 +285,210 @@ mod tests {
                 status
             );
             assert!(doc.contains(&row), "docs/verbs.md lacks the row:\n{row}");
+        }
+    }
+
+    /// Every capability, first to last. The match stops compiling when one
+    /// is added, so the wire form cannot fall behind unnoticed.
+    fn every_capability() -> Vec<Capability> {
+        use Capability as C;
+        let next = |c: &Capability| match c {
+            C::TextWrite => Some(C::TextStructured),
+            C::TextStructured => Some(C::VisionImage),
+            C::VisionImage => Some(C::VisionVideo),
+            C::VisionVideo => Some(C::ImageGenerate),
+            C::ImageGenerate => Some(C::ImageReference),
+            C::ImageReference => Some(C::VideoText),
+            C::VideoText => Some(C::VideoImage),
+            C::VideoImage => Some(C::VideoFirstLast),
+            C::VideoFirstLast => Some(C::VideoReference),
+            C::VideoReference => Some(C::VideoExtend),
+            C::VideoExtend => Some(C::VideoNativeAudio),
+            C::VideoNativeAudio => Some(C::VideoLipSync),
+            C::VideoLipSync => Some(C::Speech),
+            C::Speech => Some(C::SpeechMultiSpeaker),
+            C::SpeechMultiSpeaker => Some(C::SpeechStyle),
+            C::SpeechStyle => Some(C::Music),
+            C::Music => Some(C::Sfx),
+            C::Sfx => Some(C::Transcribe),
+            C::Transcribe => Some(C::TranscribeWordTimes),
+            C::TranscribeWordTimes => None,
+        };
+        std::iter::successors(Some(C::TextWrite), next).collect()
+    }
+
+    fn wire_name(capability: Capability) -> String {
+        serde_json::to_value(capability)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// What a verb's input says in the wire form about the flags a model
+    /// must declare: `Verb::requires` as a sentence.
+    fn must_declare(verb: Verb) -> String {
+        let groups: Vec<String> = verb
+            .requires()
+            .iter()
+            .map(|group| {
+                group
+                    .iter()
+                    .map(|c| format!("`{}`", wire_name(*c)))
+                    .collect::<Vec<_>>()
+                    .join(" or ")
+            })
+            .collect();
+        if groups.iter().any(String::is_empty) {
+            "No capability describes this verb yet, so no model qualifies.".to_string()
+        } else {
+            format!("A model must declare {}.", groups.join(" and "))
+        }
+    }
+
+    /// Gathers a schema's prose and every name it defines: properties,
+    /// `$defs` entries, and `enum` and `const` values.
+    fn prose_and_names(
+        node: &serde_json::Value,
+        prose: &mut Vec<String>,
+        names: &mut std::collections::BTreeSet<String>,
+    ) {
+        use serde_json::Value;
+        match node {
+            Value::Object(map) => {
+                for (key, value) in map {
+                    match (key.as_str(), value) {
+                        ("description" | "title", Value::String(text)) => prose.push(text.clone()),
+                        ("properties" | "$defs", Value::Object(children)) => {
+                            names.extend(children.keys().cloned());
+                        }
+                        ("enum", Value::Array(values)) => {
+                            names
+                                .extend(values.iter().filter_map(|v| v.as_str().map(String::from)));
+                        }
+                        ("const", Value::String(name)) => {
+                            names.insert(name.clone());
+                        }
+                        _ => {}
+                    }
+                    prose_and_names(value, prose, names);
+                }
+            }
+            Value::Array(values) => {
+                for value in values {
+                    prose_and_names(value, prose, names);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `specs/rmverbs.schema.json` is the verbs as documents. It names the
+    /// same verbs and capabilities as the code, gives every verb a closed
+    /// input and output, and says of each verb what this file says.
+    #[test]
+    fn the_wire_form_matches_the_code() {
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../specs/rmverbs.schema.json"))
+                .expect("specs/rmverbs.schema.json is JSON");
+        let defs = &schema["$defs"];
+        let strings = |node: &serde_json::Value| -> Vec<String> {
+            node.as_array()
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        // The same verbs, in the same order.
+        let verbs: Vec<String> = Verb::ALL.iter().map(|v| v.as_str().to_string()).collect();
+        assert_eq!(strings(&defs["verb"]["enum"]), verbs, "$defs/verb");
+
+        // The same capabilities, in the same order.
+        let capabilities: Vec<String> = every_capability().into_iter().map(wire_name).collect();
+        assert_eq!(
+            strings(&defs["capability"]["enum"]),
+            capabilities,
+            "$defs/capability"
+        );
+
+        // The same job states as the studio's own jobs.
+        let states = strings(&defs["job_state"]["enum"]);
+        let known: std::collections::BTreeSet<&str> = states
+            .iter()
+            .map(|s| {
+                crate::JobStatus::parse(s)
+                    .unwrap_or_else(|_| panic!("$defs/job_state: {s} is not a job status"))
+                    .as_str()
+            })
+            .collect();
+        assert_eq!((states.len(), known.len()), (5, 5), "$defs/job_state");
+
+        for (i, verb) in Verb::ALL.into_iter().enumerate() {
+            let name = verb.as_str();
+            for side in ["input", "output"] {
+                let def = &defs[format!("{name}_{side}")];
+                assert!(def.is_object(), "$defs/{name}_{side} is missing");
+                assert_eq!(def["type"], "object", "$defs/{name}_{side}");
+                assert_eq!(
+                    def["additionalProperties"], false,
+                    "$defs/{name}_{side} is not closed"
+                );
+                // A request's input and a result's output are tied to the verb.
+                let rules = match side {
+                    "input" => &defs["request"]["allOf"],
+                    _ => &defs["output_for_verb"]["allOf"],
+                };
+                assert_eq!(rules.as_array().map(Vec::len), Some(Verb::ALL.len()));
+                assert_eq!(
+                    rules[i]["if"]["properties"]["verb"]["const"], name,
+                    "{side} rule {i}"
+                );
+                assert_eq!(
+                    rules[i]["then"]["properties"][side]["$ref"],
+                    format!("#/$defs/{name}_{side}"),
+                    "{side} rule {i}"
+                );
+            }
+
+            // The input says what a model must declare and how far the
+            // studio asks for the verb.
+            let said = defs[format!("{name}_input")]["description"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(
+                said.contains(&must_declare(verb)),
+                "$defs/{name}_input lacks: {}",
+                must_declare(verb)
+            );
+            let planned = said.contains("The studio does not ask for this verb yet.");
+            let partial = said.contains("The studio asks for this verb only in part:");
+            let expected = match verb.status() {
+                VerbStatus::Built => (false, false),
+                VerbStatus::Partial => (false, true),
+                VerbStatus::Planned => (true, false),
+            };
+            assert_eq!((planned, partial), expected, "$defs/{name}_input status");
+        }
+
+        // Every name the prose puts in backticks is one the schema defines,
+        // so a capability or a field cannot be named that does not exist.
+        let mut prose = Vec::new();
+        let mut names = std::collections::BTreeSet::new();
+        prose_and_names(&schema, &mut prose, &mut names);
+        assert!(prose.len() > Verb::ALL.len() * 2);
+        for text in &prose {
+            let parts: Vec<&str> = text.split('`').collect();
+            assert!(parts.len() % 2 == 1, "unpaired backtick in: {text}");
+            for quoted in parts.iter().skip(1).step_by(2) {
+                assert!(
+                    names.contains(*quoted),
+                    "the wire form names `{quoted}`, which it does not define, in: {text}"
+                );
+            }
         }
     }
 }

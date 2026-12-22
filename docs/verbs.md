@@ -67,9 +67,25 @@ A task that lists two verbs uses the first its model offers: a storyboard
 frame is a `repicture` (the cast's faces go in) on a model that takes
 reference pictures, and a plain `picture` on one that does not.
 
-## Not here yet
+## The wire form
 
-The wire form of each verb (request and response schemas under `specs/`) is
-not published. It is needed once something other than the studio's own
-adapters speaks it: ReelMogul Cloud and self-hosted gateways. See
-`docs/roadmap.md`, Track C.
+`specs/rmverbs.schema.json` is the verbs as documents. It is for anything
+other than the studio's own adapters that does verbs: ReelMogul Cloud and
+self-hosted gateways. It covers:
+
+- a request: the verb, the capability flags the model must declare, the
+  model if the client wants a certain one, a key that stops a job running
+  twice, the most the client will pay, and the verb's input;
+- a response: a finished result (the verb's output, the model that did it,
+  the cost in cents and whether that is exact or an estimate), or an
+  accepted job with its quote;
+- a job's status, for verbs that take a while;
+- an error, with a fixed list of codes.
+
+Every verb has an input and an output there, the planned and partial ones
+too. A test fails when the schema and the code disagree on the verbs, the
+capability flags or what a model must declare.
+
+It leaves out transport and sign-in: no addresses, no methods, no accounts.
+Nothing speaks it yet. The studio's adapters still call each vendor's own
+API. See `docs/roadmap.md`, Track C.
