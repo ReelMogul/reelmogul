@@ -319,7 +319,7 @@ impl StudioStore {
                 break;
             }
             let planned = (job.status == JobStatus::Completed)
-                .then(|| job.output_text.as_deref())
+                .then_some(job.output_text.as_deref())
                 .flatten()
                 .and_then(|raw| parse_scene_plan(raw, &cast_names, &numbers));
             let Some(planned) = planned else {
