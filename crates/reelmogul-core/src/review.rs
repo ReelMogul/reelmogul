@@ -526,8 +526,8 @@ pub struct TranscriptInfo {
     pub text: String,
     pub word_count: u32,
     pub has_word_timings: bool,
-    /// How many stretches of the film were heard separately: each shot
-    /// with a line, and each stretch between (see [`transcript_spans`]).
+    /// How many stretches of the film were heard separately: one for each
+    /// shot with a line (see [`transcript_spans`]).
     #[serde(default)]
     pub pieces: u32,
 }
@@ -791,17 +791,65 @@ pub fn parse_analysis_stderr(stderr: &str, duration_s: f64) -> AnalysisLog {
 // ---------------------------------------------------------------------------
 
 /// Lowercased alphanumeric tokens (punctuation, including apostrophes,
-/// removed: "Don't!" → "dont").
+/// removed: "Don't!" → "dont"; a hyphen parts words). Numbers under a
+/// hundred read the same spelled out or in figures ("forty-two" → "42"): a
+/// script spells them and a transcriber writes digits.
 pub fn normalize_tokens(text: &str) -> Vec<String> {
-    text.split_whitespace()
-        .map(|w| {
-            w.chars()
-                .filter(|c| c.is_alphanumeric())
-                .flat_map(char::to_lowercase)
-                .collect::<String>()
-        })
-        .filter(|w| !w.is_empty())
-        .collect()
+    const UNITS: [&str; 20] = [
+        "zero",
+        "one",
+        "two",
+        "three",
+        "four",
+        "five",
+        "six",
+        "seven",
+        "eight",
+        "nine",
+        "ten",
+        "eleven",
+        "twelve",
+        "thirteen",
+        "fourteen",
+        "fifteen",
+        "sixteen",
+        "seventeen",
+        "eighteen",
+        "nineteen",
+    ];
+    const TENS: [&str; 8] = [
+        "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+    ];
+    let mut out: Vec<String> = Vec::new();
+    // The tens just read, waiting for a unit ("forty" then "two").
+    let mut tens: Option<usize> = None;
+    for word in text.split(|c: char| c.is_whitespace() || c == '-') {
+        let w: String = word
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect();
+        if w.is_empty() {
+            continue;
+        }
+        if let Some(t) = TENS.iter().position(|x| *x == w) {
+            tens = Some(out.len());
+            out.push(((t + 2) * 10).to_string());
+            continue;
+        }
+        match UNITS.iter().position(|x| *x == w) {
+            Some(u) if (1..=9).contains(&u) && tens == Some(out.len().wrapping_sub(1)) => {
+                let at = out.len() - 1;
+                let whole = out[at].parse::<usize>().unwrap_or(0) + u;
+                out[at] = whole.to_string();
+            }
+            // "One" and "a" are too common as plain words to turn into "1".
+            Some(u) if u != 1 => out.push(u.to_string()),
+            _ => out.push(w),
+        }
+        tens = None;
+    }
+    out
 }
 
 /// Fraction of `expected` tokens found in `heard`, as a multiset (order-
@@ -833,9 +881,8 @@ const LINE_FOUND_ELSEWHERE: f32 = 0.7;
 /// Similarity at or above which a partly-heard line is garbled, not missing.
 const LINE_GARBLED: f32 = 0.4;
 
-/// The stretches a film's audio is transcribed in, in seconds: each shot
-/// with a line on its own (with [`DIALOGUE_PAD_MS`] either side), and each
-/// run of shots without one together.
+/// The stretches of a film's audio that are transcribed, in seconds: each
+/// shot with a line, on its own, with [`DIALOGUE_PAD_MS`] either side.
 ///
 /// A line is then "heard in its shot" because it was heard in that shot's
 /// audio, whatever the transcriber says about when. Live render 2026-12-22:
@@ -843,26 +890,20 @@ const LINE_GARBLED: f32 = 0.4;
 /// slid early across the music between lines, and three correctly placed
 /// lines were reported misplaced or missing.
 ///
+/// Shots without a line are not listened to. Given music and no speech, a
+/// speech model makes words up (the same day's review had a line of Korean
+/// over the opening shot), and nothing is checked against them.
+///
 /// `shots` is each shot's window and whether it has a line.
 pub fn transcript_spans(shots: &[(f64, f64, bool)], duration_s: f64) -> Vec<(f64, f64)> {
     let pad = DIALOGUE_PAD_MS as f64 / 1000.0;
-    let mut spans: Vec<(f64, f64)> = Vec::new();
-    let mut quiet: Option<(f64, f64)> = None;
-    for &(start, end, speaks) in shots {
-        if speaks {
-            spans.extend(quiet.take());
-            spans.push(((start - pad).max(0.0), (end + pad).min(duration_s)));
-        } else {
-            quiet = Some((quiet.map_or(start, |q| q.0), end.min(duration_s)));
-        }
-    }
-    spans.extend(quiet);
-    // Too short to hold a word (or to send at all).
-    spans.retain(|s| s.1 - s.0 >= 0.25);
-    if spans.is_empty() && duration_s > 0.0 {
-        spans.push((0.0, duration_s));
-    }
-    spans
+    shots
+        .iter()
+        .filter(|shot| shot.2)
+        .map(|&(start, end, _)| ((start - pad).max(0.0), (end + pad).min(duration_s)))
+        // Too short to hold a word (or to send at all).
+        .filter(|s| s.1 - s.0 >= 0.25)
+        .collect()
 }
 
 /// Cuts `[start_s, end_s)` out of PCM WAV bytes, as a WAV of its own.
@@ -995,24 +1036,30 @@ pub fn check_dialogue_line(
     let verdict = if sim >= LINE_OK {
         DialogueVerdict::Ok
     } else {
-        // Best-matching run of words anywhere in the film.
+        // Best-matching run of words anywhere in the film, timed from the
+        // first of them that belongs to the line.
         let span = exp.len() + 2;
         let mut best: (f32, f64) = (0.0, 0.0);
         for i in 0..words.len() {
             let end = (i + span).min(words.len());
+            let run = &words[i..end];
             let toks = normalize_tokens(
-                &words[i..end]
-                    .iter()
+                &run.iter()
                     .map(|w| w.word.as_str())
                     .collect::<Vec<_>>()
                     .join(" "),
             );
             let s = token_match_ratio(&exp, &toks);
             if s > best.0 {
-                best = (s, f64::from(words[i].start_s));
+                let first = run
+                    .iter()
+                    .find(|w| normalize_tokens(&w.word).iter().any(|t| exp.contains(t)))
+                    .unwrap_or(&run[0]);
+                best = (s, f64::from(first.start_s));
             }
         }
-        if best.0 >= LINE_FOUND_ELSEWHERE && (best.1 < lo || best.1 >= hi) {
+        // Misplaced only when it is somewhere else, and better heard there.
+        if best.0 >= LINE_FOUND_ELSEWHERE && best.0 > sim && (best.1 < lo || best.1 >= hi) {
             found_at_s = Some(best.1);
             DialogueVerdict::Misplaced
         } else if sim >= LINE_GARBLED {
@@ -2667,7 +2714,24 @@ impl StudioStore {
         // 5. Dialogue check.
         let mut transcript: Option<TranscriptInfo> = None;
         let mut words: Vec<TranscriptWord> = Vec::new();
-        if let Some(audio) = &media.audio {
+        // Only the shots with a line are listened to; a film with none is
+        // not transcribed at all.
+        let spans = transcript_spans(
+            &detail
+                .shots
+                .iter()
+                .zip(&windows)
+                .map(|(shot, w)| {
+                    (
+                        ms_to_secs(w.start_ms),
+                        ms_to_secs(w.end_ms),
+                        !shot.dialogue_line.trim().is_empty(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            duration_s,
+        );
+        if let Some(audio) = media.audio.as_ref().filter(|_| !spans.is_empty()) {
             match audio {
                 Err(e) => notes.push(format!("transcription unavailable: {e}")),
                 Ok(wav) => match self
@@ -2677,21 +2741,7 @@ impl StudioStore {
                         video_id,
                         wav,
                         duration_s,
-                        &transcript_spans(
-                            &detail
-                                .shots
-                                .iter()
-                                .zip(&windows)
-                                .map(|(shot, w)| {
-                                    (
-                                        ms_to_secs(w.start_ms),
-                                        ms_to_secs(w.end_ms),
-                                        !shot.dialogue_line.trim().is_empty(),
-                                    )
-                                })
-                                .collect::<Vec<_>>(),
-                            duration_s,
-                        ),
+                        &spans,
                         opts.confirm_paid,
                     )
                     .await
@@ -4922,6 +4972,50 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
         wav
     }
 
+    /// Live review 2026-12-22: the script says "Forty years ago tonight."
+    /// and the transcriber wrote "40 years ago tonight."; the line scored
+    /// 75% and, because the search for it elsewhere began one word early,
+    /// in the shot before, it was reported misplaced.
+    #[test]
+    fn a_number_is_the_same_spelled_or_in_figures() {
+        assert_eq!(
+            normalize_tokens("Forty years ago tonight."),
+            normalize_tokens("40 years ago tonight.")
+        );
+        assert_eq!(
+            normalize_tokens("Pier twenty-one, at seven."),
+            normalize_tokens("Pier 21 at 7")
+        );
+        assert_eq!(
+            normalize_tokens("a well-known reef"),
+            normalize_tokens("a well known reef")
+        );
+        // Not everything with a number in it is a number.
+        assert_eq!(normalize_tokens("someone"), ["someone"]);
+    }
+
+    #[test]
+    fn a_line_is_not_misplaced_by_the_word_before_it() {
+        let w = words(&[
+            ("reef?", 3.5),
+            ("Forty", 4.2),
+            ("years", 4.5),
+            ("ago", 4.8),
+            ("tonight.", 5.1),
+        ]);
+        // Three words of four heard, in the shot: garbled, and where it is.
+        let c = check_dialogue_line(
+            "JONAS",
+            "Forty winters ago tonight.",
+            &w,
+            "reef? Forty years ago tonight.",
+            4.0,
+            6.0,
+        );
+        assert_eq!(c.verdict, DialogueVerdict::Garbled, "{c:?}");
+        assert_eq!(c.found_at_s, None);
+    }
+
     #[test]
     fn the_film_is_heard_shot_by_shot() {
         // Harbor Light's first six shots: lines in the third and the fifth.
@@ -4934,13 +5028,9 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
             (12.0, 14.5, false),
         ];
         let spans = transcript_spans(&shots, 14.5);
-        let want = [
-            (0.0, 4.5),
-            (4.2, 6.8),
-            (6.5, 8.5),
-            (8.2, 12.3),
-            (12.0, 14.5),
-        ];
+        // Only the shots with a line: over music alone a speech model makes
+        // words up.
+        let want = [(4.2, 6.8), (8.2, 12.3)];
         assert_eq!(spans.len(), want.len(), "{spans:?}");
         for (got, want) in spans.iter().zip(want) {
             assert!(
@@ -4952,8 +5042,9 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
         let talk = transcript_spans(&[(0.0, 2.0, true), (2.0, 4.0, true)], 4.0);
         assert_eq!(talk.len(), 2);
         assert_eq!((talk[0].0, talk[1].1), (0.0, 4.0));
-        // A film with no shots at all is heard whole.
-        assert_eq!(transcript_spans(&[], 9.0), [(0.0, 9.0)]);
+        // With no lines there is nothing to listen for.
+        assert!(transcript_spans(&[(0.0, 9.0, false)], 9.0).is_empty());
+        assert!(transcript_spans(&[], 9.0).is_empty());
 
         // A stretch is cut out as a WAV of its own, of the right length.
         let wav = silent_wav(10);
@@ -5021,9 +5112,7 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
                     {"id": "gpt-6.2-sol", "object": "model", "owned_by": "openai"}
                 ]}),
             ),
-            heard(""),
             heard("Nothing out there, Jonas."),
-            heard(""),
             heard("That's a K. The light's telling her to go ahead."),
         ])
         .await;
@@ -5056,13 +5145,13 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
             )
             .await
             .expect("transcript");
-        assert_eq!(info.pieces, 4);
+        assert_eq!(info.pieces, 2);
         assert_eq!(
             info.text,
             "Nothing out there, Jonas. That's a K. The light's telling her to go ahead."
         );
-        assert_eq!(openai.requests_to("/v1/audio/transcriptions").len(), 4);
-        assert_eq!(store.list_jobs(Some(&proj.id), 10).expect("jobs").len(), 4);
+        assert_eq!(openai.requests_to("/v1/audio/transcriptions").len(), 2);
+        assert_eq!(store.list_jobs(Some(&proj.id), 10).expect("jobs").len(), 2);
 
         let first = check_dialogue_line(
             "MARA",

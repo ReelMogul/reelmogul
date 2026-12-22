@@ -45,11 +45,11 @@ lifecycle so retiring models are flagged before they fail.
   go through `run_job_with`; it opens and closes a job row itself
   (`begin_ledgered_job`, `finish_ledgered_job`), which is where its cost is
   checked against the budget and recorded. The film is heard shot by shot:
-  each shot with a line is sent on its own, and each run of shots without one
-  together (`review::transcript_spans`), one job each. A line is then where
-  its audio is, whatever the model says about when: asked for one transcript
-  of a whole film, a speech model's word times slide across the music between
-  lines.
+  each shot with a line is sent on its own (`review::transcript_spans`), one
+  job each. A line is then where its audio is, whatever the model says about
+  when: asked for one transcript of a whole film, a speech model's word times
+  slide across the music between lines. Shots without a line are not sent:
+  given music and no speech, a speech model makes words up.
 - **Decide**: a judgement call with a closed set of answers (yes/no, A-D,
   shot numbers) and a one-sentence reason, optionally over images
   (`StudioStore::decide`). Decisions never define the film's look, so they may
