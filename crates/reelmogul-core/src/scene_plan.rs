@@ -401,7 +401,15 @@ impl StudioStore {
             let recast = as_set(&links) != as_set(&shot.linked_element_ids);
             // What the shot shows, in the plan's words; the script's stand
             // when it had none.
-            let description = if plan.picture.is_empty() {
+            // A picture that shows whoever speaks from off screen breaks
+            // the same rule the links keep: heard, not seen.
+            let shows_the_voice = !shot.dialogue_line.trim().is_empty()
+                && is_off_screen_speaker(&shot.dialogue_speaker)
+                && crate::production::mentions_name(
+                    &plan.picture,
+                    &clean_speaker(&shot.dialogue_speaker),
+                );
+            let description = if plan.picture.is_empty() || shows_the_voice {
                 shot.description.clone()
             } else {
                 plan.picture.clone()
@@ -606,6 +614,61 @@ mod tests {
         // The supervisor is asked for it.
         let sent = writer.requests_to("/v1/messages")[0].json().to_string();
         assert!(sent.contains("what the camera sees"), "{sent}");
+    }
+
+    /// A voice-over is heard, not seen. A picture that puts the speaker in
+    /// frame would be drawn with no reference for them, so it is not used.
+    /// And a shot is "set by hand" once what it shows is edited, not when
+    /// its length is nudged.
+    #[tokio::test]
+    async fn the_picture_keeps_a_voice_over_off_screen() {
+        let answer = json!({"shots": [
+            {"shot": 1, "on_screen": ["Mara"], "delivery": "",
+             "picture": "Mara bends over the tide table, pencil moving."},
+            {"shot": 4, "on_screen": ["Mara"], "delivery": "",
+             "picture": "MARA, close, speaking to herself."}
+        ]})
+        .to_string();
+        let (_dir, store, secrets, video_id, _writer) = planned_store(&answer).await;
+        let before = store.get_video_detail(&video_id).expect("detail").shots;
+        let vo_before = before
+            .iter()
+            .find(|s| is_off_screen_speaker(&s.dialogue_speaker))
+            .expect("the voice-over")
+            .clone();
+        assert_eq!(vo_before.shot_number, 4);
+        store
+            .plan_scenes(&secrets, &video_id, true)
+            .await
+            .expect("plan");
+        let after = store.get_video_detail(&video_id).expect("detail").shots;
+        let by = |n: u32| after.iter().find(|s| s.shot_number == n).expect("shot");
+        assert_eq!(by(4).description, vo_before.description);
+        assert!(linked_names(&store, by(4)).is_empty());
+
+        let edit = |shot: &Shot| crate::production::UpdateShotRequest {
+            shot_id: shot.id.clone(),
+            title: shot.title.clone(),
+            description: shot.description.clone(),
+            dialogue_speaker: shot.dialogue_speaker.clone(),
+            dialogue_line: shot.dialogue_line.clone(),
+            framing: shot.framing.clone(),
+            camera_movement: shot.camera_movement.clone(),
+            lens_mm: shot.lens_mm,
+            lighting_note: shot.lighting_note.clone(),
+            duration_ms: shot.duration_ms,
+            linked_element_ids: shot.linked_element_ids.clone(),
+            linked_collection_ids: shot.linked_collection_ids.clone(),
+            sync_strategy: None,
+        };
+        let mut longer = edit(by(1));
+        longer.duration_ms += 500;
+        let nudged = store.update_shot(longer).expect("update");
+        assert_eq!(nudged.plan_source, "scene_plan");
+        let mut redrawn = edit(by(1));
+        redrawn.description = "Mara looks up from the tide table.".into();
+        let set = store.update_shot(redrawn).expect("update");
+        assert_eq!(set.plan_source, "manual");
     }
 
     /// "A weathered hand stops her pencil": the parser sees no name, so the

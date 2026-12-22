@@ -88,8 +88,10 @@ is who the plan linked: the film review does not read names out of a planned
 shot's text. Two things the script settles outrank the plan: an on-screen speaker is in
 their own shot, and a voice-over or off-screen speaker is not. With no text
 service, an unreadable answer, or the offline demo, the parser's shots are left
-as they are and the result says why. Editing a shot by hand marks it
-`plan_source = manual`. `delivery` directs the speech take.
+as they are and the result says why. A picture that would show a voice-over
+or off-screen speaker is not used. Editing what a shot shows by hand (its
+description, its line, who is linked) marks it `plan_source = manual`; a
+change of length or lens does not. `delivery` directs the speech take.
 
 ## The call sheet for a film
 

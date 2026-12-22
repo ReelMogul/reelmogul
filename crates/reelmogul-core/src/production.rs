@@ -1204,6 +1204,7 @@ impl StudioStore {
 
         let mut conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let before = load_shot(&tx, &req.shot_id).ok();
         let updated = tx.execute(
             "UPDATE shots
              SET title = ?2, description = ?3, dialogue_speaker = ?4, dialogue_line = ?5,
@@ -1241,12 +1242,28 @@ impl StudioStore {
                 params![req.shot_id, strategy],
             )?;
         }
-        // The filmmaker's edit now stands for what this shot shows.
-        tx.execute(
-            "UPDATE shots SET plan_source = 'manual' WHERE id = ?1",
-            params![req.shot_id],
-        )?;
-        let shot = load_shot(&tx, &req.shot_id)?;
+        // Once the filmmaker edits what the shot shows (its picture, its
+        // line, who is in it), their edit stands for it. A change of length
+        // or lens leaves the plan's word on that as it was.
+        let mut shot = load_shot(&tx, &req.shot_id)?;
+        let shows_the_same = before.is_some_and(|was| {
+            let cast = |ids: &[String]| {
+                let mut ids = ids.to_vec();
+                ids.sort();
+                ids
+            };
+            was.description == shot.description
+                && was.dialogue_speaker == shot.dialogue_speaker
+                && was.dialogue_line == shot.dialogue_line
+                && cast(&was.linked_element_ids) == cast(&shot.linked_element_ids)
+        });
+        if !shows_the_same {
+            tx.execute(
+                "UPDATE shots SET plan_source = 'manual' WHERE id = ?1",
+                params![req.shot_id],
+            )?;
+            shot.plan_source = "manual".to_string();
+        }
         // Selective staleness: editing this shot invalidates ONLY this shot's takes
         // and its parent video's master assembly — untouched shots stay fresh!
         crate::takes::mark_shot_downstream_stale(
