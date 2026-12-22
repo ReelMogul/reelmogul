@@ -2577,6 +2577,20 @@ impl StudioStore {
             ("assembly_sfx", Some(video_id), Some(a)) => {
                 self.attach_assembly_track(video_id, "sfx", &a.id)?;
             }
+            ("casting_candidate", Some(candidate_id), Some(a)) => {
+                self.land_candidate(candidate_id, &job.id, &a.id)?;
+            }
+            ("voice_audition", Some(audition_id), Some(a)) => {
+                self.land_audition(audition_id, &job.id, &a.id)?;
+            }
+            (kind, Some(element_id), Some(a)) if kind.starts_with("identity_view.") => {
+                if let Some(view) = kind
+                    .strip_prefix("identity_view.")
+                    .and_then(crate::refpack::ViewRole::parse)
+                {
+                    self.land_identity_view(element_id, view, &a.id)?;
+                }
+            }
             ("onboarding_probe", _, _) => {
                 self.record_probe(
                     job,

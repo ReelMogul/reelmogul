@@ -1109,7 +1109,9 @@ fn migrate(conn: &mut Connection) -> Result<(), CoreError> {
                  slot INTEGER NOT NULL,
                  job_id TEXT REFERENCES generation_jobs(id) ON DELETE SET NULL,
                  asset_id TEXT REFERENCES media_assets(id) ON DELETE SET NULL,
+                 reference_asset_id TEXT REFERENCES media_assets(id) ON DELETE SET NULL,
                  state TEXT NOT NULL DEFAULT 'pending',
+                 error TEXT NOT NULL DEFAULT '',
                  created_at_ms TEXT NOT NULL
              );
              CREATE INDEX idx_casting_candidates_round ON casting_candidates(round_id, slot);
@@ -1124,6 +1126,7 @@ fn migrate(conn: &mut Connection) -> Result<(), CoreError> {
                  job_id TEXT REFERENCES generation_jobs(id) ON DELETE SET NULL,
                  asset_id TEXT REFERENCES media_assets(id) ON DELETE SET NULL,
                  state TEXT NOT NULL DEFAULT 'pending',
+                 error TEXT NOT NULL DEFAULT '',
                  created_at_ms TEXT NOT NULL
              );
              CREATE INDEX idx_voice_auditions_element ON voice_auditions(element_id, created_at_ms);

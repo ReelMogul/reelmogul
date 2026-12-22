@@ -39,7 +39,11 @@ pub use cas::{
     BlobSlice, CasStore, ParsedRange, StoredBlob, parse_byte_range, parse_byte_range_rfc9110,
     read_blob_range, validate_sha256,
 };
-pub use casting::{CastState, CharacterSheet, CharacterTraits};
+pub use casting::{
+    CandidateState, CastMember, CastState, CastWarning, CastingCandidate, CastingRound,
+    CharacterCasting, CharacterSheet, CharacterTraits, SideLine, VoiceAudition, VoiceChoice,
+    VoicePick,
+};
 pub use decide::{DecideRequest, Decision};
 pub use direction::{
     CreativeDirection, DirectionScope, EffectiveDirection, ProjectBible, StylePreset,
@@ -71,6 +75,7 @@ pub use production::{
     UpdateShotRequest, Video, VideoDetail, evaluate_production_guide, parse_screenplay,
 };
 pub use project::{MediaAsset, PingInfo, Project, StudioSettings};
+pub use refpack::ViewRole;
 pub use review::{
     DialogueCheck, DialogueVerdict, FilmMetrics, FilmReview, FilmScores, IssueCategory,
     IssueSource, ReviewCost, ReviewIssue, ReviewOptions, Segment, Severity, ShotReview, ShotSource,

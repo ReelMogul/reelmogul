@@ -88,6 +88,36 @@ The order of what is kept does not change. A character with no reference is
 the one whose face changes, so no character is dropped to keep a second view
 of a place.
 
+## Casting
+
+A character is a Library element; its face is the element's reference images.
+`casting.rs` is the path from a name in a script to a face and a voice every
+shot holds to.
+
+- **Sheet**: the brief as structured traits (`CharacterTraits`) and a cast
+  state: `uncast`, `provisional` (the studio picked so shooting could start),
+  `cast` (the filmmaker chose).
+- **Casting round**: a handful of headshots for the role on a grey seamless,
+  each a `design_reference` job. A round spreads its candidates across
+  different faces inside the brief. Candidates are kept, rejected, or called
+  back: a call-back round re-photographs kept faces, changed only as the
+  round's note says. Casting one makes it the character's face and takes the
+  earlier reference pictures off the character.
+- **Identity views**: three-quarter, profile and full body, made from the cast
+  face by a model that takes reference images, and filed under labels the
+  reference pack reads (`ViewRole`).
+- **Voice audition**: a line of the character's own (the sides) read in one of
+  a speech model's voices. Casting a voice stores it per speech model on a
+  Voice element of the character's own. Voices another character already
+  speaks in are marked.
+- **Cast list and warnings**: what each character lacks (a face, a voice), and
+  for a film, which shots that affects. Warnings advise; they never block.
+
+Recasting a face or a voice marks the stills and takes made with the old one
+to redo. Headshots, views and readings land through `finalize_job`
+(`casting_candidate`, `identity_view.<view>`, `voice_audition`), so one that
+finishes after a restart still takes its place.
+
 ## Audio/video sync
 
 A shot with dialogue can be produced two ways:

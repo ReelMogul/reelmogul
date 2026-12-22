@@ -13,12 +13,16 @@
 
 use std::collections::HashSet;
 
+use serde::{Deserialize, Serialize};
+use specta::Type;
+
 use crate::ai::RefRole;
 use crate::generation::LabeledRef;
 
 /// What a reference image of a character shows, read from the label it was
 /// filed under ("Face, front", "Full body", "Headshot").
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
 pub enum ViewRole {
     FaceFront,
     FaceThreeQuarter,
@@ -29,6 +33,28 @@ pub enum ViewRole {
 }
 
 impl ViewRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FaceFront => "face_front",
+            Self::FaceThreeQuarter => "face_three_quarter",
+            Self::FaceProfile => "face_profile",
+            Self::FullBody => "full_body",
+            Self::Other => "other",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        [
+            Self::FaceFront,
+            Self::FaceThreeQuarter,
+            Self::FaceProfile,
+            Self::FullBody,
+            Self::Other,
+        ]
+        .into_iter()
+        .find(|v| v.as_str() == raw)
+    }
+
     /// The labels Character Studio files identity views under.
     pub const fn label(self) -> &'static str {
         match self {
