@@ -24,8 +24,8 @@
 //!    is accounted for ([`account_for_people`]). Then, across shots, each
 //!    character's appearances are compared with their reference, one
 //!    judgement call each ([`ProductionTask::Decide`]).
-//! 5. Dialogue check: the master's audio is transcribed once and each line is
-//!    compared against the words heard inside its shot.
+//! 5. Dialogue check: each shot with a line is listened to on its own and
+//!    the line is compared against the words heard there.
 //! 6. Voice and pacing, read from the edit's own records with no model:
 //!    one voice per character ([`check_voices`]), rhythm ([`check_pacing`]).
 //!    Scores ([`shot_score`], [`film_score`], and how the film holds
@@ -47,8 +47,8 @@ use specta::Type;
 
 use crate::CoreError;
 use crate::ai::{
-    self, Capability, EstimateUnits, ModelSpec, ProductionTask, RefRole, TranscribeRequest,
-    TranscriptWord,
+    self, Capability, EstimateUnits, ModelSpec, ProductionTask, RefRole, TranscribeOutput,
+    TranscribeRequest, TranscriptWord,
 };
 use crate::decide::DecideRequest;
 use crate::generation::{JobExtras, JobStatus, LabeledRef, Modality, SubmitJobRequest};
@@ -527,7 +527,8 @@ pub struct TranscriptInfo {
     pub word_count: u32,
     pub has_word_timings: bool,
     /// How many stretches of the film were heard separately: one for each
-    /// shot with a line (see [`transcript_spans`]).
+    /// shot with a line (see [`line_stretches`]), and the shots either side
+    /// of a line that was not in its own.
     #[serde(default)]
     pub pieces: u32,
 }
@@ -833,7 +834,9 @@ pub fn normalize_tokens(text: &str) -> Vec<String> {
             continue;
         }
         if let Some(t) = TENS.iter().position(|x| *x == w) {
-            tens = Some(out.len());
+            // "Forty. Two of them left." is forty, then two.
+            let ends_there = word.ends_with(|c: char| !c.is_alphanumeric());
+            tens = (!ends_there).then_some(out.len());
             out.push(((t + 2) * 10).to_string());
             continue;
         }
@@ -881,8 +884,24 @@ const LINE_FOUND_ELSEWHERE: f32 = 0.7;
 /// Similarity at or above which a partly-heard line is garbled, not missing.
 const LINE_GARBLED: f32 = 0.4;
 
-/// The stretches of a film's audio that are transcribed, in seconds: each
-/// shot with a line, on its own, with [`DIALOGUE_PAD_MS`] either side.
+/// One shot's line and where to listen for it, in seconds on the film's
+/// clock.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LineStretch {
+    /// The shot's place among the film's shots.
+    pub shot: usize,
+    pub line: String,
+    /// The shot's own window.
+    pub window: (f64, f64),
+    /// What is listened to: the window with [`DIALOGUE_PAD_MS`] either side.
+    pub span: (f64, f64),
+    /// The shots without a line directly before and after this one. They
+    /// are listened to only when the line is not heard in its own shot.
+    pub before: Option<(f64, f64)>,
+    pub after: Option<(f64, f64)>,
+}
+
+/// Where a film's lines are listened for: each shot with a line, on its own.
 ///
 /// A line is then "heard in its shot" because it was heard in that shot's
 /// audio, whatever the transcriber says about when. Live render 2026-12-22:
@@ -890,19 +909,47 @@ const LINE_GARBLED: f32 = 0.4;
 /// slid early across the music between lines, and three correctly placed
 /// lines were reported misplaced or missing.
 ///
-/// Shots without a line are not listened to. Given music and no speech, a
-/// speech model makes words up (the same day's review had a line of Korean
-/// over the opening shot), and nothing is checked against them.
+/// Shots without a line are not listened to as a matter of course. Given
+/// music and no speech, a speech model makes words up (the same day's review
+/// had a line of Korean over the opening shot). They are listened to when a
+/// line is not in its own shot, to tell out of place from missing.
 ///
-/// `shots` is each shot's window and whether it has a line.
-pub fn transcript_spans(shots: &[(f64, f64, bool)], duration_s: f64) -> Vec<(f64, f64)> {
+/// `shots` is each shot's window and its line (empty for none). A shot the
+/// film ends before is left out: there is nothing of it to hear.
+pub fn line_stretches(shots: &[(f64, f64, &str)], duration_s: f64) -> Vec<LineStretch> {
     let pad = DIALOGUE_PAD_MS as f64 / 1000.0;
-    shots
-        .iter()
-        .filter(|shot| shot.2)
-        .map(|&(start, end, _)| ((start - pad).max(0.0), (end + pad).min(duration_s)))
-        // Too short to hold a word (or to send at all).
-        .filter(|s| s.1 - s.0 >= 0.25)
+    let speaks = |i: usize| !shots[i].2.trim().is_empty();
+    // The run of shots without a line that starts or ends at `i`.
+    let quiet = |mut i: usize, forward: bool| -> Option<(f64, f64)> {
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        loop {
+            i = if forward { i + 1 } else { i.checked_sub(1)? };
+            if i >= shots.len() || speaks(i) {
+                break;
+            }
+            lo = lo.min(shots[i].0);
+            hi = hi.max(shots[i].1.min(duration_s));
+            if !forward && i == 0 {
+                break;
+            }
+        }
+        (hi - lo >= 0.25).then_some((lo, hi))
+    };
+    (0..shots.len())
+        .filter(|&i| speaks(i))
+        .filter_map(|i| {
+            let (start, end, line) = shots[i];
+            let span = ((start - pad).max(0.0), (end + pad).min(duration_s));
+            // Too short to hold a word (or to send at all).
+            (span.1 - span.0 >= 0.25).then(|| LineStretch {
+                shot: i,
+                line: line.trim().to_string(),
+                window: (start, end),
+                span,
+                before: quiet(i, false),
+                after: quiet(i, true),
+            })
+        })
         .collect()
 }
 
@@ -951,36 +998,40 @@ fn wav_span(wav: &[u8], start_s: f64, end_s: f64) -> Option<Vec<u8>> {
 }
 
 /// Puts what was heard in one stretch on the film's clock. Timed words keep
-/// their place within the stretch and never leave it; with no timings, the
-/// words are spread evenly across it.
+/// their place within the stretch and never leave it, however far off the
+/// transcriber's clock runs; with no timings, the words are spread evenly
+/// across it.
 fn place_words(span: (f64, f64), text: &str, words: Vec<TranscriptWord>) -> Vec<TranscriptWord> {
-    let (lo, hi) = (span.0 as f32, span.1 as f32);
+    // Kept clear of the edges: a word on the boundary would belong to no shot.
+    const EDGE: f64 = 0.01;
+    let (lo, hi) = (span.0 + EDGE, (span.1 - EDGE).max(span.0 + EDGE));
+    let at = |s: f64| s.clamp(lo, hi) as f32;
     if !words.is_empty() {
         return words
             .into_iter()
             .map(|w| TranscriptWord {
-                start_s: (lo + w.start_s).clamp(lo, hi),
-                end_s: (lo + w.end_s).clamp(lo, hi),
+                start_s: at(span.0 + f64::from(w.start_s)),
+                end_s: at(span.0 + f64::from(w.end_s)),
                 word: w.word,
             })
             .collect();
     }
     let said: Vec<&str> = text.split_whitespace().collect();
-    let each = (hi - lo) / said.len().max(1) as f32;
+    let each = (hi - lo) / said.len().max(1) as f64;
     said.iter()
         .enumerate()
         .map(|(i, w)| TranscriptWord {
             word: (*w).to_string(),
-            start_s: lo + each * i as f32,
-            end_s: lo + each * (i + 1) as f32,
+            start_s: at(lo + each * i as f64),
+            end_s: at(lo + each * (i + 1) as f64),
         })
         .collect()
 }
 
 /// Checks one scripted line against the transcript. With word timings, only
 /// words whose midpoint lies inside the shot window ± [`DIALOGUE_PAD_MS`]
-/// count; if the line is not there, a sliding search over the whole
-/// transcript tells "misplaced" from "missing". Without timings the line is
+/// count; if the line is not there, a sliding search over everything that
+/// was heard tells "misplaced" from "missing". Without timings the line is
 /// compared against the whole transcript and timing is unknown.
 pub fn check_dialogue_line(
     speaker: &str,
@@ -1036,10 +1087,12 @@ pub fn check_dialogue_line(
     let verdict = if sim >= LINE_OK {
         DialogueVerdict::Ok
     } else {
-        // Best-matching run of words anywhere in the film, timed from the
-        // first of them that belongs to the line.
+        // Best-matching run of words anywhere in the film. It is somewhere
+        // else when most of its words that belong to the line lie outside
+        // this shot: a run that only borrows the last word of the shot
+        // before is not.
         let span = exp.len() + 2;
-        let mut best: (f32, f64) = (0.0, 0.0);
+        let mut best: (f32, Option<f64>) = (0.0, None);
         for i in 0..words.len() {
             let end = (i + span).min(words.len());
             let run = &words[i..end];
@@ -1051,16 +1104,28 @@ pub fn check_dialogue_line(
             );
             let s = token_match_ratio(&exp, &toks);
             if s > best.0 {
-                let first = run
+                let (mut outside, mut inside, mut first_outside) = (0, 0, None);
+                for w in run
                     .iter()
-                    .find(|w| normalize_tokens(&w.word).iter().any(|t| exp.contains(t)))
-                    .unwrap_or(&run[0]);
-                best = (s, f64::from(first.start_s));
+                    .filter(|w| normalize_tokens(&w.word).iter().any(|t| exp.contains(t)))
+                {
+                    let mid = f64::from(w.start_s + w.end_s) / 2.0;
+                    if mid >= lo && mid < hi {
+                        inside += 1;
+                    } else {
+                        outside += 1;
+                        first_outside.get_or_insert(f64::from(w.start_s));
+                    }
+                }
+                best = (s, first_outside.filter(|_| outside > inside));
             }
         }
         // Misplaced only when it is somewhere else, and better heard there.
-        if best.0 >= LINE_FOUND_ELSEWHERE && best.0 > sim && (best.1 < lo || best.1 >= hi) {
-            found_at_s = Some(best.1);
+        if let Some(at) = best
+            .1
+            .filter(|_| best.0 >= LINE_FOUND_ELSEWHERE && best.0 > sim)
+        {
+            found_at_s = Some(at);
             DialogueVerdict::Misplaced
         } else if sim >= LINE_GARBLED {
             DialogueVerdict::Garbled
@@ -1886,17 +1951,13 @@ fn mentions(hay_lower: &str, name: &str) -> bool {
     false
 }
 
-/// Characters a shot calls for. Once the scene plan has decided who is on
-/// screen, those are the characters it linked: the action text a shot
-/// carries describes the whole beat, and names people the camera is not on.
-/// Until then, whoever the description and the on-screen speaker name.
+/// Characters (and creatures) a shot calls for. Once the scene plan has
+/// decided who is on screen, the characters are those it linked: the action
+/// text a shot carries describes the whole beat, and names people the camera
+/// is not on. Until then, whoever the description and the on-screen speaker
+/// name.
 fn named_characters<'a>(shot: &Shot, characters: &'a [LibraryElement]) -> Vec<&'a LibraryElement> {
-    if shot.plan_source == "scene_plan" {
-        return characters
-            .iter()
-            .filter(|c| shot.linked_element_ids.contains(&c.id))
-            .collect();
-    }
+    let planned = shot.plan_source == "scene_plan";
     let mut hay = format!("{} {}", shot.title, shot.description);
     if !shot.dialogue_speaker.trim().is_empty() && !is_off_screen_speaker(&shot.dialogue_speaker) {
         hay.push(' ');
@@ -1905,7 +1966,15 @@ fn named_characters<'a>(shot: &Shot, characters: &'a [LibraryElement]) -> Vec<&'
     let hay = hay.to_lowercase();
     characters
         .iter()
-        .filter(|c| mentions(&hay, &c.name))
+        .filter(|c| {
+            // The plan places characters only; anything else it had no say
+            // over (a creature) is still read out of the text.
+            if planned && c.kind == ElementKind::Character {
+                shot.linked_element_ids.contains(&c.id)
+            } else {
+                mentions(&hay, &c.name)
+            }
+        })
         .collect()
 }
 
@@ -2716,22 +2785,23 @@ impl StudioStore {
         let mut words: Vec<TranscriptWord> = Vec::new();
         // Only the shots with a line are listened to; a film with none is
         // not transcribed at all.
-        let spans = transcript_spans(
-            &detail
-                .shots
-                .iter()
-                .zip(&windows)
-                .map(|(shot, w)| {
-                    (
-                        ms_to_secs(w.start_ms),
-                        ms_to_secs(w.end_ms),
-                        !shot.dialogue_line.trim().is_empty(),
-                    )
-                })
-                .collect::<Vec<_>>(),
-            duration_s,
-        );
-        if let Some(audio) = media.audio.as_ref().filter(|_| !spans.is_empty()) {
+        let lines: Vec<(f64, f64, &str)> = detail
+            .shots
+            .iter()
+            .zip(&windows)
+            .map(|(shot, w)| {
+                (
+                    ms_to_secs(w.start_ms),
+                    ms_to_secs(w.end_ms),
+                    shot.dialogue_line.as_str(),
+                )
+            })
+            .collect();
+        let stretches = line_stretches(&lines, duration_s);
+        // The shots whose lines were listened for. A line nobody listened
+        // for is not reported as not heard.
+        let mut listened: Vec<usize> = Vec::new();
+        if let Some(audio) = media.audio.as_ref().filter(|_| !stretches.is_empty()) {
             match audio {
                 Err(e) => notes.push(format!("transcription unavailable: {e}")),
                 Ok(wav) => match self
@@ -2741,20 +2811,39 @@ impl StudioStore {
                         video_id,
                         wav,
                         duration_s,
-                        &spans,
+                        &stretches,
                         opts.confirm_paid,
                     )
                     .await
                 {
                     Err(e) => notes.push(format!("transcription unavailable: {e}")),
-                    Ok((info, w, cents, unknown)) => {
-                        cost.transcription_cents = cents;
-                        cost.cents += cents;
-                        cost.unknown |= unknown;
-                        words = w;
-                        transcript = Some(info);
+                    Ok(heard) => {
+                        cost.transcription_cents = heard.cents;
+                        cost.cents += heard.cents;
+                        cost.unknown |= heard.cost_unknown;
+                        notes.extend(heard.note);
+                        words = heard.words;
+                        listened = heard.shots;
+                        transcript = Some(heard.info);
                     }
                 },
+            }
+        }
+        if media.audio.is_some() {
+            let past_the_end: Vec<String> = detail
+                .shots
+                .iter()
+                .enumerate()
+                .filter(|(i, shot)| {
+                    !shot.dialogue_line.trim().is_empty() && !stretches.iter().any(|s| s.shot == *i)
+                })
+                .map(|(_, shot)| shot.shot_number.to_string())
+                .collect();
+            if !past_the_end.is_empty() {
+                notes.push(format!(
+                    "the film ends before shot {}: its line was not listened for",
+                    past_the_end.join(", ")
+                ));
             }
         }
 
@@ -2873,7 +2962,7 @@ impl StudioStore {
             if has_dialogue {
                 let speaker = clean_speaker(&shot.dialogue_speaker);
                 let audio_source = dialogue_audio_source(shot, &takes, selected_video[i]);
-                if let Some(t) = &transcript {
+                if let Some(t) = transcript.as_ref().filter(|_| listened.contains(&i)) {
                     let check = check_dialogue_line(
                         &speaker,
                         &shot.dialogue_line,
@@ -3830,11 +3919,16 @@ impl StudioStore {
         })
     }
 
-    /// Transcribes the film's audio stretch by stretch (see
-    /// [`transcript_spans`]), each a job on the ledger
-    /// ([`ProductionTask::Transcribe`], `target_kind` `review_transcript`),
-    /// all with the first model that answers. The words come back on the
-    /// film's clock.
+    /// Listens for the film's lines, shot by shot (see [`line_stretches`]),
+    /// as one job on the ledger ([`ProductionTask::Transcribe`],
+    /// `target_kind` `review_transcript`). The words come back on the film's
+    /// clock. With no stretches, or audio that cannot be cut up, the film is
+    /// heard whole.
+    ///
+    /// A service with an account problem is passed over for the next one,
+    /// as long as nothing has been heard yet. Once listening is under way a
+    /// failure ends it: what was heard is kept and paid for, and the result
+    /// says which shots were not listened to.
     #[allow(clippy::too_many_arguments)]
     async fn transcribe_master(
         &self,
@@ -3843,86 +3937,15 @@ impl StudioStore {
         video_id: &str,
         wav: &[u8],
         duration_s: f64,
-        spans: &[(f64, f64)],
+        stretches: &[LineStretch],
         confirm_paid: bool,
-    ) -> Result<Heard, CoreError> {
-        // Audio that cannot be cut up is heard whole, as one stretch.
-        let cut: Option<Vec<Stretch>> = spans
-            .iter()
-            .map(|s| wav_span(wav, s.0, s.1).map(|piece| (*s, piece)))
-            .collect();
-        let pieces = match cut {
-            Some(pieces) if !pieces.is_empty() => pieces,
-            _ => vec![((0.0, duration_s), wav.to_vec())],
-        };
-        let mut model: Option<ModelSpec> = None;
-        let mut info: Option<TranscriptInfo> = None;
-        let mut words: Vec<TranscriptWord> = Vec::new();
-        let (mut cents, mut unknown) = (0, false);
-        for (span, piece) in &pieces {
-            let seconds = span.1 - span.0;
-            let (heard, said, c, u) = match &model {
-                Some(spec) => {
-                    self.transcribe_with(
-                        secrets,
-                        spec,
-                        (project_id, video_id),
-                        piece,
-                        seconds,
-                        confirm_paid,
-                    )
-                    .await?
-                }
-                None => {
-                    let (spec, done) = self
-                        .transcribe_first(
-                            secrets,
-                            project_id,
-                            video_id,
-                            piece,
-                            seconds,
-                            confirm_paid,
-                        )
-                        .await?;
-                    model = Some(spec);
-                    done
-                }
-            };
-            cents += c;
-            unknown |= u;
-            words.extend(place_words(*span, &heard.text, said));
-            info = Some(match info.take() {
-                None => heard,
-                Some(mut all) => {
-                    if !heard.text.is_empty() {
-                        if !all.text.is_empty() {
-                            all.text.push(' ');
-                        }
-                        all.text.push_str(&heard.text);
-                    }
-                    all.has_word_timings |= heard.has_word_timings;
-                    all
-                }
-            });
+    ) -> Result<Listening, CoreError> {
+        if wav.len() > MAX_TRANSCRIBE_BYTES {
+            return Err(CoreError::InvalidInput(format!(
+                "film audio is {} MB, over the transcription upload limit",
+                wav.len() / (1024 * 1024)
+            )));
         }
-        let mut info =
-            info.ok_or_else(|| CoreError::NotFound("the film has no audio to hear".into()))?;
-        info.word_count = words.len() as u32;
-        info.pieces = pieces.len() as u32;
-        Ok((info, words, cents, unknown))
-    }
-
-    /// Transcribes one stretch with the best transcriber that will take it,
-    /// and says which that was.
-    async fn transcribe_first(
-        &self,
-        secrets: &SecretStore,
-        project_id: &str,
-        video_id: &str,
-        wav: &[u8],
-        duration_s: f64,
-        confirm_paid: bool,
-    ) -> Result<(ModelSpec, Heard), CoreError> {
         let models = self.connected_models(secrets)?;
         let routed = self
             .stored_route(ProductionTask::Transcribe)?
@@ -3944,17 +3967,18 @@ impl StudioStore {
                 continue;
             }
             match self
-                .transcribe_with(
+                .listen_with(
                     secrets,
                     &spec,
                     (project_id, video_id),
                     wav,
                     duration_s,
+                    stretches,
                     confirm_paid,
                 )
                 .await
             {
-                Ok(done) => return Ok((spec, done)),
+                Ok(done) => return Ok(done),
                 Err(err) => {
                     let msg = err.to_string();
                     match ai::failure_kind_of(&msg)
@@ -3973,28 +3997,33 @@ impl StudioStore {
         Err(last_err.unwrap_or_else(|| CoreError::NotFound("no transcription model left".into())))
     }
 
-    async fn transcribe_with(
+    /// Listens with one model. An error means nothing was heard.
+    #[allow(clippy::too_many_arguments)]
+    async fn listen_with(
         &self,
         secrets: &SecretStore,
         spec: &ModelSpec,
         (project_id, video_id): (&str, &str),
         wav: &[u8],
         duration_s: f64,
+        stretches: &[LineStretch],
         confirm_paid: bool,
-    ) -> Result<Heard, CoreError> {
-        if wav.len() > MAX_TRANSCRIBE_BYTES {
-            return Err(CoreError::InvalidInput(format!(
-                "film audio is {} MB, over the transcription upload limit",
-                wav.len() / (1024 * 1024)
-            )));
-        }
-        let est = ai::estimate_cents(
-            spec,
-            EstimateUnits {
-                seconds: duration_s as f32,
-                ..EstimateUnits::default()
-            },
-        );
+    ) -> Result<Listening, CoreError> {
+        let cuts_up = !stretches.is_empty() && wav_span(wav, 0.0, duration_s).is_some();
+        let seconds: f64 = if cuts_up {
+            stretches.iter().map(|s| s.span.1 - s.span.0).sum()
+        } else {
+            duration_s
+        };
+        let estimate = |seconds: f64| {
+            ai::estimate_cents(
+                spec,
+                EstimateUnits {
+                    seconds: seconds as f32,
+                    ..EstimateUnits::default()
+                },
+            )
+        };
         let ctx = self.provider_ctx(&spec.provider_id, secrets)?;
         // The job row is where the budget is checked and the spend recorded.
         let job_id = self.begin_ledgered_job(
@@ -4005,58 +4034,189 @@ impl StudioStore {
                 confirm_paid,
                 ..SubmitJobRequest::new(
                     ProductionTask::Transcribe,
-                    format!("Transcribe the film's audio ({duration_s:.1} s)"),
+                    if cuts_up {
+                        format!(
+                            "Listen for the film's lines ({} shots, {seconds:.1} s)",
+                            stretches.len()
+                        )
+                    } else {
+                        format!("Transcribe the film's audio ({duration_s:.1} s)")
+                    },
                 )
             },
             ProductionTask::Transcribe,
             spec,
-            est,
+            estimate(seconds),
         )?;
-        let sent = ai::transcribe(
-            &ctx,
-            spec,
-            &TranscribeRequest {
-                audio: wav.to_vec(),
-                mime_type: "audio/wav".into(),
-                filename: "film.wav".into(),
-                language: None,
-                // No vocabulary hint: Whisper treats the prompt as preceding
-                // speech and echoed "JONAS, MARA." into pauses (first live
-                // review), which polluted the dialogue match.
-                prompt: None,
-            },
-        )
-        .await;
-        let out = match sent {
-            Ok(out) => out,
-            Err(err) => {
-                self.finish_ledgered_job(&job_id, Err(&err), ctx.api_key.as_deref())?;
-                return Err(err);
+        let hear = async |audio: Vec<u8>| {
+            ai::transcribe(
+                &ctx,
+                spec,
+                &TranscribeRequest {
+                    audio,
+                    mime_type: "audio/wav".into(),
+                    filename: "film.wav".into(),
+                    language: None,
+                    // No vocabulary hint: Whisper treats the prompt as
+                    // preceding speech and echoed "JONAS, MARA." into pauses
+                    // (first live review), which polluted the dialogue match.
+                    prompt: None,
+                },
+            )
+            .await
+        };
+
+        let mut ear = Ear::default();
+        let mut shots: Vec<usize> = Vec::new();
+        let mut failed: Option<CoreError> = None;
+        if cuts_up {
+            // Shots without a line already listened to, for a line before.
+            let mut around: Vec<(f64, f64)> = Vec::new();
+            'lines: for s in stretches {
+                let Some(piece) = wav_span(wav, s.span.0, s.span.1) else {
+                    continue;
+                };
+                let own = match hear(piece).await {
+                    Ok(out) => ear.take(out, s.span, true),
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                };
+                shots.push(s.shot);
+                let there = check_dialogue_line("", &s.line, &own, "", s.window.0, s.window.1);
+                if there.verdict == DialogueVerdict::Ok {
+                    continue;
+                }
+                // Not in its own shot: out of place, or not there at all?
+                for span in [s.before, s.after].into_iter().flatten() {
+                    if around.contains(&span) {
+                        continue;
+                    }
+                    let Some(piece) = wav_span(wav, span.0, span.1) else {
+                        continue;
+                    };
+                    match hear(piece).await {
+                        // Kept out of the transcript: over music alone a
+                        // speech model makes words up.
+                        Ok(out) => {
+                            ear.take(out, span, false);
+                            around.push(span);
+                        }
+                        Err(e) => {
+                            failed = Some(e);
+                            break 'lines;
+                        }
+                    }
+                }
             }
-        };
-        let (cents, unknown) = match out.cost_usd {
-            Some(usd) => (usd_cents(usd), false),
-            None => (est, est > 0),
-        };
-        self.finish_ledgered_job(&job_id, Ok((out.text.trim(), cents, unknown)), None)?;
-        let info = TranscriptInfo {
-            provider: spec.provider_id.clone(),
-            model: out.model.clone(),
-            text: out.text.trim().to_string(),
-            word_count: out.words.len() as u32,
-            has_word_timings: !out.words.is_empty(),
-            pieces: 1,
-        };
-        Ok((info, out.words, cents, unknown))
+        } else {
+            match hear(wav.to_vec()).await {
+                Ok(out) => {
+                    ear.take(out, (0.0, duration_s), true);
+                    shots.extend(stretches.iter().map(|s| s.shot));
+                }
+                Err(e) => failed = Some(e),
+            }
+        }
+
+        if ear.pieces == 0
+            && let Some(err) = failed
+        {
+            self.finish_ledgered_job(&job_id, Err(&err), ctx.api_key.as_deref())?;
+            return Err(err);
+        }
+        // What the service said it cost, plus its list price for whatever
+        // it did not put a figure on. Summed before rounding: a few seconds
+        // of speech is a small fraction of a cent.
+        let unpriced = estimate(ear.unpriced_s);
+        let cents = usd_cents(ear.usd) + unpriced;
+        let cost_unknown = unpriced > 0;
+        let text = ear.text.trim().to_string();
+        self.finish_ledgered_job(&job_id, Ok((&text, cents, cost_unknown)), None)?;
+        let note = failed.map(|err| {
+            format!(
+                "the lines of {} of {} shots were listened for before the speech service stopped: {err}",
+                shots.len(),
+                stretches.len(),
+            )
+        });
+        Ok(Listening {
+            info: TranscriptInfo {
+                provider: spec.provider_id.clone(),
+                model: ear.model.unwrap_or_else(|| spec.model_id.clone()),
+                text,
+                word_count: ear.words.len() as u32,
+                has_word_timings: ear.timed,
+                pieces: ear.pieces,
+            },
+            words: ear.words,
+            cents,
+            cost_unknown,
+            shots,
+            note,
+        })
     }
 }
 
-/// A transcript, its words, what it cost in cents, and whether that cost is
-/// an estimate.
-type Heard = (TranscriptInfo, Vec<TranscriptWord>, u32, bool);
+/// What listening to a film came to.
+#[derive(Debug)]
+struct Listening {
+    info: TranscriptInfo,
+    /// Every word heard, on the film's clock.
+    words: Vec<TranscriptWord>,
+    cents: u32,
+    /// Part of `cents` is the list price, not a figure from the service.
+    cost_unknown: bool,
+    /// The shots, by their place in the film, whose lines were listened for.
+    shots: Vec<usize>,
+    /// Set when the service stopped part way: what was not listened to.
+    note: Option<String>,
+}
 
-/// A stretch of the film, in seconds, and its audio as a WAV of its own.
-type Stretch = ((f64, f64), Vec<u8>);
+/// Collects what is heard, stretch by stretch.
+#[derive(Default)]
+struct Ear {
+    text: String,
+    words: Vec<TranscriptWord>,
+    model: Option<String>,
+    timed: bool,
+    pieces: u32,
+    usd: f64,
+    /// Seconds the service put no price on.
+    unpriced_s: f64,
+}
+
+impl Ear {
+    /// Takes in one stretch. Returns its words on the film's clock.
+    /// `scripted` is false for a stretch no line belongs to: its words can
+    /// be searched but stay out of the transcript.
+    fn take(
+        &mut self,
+        out: TranscribeOutput,
+        span: (f64, f64),
+        scripted: bool,
+    ) -> Vec<TranscriptWord> {
+        self.pieces += 1;
+        self.timed |= !out.words.is_empty();
+        self.model.get_or_insert(out.model);
+        match out.cost_usd {
+            Some(usd) if usd.is_finite() && usd > 0.0 => self.usd += usd,
+            Some(_) => {}
+            None => self.unpriced_s += span.1 - span.0,
+        }
+        let said = out.text.trim();
+        if scripted && !said.is_empty() {
+            if !self.text.is_empty() {
+                self.text.push(' ');
+            }
+            self.text.push_str(said);
+        }
+        let placed = place_words(span, said, out.words);
+        self.words.extend(placed.iter().cloned());
+        placed
+    }
+}
 
 struct CritiqueOutcome {
     job_id: String,
@@ -4847,6 +5007,27 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
         };
         let cause = likely_cause(IssueCategory::Identity, &facts).unwrap_or_default();
         assert!(!cause.contains("not linked"), "{cause}");
+
+        // The plan places characters only. A creature the text names is
+        // still called for.
+        let hound = store
+            .create_library_element(crate::library::CreateElementRequest {
+                project_id: Some(proj.id.clone()),
+                kind: ElementKind::Creature,
+                name: "THE HOUND".into(),
+                description: String::new(),
+                prompt_notes: String::new(),
+                initial_asset_ids: Vec::new(),
+            })
+            .expect("element");
+        let mut everyone = cast.clone();
+        everyone.push(hound);
+        close_up.description = "Mara speaks. The hound lifts its head.".into();
+        let named: Vec<&str> = named_characters(&close_up, &everyone)
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(named, ["MARA", "THE HOUND"]);
     }
 
     #[test]
@@ -4898,22 +5079,22 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
         let proj = store.create_project("Harbor Light").expect("project");
         let before = store.get_budget_summary().expect("budget");
 
-        let (info, words, cents, unknown) = store
+        let heard = store
             .transcribe_master(
                 &secrets,
                 &proj.id,
                 "video_1",
                 b"RIFF-not-really",
                 100.0,
-                &[(0.0, 100.0)],
+                &[],
                 false,
             )
             .await
             .expect("transcript");
-        assert_eq!(info.text, "We're late.");
-        assert_eq!(words.len(), 2);
+        assert_eq!(heard.info.text, "We're late.");
+        assert_eq!(heard.words.len(), 2);
         // whisper-1 is $0.006 a minute: 100 seconds is one cent.
-        assert_eq!((cents, unknown), (1, false));
+        assert_eq!((heard.cents, heard.cost_unknown), (1, false));
 
         let jobs = store.list_jobs(Some(&proj.id), 10).expect("jobs");
         assert_eq!(jobs.len(), 1, "{jobs:#?}");
@@ -4942,7 +5123,7 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
                 "video_1",
                 b"RIFF-not-really",
                 100.0,
-                &[(0.0, 100.0)],
+                &[],
                 false,
             )
             .await
@@ -4992,6 +5173,11 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
         );
         // Not everything with a number in it is a number.
         assert_eq!(normalize_tokens("someone"), ["someone"]);
+        // A full stop ends the number.
+        assert_eq!(
+            normalize_tokens("I said forty. Two of them left."),
+            ["i", "said", "40", "2", "of", "them", "left"]
+        );
     }
 
     #[test]
@@ -5014,37 +5200,56 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
         );
         assert_eq!(c.verdict, DialogueVerdict::Garbled, "{c:?}");
         assert_eq!(c.found_at_s, None);
+
+        // Nor when that word happens to be one of the line's own.
+        let w = words(&[("you", 3.0), ("go", 4.2), ("ahead", 4.5), ("now.", 4.8)]);
+        let c = check_dialogue_line("JONAS", "You go ahead now.", &w, "", 4.0, 6.0);
+        assert_eq!(c.verdict, DialogueVerdict::Garbled, "{c:?}");
+        assert_eq!(c.found_at_s, None);
     }
 
     #[test]
     fn the_film_is_heard_shot_by_shot() {
         // Harbor Light's first six shots: lines in the third and the fifth.
         let shots = [
-            (0.0, 2.5, false),
-            (2.5, 4.5, false),
-            (4.5, 6.5, true),
-            (6.5, 8.5, false),
-            (8.5, 12.0, true),
-            (12.0, 14.5, false),
+            (0.0, 2.5, ""),
+            (2.5, 4.5, ""),
+            (4.5, 6.5, "Nothing out there, Jonas."),
+            (6.5, 8.5, ""),
+            (8.5, 12.0, "That's a K."),
+            (12.0, 14.5, ""),
         ];
-        let spans = transcript_spans(&shots, 14.5);
+        let near =
+            |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6;
+        let got = line_stretches(&shots, 14.5);
         // Only the shots with a line: over music alone a speech model makes
         // words up.
-        let want = [(4.2, 6.8), (8.2, 12.3)];
-        assert_eq!(spans.len(), want.len(), "{spans:?}");
-        for (got, want) in spans.iter().zip(want) {
-            assert!(
-                (got.0 - want.0).abs() < 1e-6 && (got.1 - want.1).abs() < 1e-6,
-                "{spans:?}"
-            );
-        }
-        // Lines back to back keep a stretch each; nothing spills past the film.
-        let talk = transcript_spans(&[(0.0, 2.0, true), (2.0, 4.0, true)], 4.0);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!((got[0].shot, got[1].shot), (2, 4));
+        assert_eq!(got[0].line, "Nothing out there, Jonas.");
+        assert!(
+            near(got[0].window, (4.5, 6.5)) && near(got[0].span, (4.2, 6.8)),
+            "{got:?}"
+        );
+        assert!(near(got[1].span, (8.2, 12.3)), "{got:?}");
+        // The shots without a line either side are where a line that is not
+        // in its own shot is looked for.
+        assert!(near(got[0].before.unwrap(), (0.0, 4.5)), "{got:?}");
+        assert!(near(got[0].after.unwrap(), (6.5, 8.5)), "{got:?}");
+        assert!(near(got[1].before.unwrap(), (6.5, 8.5)), "{got:?}");
+        assert!(near(got[1].after.unwrap(), (12.0, 14.5)), "{got:?}");
+        // Lines back to back keep a stretch each, with nothing between;
+        // nothing spills past the film.
+        let talk = line_stretches(&[(0.0, 2.0, "Yes."), (2.0, 4.0, "No.")], 4.0);
         assert_eq!(talk.len(), 2);
-        assert_eq!((talk[0].0, talk[1].1), (0.0, 4.0));
+        assert_eq!((talk[0].span.0, talk[1].span.1), (0.0, 4.0));
+        assert!(talk[0].before.is_none() && talk[0].after.is_none() && talk[1].before.is_none());
         // With no lines there is nothing to listen for.
-        assert!(transcript_spans(&[(0.0, 9.0, false)], 9.0).is_empty());
-        assert!(transcript_spans(&[], 9.0).is_empty());
+        assert!(line_stretches(&[(0.0, 9.0, " ")], 9.0).is_empty());
+        assert!(line_stretches(&[], 9.0).is_empty());
+        // A shot the film ends before cannot be listened to.
+        let cut_short = line_stretches(&[(0.0, 4.0, "Yes."), (4.0, 6.0, "No.")], 3.9);
+        assert_eq!(cut_short.len(), 1, "{cut_short:?}");
 
         // A stretch is cut out as a WAV of its own, of the right length.
         let wav = silent_wav(10);
@@ -5058,64 +5263,93 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
         assert!(wav_span(b"RIFF-not-really", 0.0, 1.0).is_none());
 
         // Words keep their place inside the stretch and cannot leave it,
-        // however far off the transcriber's clock is.
+        // however far off the transcriber's clock is: a word timed past the
+        // end still counts for the shot.
         let said = |w: &str, a: f32, b: f32| TranscriptWord {
             word: w.into(),
             start_s: a,
             end_s: b,
         };
-        let placed = place_words(
-            (8.2, 12.3),
-            "That's a K.",
-            vec![said("That's", 0.4, 0.7), said("K.", 30.0, 31.0)],
-        );
-        assert!((placed[0].start_s - 8.6).abs() < 1e-3);
-        assert!((placed[1].start_s - 12.3).abs() < 1e-3);
+        for span in [(8.2, 12.3), (4.2, 6.8), (1.7, 4.3), (0.0, 3.8)] {
+            let placed = place_words(
+                span,
+                "That's a K.",
+                vec![
+                    said("That's", 0.0, 0.0),
+                    said("a", 0.4, 0.7),
+                    said("K.", 30.0, 31.0),
+                ],
+            );
+            let c = check_dialogue_line(
+                "MARA",
+                "That's a K.",
+                &placed,
+                "That's a K.",
+                span.0 + 0.3,
+                span.1 - 0.3,
+            );
+            assert_eq!(c.verdict, DialogueVerdict::Ok, "{span:?} {placed:?}");
+            assert!((c.similarity - 1.0).abs() < 1e-6, "{span:?} {c:?}");
+        }
         // With no timings, they are spread across it.
         let spread = place_words((4.0, 6.0), "Nothing out there, Jonas.", Vec::new());
         assert_eq!(spread.len(), 4);
-        assert!((spread[0].start_s - 4.0).abs() < 1e-3 && (spread[3].end_s - 6.0).abs() < 1e-3);
+        assert!(
+            spread[0].start_s >= 4.0 && spread[3].end_s <= 6.0,
+            "{spread:?}"
+        );
+        assert!(spread[1].start_s > spread[0].start_s);
     }
 
-    /// Live render 2026-12-22: one transcript of the whole film put the
-    /// second line right after the first, three seconds before its shot, and
-    /// the review called a correctly placed line misplaced. Heard shot by
-    /// shot, a line is where its audio is.
-    #[tokio::test]
-    async fn a_line_is_placed_by_the_stretch_it_was_heard_in() {
+    /// A speech service that hears each request's words in turn, every word
+    /// "at" one second in: its clock is no use.
+    async fn hearing(
+        answers: Vec<Result<&str, u16>>,
+    ) -> (
+        tempfile::TempDir,
+        StudioStore,
+        SecretStore,
+        String,
+        crate::ai::mock::MockProvider,
+    ) {
         use crate::ai::mock::{MockProvider, MockRoute};
         let dir = tempfile::TempDir::new().expect("temp dir");
         let store = StudioStore::open_in_dir(dir.path().join("studio")).expect("store");
         store.set_demo_providers(false);
         let secrets = SecretStore::isolated_file(dir.path().join("secrets.env"));
-        // A transcriber whose clock is useless: every word "at" 0.1 s.
-        let heard = |text: &str| {
-            let words: Vec<serde_json::Value> = text
-                .split_whitespace()
-                .map(|w| json!({"word": w, "start": 0.1, "end": 0.2}))
-                .collect();
-            MockRoute::json(
-                "POST",
-                "/v1/audio/transcriptions",
-                200,
-                json!({"task": "transcribe", "duration": 3.0, "text": text, "words": words}),
-            )
-            .times(1)
-        };
-        let openai = MockProvider::start(vec![
-            MockRoute::json(
-                "GET",
-                "/v1/models",
-                200,
-                json!({"object": "list", "data": [
-                    {"id": "whisper-1", "object": "model", "owned_by": "openai"},
-                    {"id": "gpt-6.2-sol", "object": "model", "owned_by": "openai"}
-                ]}),
-            ),
-            heard("Nothing out there, Jonas."),
-            heard("That's a K. The light's telling her to go ahead."),
-        ])
-        .await;
+        let mut routes = vec![MockRoute::json(
+            "GET",
+            "/v1/models",
+            200,
+            json!({"object": "list", "data": [
+                {"id": "whisper-1", "object": "model", "owned_by": "openai"},
+                {"id": "gpt-6.2-sol", "object": "model", "owned_by": "openai"}
+            ]}),
+        )];
+        for answer in answers {
+            routes.push(match answer {
+                Ok(text) => {
+                    let words: Vec<serde_json::Value> = text
+                        .split_whitespace()
+                        .map(|w| json!({"word": w, "start": 1.0, "end": 1.1}))
+                        .collect();
+                    MockRoute::json(
+                        "POST",
+                        "/v1/audio/transcriptions",
+                        200,
+                        json!({"task": "transcribe", "duration": 3.0, "text": text, "words": words}),
+                    )
+                    .times(1)
+                }
+                Err(status) => MockRoute::json(
+                    "POST",
+                    "/v1/audio/transcriptions",
+                    status,
+                    json!({"error": {"message": "The server had an error."}}),
+                ),
+            });
+        }
+        let openai = MockProvider::start(routes).await;
         store
             .set_base_url_override("openai", &format!("{}/v1", openai.base_url))
             .unwrap();
@@ -5124,67 +5358,151 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
             .await
             .expect("connects");
         let proj = store.create_project("Harbor Light").expect("project");
-        let spans = transcript_spans(
+        (dir, store, secrets, proj.id, openai)
+    }
+
+    const FIRST_LINE: &str = "Nothing out there, Jonas.";
+    const SECOND_LINE: &str = "That's a K. The light's telling her to go ahead.";
+
+    fn two_lines() -> Vec<LineStretch> {
+        line_stretches(
             &[
-                (0.0, 4.5, false),
-                (4.5, 6.5, true),
-                (6.5, 8.5, false),
-                (8.5, 12.0, true),
+                (0.0, 4.5, ""),
+                (4.5, 6.5, FIRST_LINE),
+                (6.5, 8.5, ""),
+                (8.5, 12.0, SECOND_LINE),
             ],
             12.0,
-        );
-        let (info, words, _cents, _unknown) = store
+        )
+    }
+
+    /// Live render 2026-12-22: one transcript of the whole film put the
+    /// second line right after the first, three seconds before its shot, and
+    /// the review called a correctly placed line misplaced. Heard shot by
+    /// shot, a line is where its audio is.
+    #[tokio::test]
+    async fn a_line_is_placed_by_the_stretch_it_was_heard_in() {
+        let (_dir, store, secrets, project, openai) =
+            hearing(vec![Ok(FIRST_LINE), Ok(SECOND_LINE)]).await;
+        let heard = store
             .transcribe_master(
                 &secrets,
-                &proj.id,
+                &project,
                 "video_1",
                 &silent_wav(12),
                 12.0,
-                &spans,
+                &two_lines(),
                 false,
             )
             .await
             .expect("transcript");
-        assert_eq!(info.pieces, 2);
-        assert_eq!(
-            info.text,
-            "Nothing out there, Jonas. That's a K. The light's telling her to go ahead."
-        );
+        assert_eq!(heard.info.pieces, 2);
+        assert_eq!(heard.info.text, format!("{FIRST_LINE} {SECOND_LINE}"));
+        assert_eq!(heard.shots, [1, 3]);
+        assert_eq!(heard.note, None);
         assert_eq!(openai.requests_to("/v1/audio/transcriptions").len(), 2);
-        assert_eq!(store.list_jobs(Some(&proj.id), 10).expect("jobs").len(), 2);
+        // One job, and one cent, for the film: whisper-1 is $0.006 a minute
+        // and under seven seconds were sent.
+        let jobs = store.list_jobs(Some(&project), 10).expect("jobs");
+        assert_eq!(jobs.len(), 1, "{jobs:#?}");
+        assert_eq!(jobs[0].actual_cost_cents, Some(1));
+        assert_eq!((heard.cents, heard.cost_unknown), (1, false));
 
-        let first = check_dialogue_line(
-            "MARA",
-            "Nothing out there, Jonas.",
-            &words,
-            &info.text,
-            4.5,
-            6.5,
-        );
+        let check = |line: &str, a: f64, b: f64| {
+            check_dialogue_line("MARA", line, &heard.words, &heard.info.text, a, b)
+        };
+        let first = check(FIRST_LINE, 4.5, 6.5);
         assert_eq!(first.verdict, DialogueVerdict::Ok, "{first:?}");
-        let second = check_dialogue_line(
-            "MARA",
-            "That's a K. The light's telling her to go ahead.",
-            &words,
-            &info.text,
-            8.5,
-            12.0,
-        );
+        let second = check(SECOND_LINE, 8.5, 12.0);
         assert_eq!(second.verdict, DialogueVerdict::Ok, "{second:?}");
         // A line that really is in another shot is still caught.
-        let elsewhere = check_dialogue_line(
-            "MARA",
-            "Nothing out there, Jonas.",
-            &words,
-            &info.text,
-            8.5,
-            12.0,
-        );
+        let elsewhere = check(FIRST_LINE, 8.5, 12.0);
         assert_eq!(
             elsewhere.verdict,
             DialogueVerdict::Misplaced,
             "{elsewhere:?}"
         );
+    }
+
+    /// A line that plays over the shot after its own, one with no line, is
+    /// out of place and not missing: when a line is not in its shot, the
+    /// shots either side are listened to as well.
+    #[tokio::test]
+    async fn a_line_not_in_its_shot_is_looked_for_either_side() {
+        let (_dir, store, secrets, project, openai) = hearing(vec![
+            Ok(""),          // the first line's own shot
+            Ok(""),          // the shots before it
+            Ok(FIRST_LINE),  // the shot after it
+            Ok(SECOND_LINE), // the second line's own shot
+        ])
+        .await;
+        let heard = store
+            .transcribe_master(
+                &secrets,
+                &project,
+                "video_1",
+                &silent_wav(12),
+                12.0,
+                &two_lines(),
+                false,
+            )
+            .await
+            .expect("transcript");
+        assert_eq!(openai.requests_to("/v1/audio/transcriptions").len(), 4);
+        assert_eq!(store.list_jobs(Some(&project), 10).expect("jobs").len(), 1);
+        let first =
+            check_dialogue_line("MARA", FIRST_LINE, &heard.words, &heard.info.text, 4.5, 6.5);
+        assert_eq!(first.verdict, DialogueVerdict::Misplaced, "{first:?}");
+        let at = first.found_at_s.expect("where it was heard");
+        assert!((6.5..8.5).contains(&at), "{at}");
+    }
+
+    /// The service gives out part way through. What was heard is kept and
+    /// paid for, and the shots that were not listened to are named, not
+    /// judged.
+    #[tokio::test]
+    async fn listening_cut_short_keeps_what_was_heard() {
+        let (_dir, store, secrets, project, _openai) =
+            hearing(vec![Ok(FIRST_LINE), Err(500)]).await;
+        let heard = store
+            .transcribe_master(
+                &secrets,
+                &project,
+                "video_1",
+                &silent_wav(12),
+                12.0,
+                &two_lines(),
+                false,
+            )
+            .await
+            .expect("what was heard");
+        assert_eq!(heard.shots, [1]);
+        assert_eq!(heard.info.text, FIRST_LINE);
+        let note = heard.note.clone().expect("a note");
+        assert!(note.contains("1 of 2"), "{note}");
+        let jobs = store.list_jobs(Some(&project), 10).expect("jobs");
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].status, crate::generation::JobStatus::Completed);
+        assert_eq!(jobs[0].actual_cost_cents, Some(heard.cents));
+        assert!(heard.cents >= 1);
+
+        // With nothing heard at all it is an error, as before.
+        let (_dir, store, secrets, project, _openai) = hearing(vec![Err(500)]).await;
+        let err = store
+            .transcribe_master(
+                &secrets,
+                &project,
+                "video_1",
+                &silent_wav(12),
+                12.0,
+                &two_lines(),
+                false,
+            )
+            .await
+            .expect_err("nothing heard");
+        assert!(matches!(err, CoreError::Provider(_)), "{err}");
+        let jobs = store.list_jobs(Some(&project), 10).expect("jobs");
+        assert_eq!(jobs[0].status, crate::generation::JobStatus::Failed);
     }
 
     /// The transcriber the filmmaker routed comes first, then the best
