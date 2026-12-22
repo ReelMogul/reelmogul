@@ -142,6 +142,10 @@ pub struct CharacterConsistency {
     pub compared_with: String,
     /// Shot numbers compared.
     pub shots_checked: Vec<u32>,
+    /// Shots that call for them where they could not be seen well enough to
+    /// judge (back to camera, too small, too dark). Not counted either way.
+    #[serde(default)]
+    pub not_judged: Vec<u32>,
     /// Shots where the character looks like someone else.
     pub outliers: Vec<IdentityOutlier>,
     /// 0-10: the share of checked shots that match.
@@ -1611,6 +1615,11 @@ pub fn check_pacing(shots: &[PacingInput]) -> (Vec<Finding>, Option<f32>) {
 
 /// Most appearance comparisons one review will pay for.
 pub const MAX_IDENTITY_COMPARISONS: usize = 60;
+/// The cross-shot judge's three answers.
+const IDENTITY_SAME: &str = "same person";
+const IDENTITY_DIFFERENT: &str = "different person";
+const IDENTITY_UNSEEN: &str = "cannot tell";
+const IDENTITY_ANSWERS: [&str; 3] = [IDENTITY_SAME, IDENTITY_DIFFERENT, IDENTITY_UNSEEN];
 
 /// 0-10: the share of checked shots in which the character matches.
 pub fn consistency_score(checked: usize, outliers: usize) -> f32 {
@@ -3089,8 +3098,12 @@ impl StudioStore {
     /// The per-shot critic judges one shot at a time, so a face that drifts
     /// a little each shot passes every time. Here each appearance is put
     /// beside the character's reference (or their first appearance when
-    /// there is none) and a judge answers one question: same person, yes or
-    /// no. A "no" names the shot and what differs.
+    /// there is none) and a judge answers one question: same person,
+    /// different person, or cannot tell. "Different" names the shot and what
+    /// differs; "cannot tell" (back to camera, too small) blames nobody.
+    ///
+    /// Every answer is paid for, so whatever stops the pass early (a failed
+    /// call, the comparison limit) the verdicts already in hand are kept.
     #[allow(clippy::too_many_arguments)]
     async fn cross_shot_identity(
         &self,
@@ -3106,7 +3119,37 @@ impl StudioStore {
     ) -> Result<Vec<CharacterConsistency>, CoreError> {
         let mut out = Vec::new();
         let mut asked = 0usize;
+        let mut stopped: Option<String> = None;
+        // Only the offline demo is answering: it cannot see, so there is
+        // nothing to report and nothing more to ask.
+        let mut demo_only = false;
+        // One imported frame per shot, however many characters it is asked about.
+        let mut imported: HashMap<u32, String> = HashMap::new();
+        let mut frame_ref = |shot_number: u32, path: &Path| -> Result<LabeledRef, CoreError> {
+            let asset_id = match imported.get(&shot_number) {
+                Some(id) => id.clone(),
+                None => {
+                    let asset = self.import_media_file_as(
+                        path,
+                        &format!("review-shot{shot_number:03}-face.jpg"),
+                        Some(project_id),
+                        "review_frame",
+                        &json!({"kind": "review_frame", "shot_number": shot_number}).to_string(),
+                    )?;
+                    imported.insert(shot_number, asset.id.clone());
+                    asset.id
+                }
+            };
+            Ok(LabeledRef {
+                asset_id,
+                role: RefRole::Object,
+                label: format!("frame from shot {shot_number}"),
+            })
+        };
         for who in film_cast {
+            if stopped.is_some() || demo_only {
+                break;
+            }
             // One frame per shot that calls for them: the middle of the shot.
             let mut appearances: Vec<(u32, &Path)> = shots
                 .iter()
@@ -3122,20 +3165,10 @@ impl StudioStore {
             if appearances.len() < 2 {
                 continue;
             }
-            let frame_ref = |shot_number: u32, path: &Path| -> Result<LabeledRef, CoreError> {
-                let asset = self.import_media_file_as(
-                    path,
-                    &format!("review-shot{shot_number:03}-face.jpg"),
-                    Some(project_id),
-                    "review_frame",
-                    &json!({"kind": "review_frame", "shot_number": shot_number}).to_string(),
-                )?;
-                Ok(LabeledRef {
-                    asset_id: asset.id,
-                    role: RefRole::Object,
-                    label: format!("frame from shot {shot_number}"),
-                })
-            };
+            if asked >= MAX_IDENTITY_COMPARISONS {
+                stopped = Some(format!("after {MAX_IDENTITY_COMPARISONS} comparisons"));
+                break;
+            }
             let (anchor, compared_with, anchor_words) = match face_ref(who) {
                 Some(r) => (
                     r,
@@ -3164,59 +3197,81 @@ impl StudioStore {
                 character: who.name.clone(),
                 compared_with,
                 shots_checked: Vec::new(),
+                not_judged: Vec::new(),
                 outliers: Vec::new(),
                 score: 10.0,
             };
             for (n, path) in appearances {
                 if asked >= MAX_IDENTITY_COMPARISONS {
-                    notes.push(format!(
-                        "cross-shot identity check stopped after {MAX_IDENTITY_COMPARISONS} comparisons"
-                    ));
+                    stopped = Some(format!("after {MAX_IDENTITY_COMPARISONS} comparisons"));
                     break;
                 }
                 asked += 1;
-                let decision = self
-                    .decide(
-                        secrets,
-                        DecideRequest {
-                            project_id: Some(project_id.to_string()),
-                            context: if written.is_empty() {
-                                String::new()
-                            } else {
-                                format!("{} as written: {written}", who.name)
-                            },
-                            images: vec![anchor.clone(), frame_ref(n, path)?],
-                            target_kind: "review_identity".into(),
-                            target_id: Some(who.id.clone()),
-                            confirm_paid,
-                            ..DecideRequest::yes_no(format!(
-                                "Image 1 is {anchor_words}. Image 2 is a frame from shot {n}, which should show {}. \
-                                 Does the same person as in image 1 appear in image 2? Judge face shape, apparent age, \
-                                 hair colour and style, and build. Ignore pose, expression, lighting and clothing. \
-                                 If you answer no, the reason says what differs.",
-                                who.name
-                            ))
-                        },
+                let name = &who.name;
+                let request = DecideRequest {
+                    project_id: Some(project_id.to_string()),
+                    context: if written.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{name} as written: {written}")
+                    },
+                    images: vec![anchor.clone(), frame_ref(n, path)?],
+                    target_kind: "review_identity".into(),
+                    target_id: Some(who.id.clone()),
+                    confirm_paid,
+                    ..DecideRequest::among(
+                        format!(
+                            "Image 1 is {anchor_words}. Image 2 is a frame from shot {n}, which should show {name}. \
+                             Is {name} in image 2 the same person as in image 1? Judge face shape, apparent age, \
+                             hair colour and style, and build. Ignore pose, expression, lighting and clothing. \
+                             Answer \"{IDENTITY_UNSEEN}\" when image 2 does not show them well enough to judge: \
+                             nobody in frame, back to the camera, too small or too dark. \
+                             If you answer \"{IDENTITY_DIFFERENT}\", the reason says what differs."
+                        ),
+                        IDENTITY_ANSWERS,
                     )
-                    .await?;
+                };
+                let decision = match self.decide(secrets, request).await {
+                    Ok(d) => d,
+                    Err(e) => {
+                        stopped = Some(format!("({e})"));
+                        break;
+                    }
+                };
                 cost.job_ids.push(decision.job_id.clone());
                 cost.cents += decision.cents;
                 if decision.placeholder {
-                    // The offline demo cannot see: no verdicts at all.
-                    return Ok(Vec::new());
+                    // Its answer is no verdict. After real answers, it means
+                    // the judge gave out part-way.
+                    if asked > 1 {
+                        stopped = Some("(no connected model can judge images)".to_string());
+                    } else {
+                        demo_only = true;
+                    }
+                    break;
                 }
-                entry.shots_checked.push(n);
-                if !decision.is_first() {
-                    entry.outliers.push(IdentityOutlier {
-                        shot_number: n,
-                        reason: decision.reason,
-                    });
+                match decision.choice.as_str() {
+                    IDENTITY_UNSEEN => entry.not_judged.push(n),
+                    choice => {
+                        entry.shots_checked.push(n);
+                        if choice == IDENTITY_DIFFERENT {
+                            entry.outliers.push(IdentityOutlier {
+                                shot_number: n,
+                                reason: decision.reason,
+                            });
+                        }
+                    }
                 }
             }
             if !entry.shots_checked.is_empty() {
                 entry.score = consistency_score(entry.shots_checked.len(), entry.outliers.len());
                 out.push(entry);
             }
+        }
+        if let Some(why) = stopped {
+            notes.push(format!(
+                "cross-shot identity check stopped early {why}; the verdicts so far are kept"
+            ));
         }
         Ok(out)
     }
@@ -3807,7 +3862,7 @@ pub fn render_markdown(r: &FilmReview) -> String {
     }
 
     if !r.cast_consistency.is_empty() {
-        s.push_str("\n## Cast across shots\n\n| Character | Compared with | Shots checked | Looks different in | Score |\n|---|---|---|---|---|\n");
+        s.push_str("\n## Cast across shots\n\n| Character | Compared with | Shots checked | Not seen well enough | Looks different in | Score |\n|---|---|---|---|---|---|\n");
         for c in &r.cast_consistency {
             let odd = if c.outliers.is_empty() {
                 "none".to_string()
@@ -3819,10 +3874,11 @@ pub fn render_markdown(r: &FilmReview) -> String {
                     .join("; ")
             };
             s.push_str(&format!(
-                "| {} | {} | {} | {} | {:.1} |\n",
+                "| {} | {} | {} | {} | {} | {:.1} |\n",
                 md_cell(&c.character),
                 md_cell(&c.compared_with),
                 c.shots_checked.len(),
+                c.not_judged.len(),
                 odd,
                 c.score
             ));
@@ -4649,8 +4705,8 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
             "summary": "Fine."
         })
         .to_string();
-        let same = json!({"choice": "yes", "reason": "Same face and hair."}).to_string();
-        let different = json!({"choice": "no",
+        let same = json!({"choice": "same person", "reason": "Same face and hair."}).to_string();
+        let different = json!({"choice": "different person",
             "reason": "The woman in image 2 is blonde and about twenty years younger."})
         .to_string();
         let judge = MockProvider::start(vec![
@@ -4765,7 +4821,7 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
             .requests_to("/v1/messages")
             .into_iter()
             .map(|r| r.json().to_string())
-            .filter(|b| b.contains("Does the same person as in image 1 appear in image 2?"))
+            .filter(|b| b.contains("the same person as in image 1?"))
             .collect();
         assert_eq!(asked.len(), 3);
         assert!(
@@ -4790,6 +4846,145 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
         let md = render_markdown(&review);
         assert!(md.contains("## Cast across shots"), "{md}");
         assert!(md.contains("Holds together"), "{md}");
+    }
+
+    /// The cross-shot pass pays per comparison, so it keeps what it has
+    /// learned when a later call fails, and a shot where the character
+    /// cannot be seen well enough is left out instead of called an impostor.
+    #[tokio::test]
+    async fn cross_shot_pass_keeps_its_verdicts_and_skips_what_it_cannot_see() {
+        use crate::ai::mock::{MockProvider, MockRoute};
+        use crate::production::CreateVideoRequest;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = StudioStore::open_in_dir(dir.path().join("studio")).expect("store");
+        store.set_demo_providers(true);
+        let secrets = SecretStore::isolated_file(dir.path().join("secrets.env"));
+        let message = |text: String| {
+            MockRoute::json(
+                "POST",
+                "/v1/messages",
+                200,
+                json!({"model": "claude-opus-5-5", "stop_reason": "end_turn",
+                       "content": [{"type": "text", "text": text}],
+                       "usage": {"input_tokens": 40, "output_tokens": 25}}),
+            )
+        };
+        let answer =
+            |choice: &str, reason: &str| json!({"choice": choice, "reason": reason}).to_string();
+        let judge = MockProvider::start(vec![
+            MockRoute::json(
+                "GET",
+                "/v1/models",
+                200,
+                json!({"data": [{"id": "claude-opus-5-5", "type": "model", "display_name": "Claude Opus 5.5",
+                                 "capabilities": {"structured_outputs": {"supported": true},
+                                                  "image_input": {"supported": true}}}],
+                       "has_more": false}),
+            ),
+            // Four shots critiqued, then MARA's four appearances compared.
+            message(
+                json!({
+                    "scores": {"identity": 9, "wardrobe": 9, "location": 9, "adherence": 9,
+                               "composition": 8, "artifacts": 9},
+                    "people": [{"who": "Mara", "description": "woman, 40s",
+                                "matches_reference": "yes"}],
+                    "issues": [],
+                    "summary": "Fine."
+                })
+                .to_string(),
+            )
+            .times(4),
+            message(answer("same person", "Same face and hair.")).times(1),
+            message(answer("cannot tell", "She has her back to the camera.")).times(1),
+            message(answer("different person", "The woman in image 2 is blonde.")).times(1),
+            // The account gives out before the fourth comparison.
+            MockRoute::json(
+                "POST",
+                "/v1/messages",
+                400,
+                json!({"type": "error", "error": {"type": "invalid_request_error",
+                       "message": "Your credit balance is too low to access the Anthropic API."}}),
+            ),
+        ])
+        .await;
+        store
+            .set_base_url_override("anthropic", &judge.base_url)
+            .unwrap();
+        store
+            .connect_key(&secrets, "sk-ant-api03-test-key", None)
+            .await
+            .expect("judge connects");
+
+        let proj = store.create_project("Harbor Light").expect("project");
+        let video = store
+            .create_video(CreateVideoRequest {
+                project_id: proj.id.clone(),
+                title: "Harbor Light".to_string(),
+                synopsis: String::new(),
+                script_text: "INT. HARBOR OFFICE - NIGHT\n\nMARA\nNothing out there.\n\nMARA\nI looked.\n\nMARA\nTwice.\n\nMARA\nGo home.\n"
+                    .to_string(),
+            })
+            .expect("video");
+        let detail = store
+            .analyze_and_populate_video(&video.id, true)
+            .expect("analyze")
+            .detail;
+        let mara = store
+            .list_library_elements(Some(&proj.id), true, None)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "Mara")
+            .expect("MARA");
+        let png = dir.path().join("face.png");
+        media::generate_demo_image(&png, "#aa3311", 320, 320).expect("face");
+        let asset = store
+            .import_media_file(&png, Some(&proj.id), "test", "{}")
+            .expect("import");
+        store
+            .add_element_asset(&mara.id, &asset.id, "Headshot", true)
+            .expect("attach");
+        let shots: Vec<u32> = detail
+            .shots
+            .iter()
+            .filter(|s| s.dialogue_speaker == "Mara")
+            .map(|s| s.shot_number)
+            .collect();
+        assert_eq!(shots.len(), 4);
+
+        let review = store
+            .review_video(
+                &secrets,
+                &video.id,
+                ReviewOptions {
+                    transcribe: false,
+                    ..ReviewOptions::default()
+                },
+            )
+            .await
+            .expect("review");
+
+        assert_eq!(review.cast_consistency.len(), 1, "{:?}", review.notes);
+        let c = &review.cast_consistency[0];
+        assert_eq!(c.shots_checked, vec![shots[0], shots[2]]);
+        assert_eq!(c.not_judged, vec![shots[1]]);
+        assert_eq!(c.outliers.len(), 1);
+        assert_eq!(c.outliers[0].shot_number, shots[2]);
+        assert!((c.score - 5.0).abs() < 1e-3);
+        // The unseen shot is not blamed.
+        assert!(
+            !review
+                .issues
+                .iter()
+                .any(|i| i.shot_number == Some(shots[1]) && i.category == IssueCategory::Identity),
+            "{:#?}",
+            review.issues
+        );
+        let stopped: Vec<&String> = review
+            .notes
+            .iter()
+            .filter(|n| n.contains("cross-shot identity check stopped early"))
+            .collect();
+        assert_eq!(stopped.len(), 1, "{:?}", review.notes);
     }
 
     #[tokio::test]
