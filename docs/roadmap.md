@@ -1,7 +1,8 @@
 # Roadmap: films that hold together, a character studio, and frictionless AI services
 
 Status: proposed (2026-12-22); direction confirmed by the founder the same day
-(see Decided). Nothing below is built unless a table says so.
+(see Decided). Phases 0 and 1 are built (see Built so far); nothing else below
+is built unless a table says so.
 Builds on [ai-services.md](ai-services.md) and [architecture.md](architecture.md).
 Competitor facts are vendor-stated as of 2026-12; verify before building on them.
 
@@ -36,6 +37,9 @@ make sure every model receives them.
 | Which track leads | Continuity. Character Studio ships in slices timed to feed it; Cloud starts as groundwork |
 | Unlocked cast before paid video | Warn only. The studio shows who is unlocked and what that risks, and never blocks |
 | Real people in Character Studio | Synthetic only at first: generated faces, designed or library voices |
+| First film type | Photoreal dialogue drama, the hardest case |
+| Where Character Studio lives | Its own room in Preproduction. The Library lists characters; the Studio is where they are cast |
+| Provisional auto-casting | Yes. Uncast characters get a provisional face and voice, marked as the studio's pick until reviewed |
 | How Cloud is paid for | Tiered monthly plans plus pay as you go; a plan can overflow into pay as you go if the user opts in |
 
 ## Where we are
@@ -49,6 +53,70 @@ make sure every model receives them.
 | Audio | One TTS call per line, placed at shot start; one music bed per video | Scene dialogue, measured timing, J/L cuts, ducking, room tone, lip sync |
 | Review | Vision critic in `review.rs`, used only by `film_loop` | Cross-shot identity, unlinked-person penalty, eyeline check, UI |
 | AI services | 19 capabilities, 9 tasks, 6 needs, 7 providers, call sheet, proven setup gate, spend guard, render batches | A "decide" verb, lip sync, voice design, quality ranking, aggregators, Cloud |
+
+(This table is the state before phases 0 and 1.)
+
+## Built so far
+
+| Step | What exists | Where |
+|---|---|---|
+| A0 Measure | The critic names every person on screen as a cast member, an extra or a stranger, and a stranger is a high-severity fault. A cross-shot pass compares each character's appearances with their reference. Voice and pacing checks read the takes. The film is heard shot by shot, so a line is placed by the audio it is in. The scorecard adds "holds together" (same face, one voice, pacing, only the cast on screen) and says how many shots nobody could judge | `review.rs` |
+| A1 Cheap fixes | Cast references go to Venice as reference-to-video; voices are cast per speech model; TTS ranks by a curated quality tier; the assembler and the review share one shot length; V.O. and O.S. stay on the speaker | `venice.rs`, `ai/quality.rs`, `takes.rs`, `assembly.rs` |
+| A2 Scene plan (presence and picture) | A script supervisor's pass per scene sets who is on screen in each shot (pronouns, listeners, non-speakers), each line's delivery, and what the camera sees in that shot. The parser's result stands when the pass fails or only the offline demo is connected. Coverage and blocking are not built | `scene_plan.rs` |
+| A3 Reference pack | References are chosen by view and framing: the speaker's face first, one view of every other character, then everything else, sized to the model's slots. No face crops by camera angle, no scene master yet | `refpack.rs` |
+| B1 Character Studio | A room with the brief, the character's sides, casting rounds on a contact sheet (keep, pass, call back, cast), the identity set (front, three-quarter, profile, full length), voice auditions on the character's own lines, confirm and lock. The studio casts provisionally after a script breakdown. The Storyboard and Director's Room warn about uncast characters and never block | `casting.rs`, `auto_cast.rs`, `frontend/src/components/character/` |
+| C1 Verbs | Thirteen verbs with what goes in, what comes out and what a model must declare; Decide and Transcribe are tasks on the ledger. Converse is not a task; the wire schemas are not published | `ai/verbs.rs`, [verbs.md](verbs.md) |
+| C2 Call sheet | For the film in hand: what it asks of each department, who is on it, unit price, proof read from finished jobs, a test for any department, and the fewest connections that close a gap | `callsheet.rs`, `CallSheet.tsx` |
+
+### Measured on the benchmark film
+
+Harbor Light (two characters, eleven shots, five lines), rendered on one
+service (Venice) on 2026-12-22 from the same script with the code as it stood
+at the end of phase 0 and at the end of phase 1, both judged by the same
+review code.
+
+| | End of phase 0 | End of phase 1 |
+|---|---|---|
+| Overall | 6.8 | 7.4 |
+| Identity | 5.8 | 7.0 |
+| Adherence to the script | 4.5 | 5.3 |
+| Only the cast on screen | 6.4 | 10.0 |
+| People nobody called for | 4 | 0 |
+| Same face across shots | 10.0 | 10.0 |
+| One voice per character | 10.0 | 10.0 |
+| Lines heard in their shots | 5 of 5 | 5 of 5 |
+| High-severity issues | 11 of 38 | 4 of 31 |
+| Shots with a video take | 10 of 11 | 10 of 11 |
+
+Phase 1's exit test is met on this film: one face and one voice per character
+in every shot, and nobody on screen the script did not call for. Phase 0
+already held each face steady once it was linked; what phase 1 removed is the
+stranger at the desk, the speaker's close-up drawn as a two-shot or as a pair
+of hands, and the listener left out of the frame.
+
+What still fails, in order of how much it shows:
+
+- The film scores 7.4, not 9. Adherence is the weakest mark: a lighthouse
+  that should flash long, short, long stays lit or goes dark, and one take
+  barely moves. Timed action inside a shot is not something a prompt
+  reliably gets.
+- One take in eleven is refused by the video model's moderation, with the
+  cast's references and again from the still alone, so that shot is a held
+  frame. The engine falls back once and then stops.
+- The room is not the same room from every angle: the last shot grows a
+  bulkhead the others do not have. That is A4 (a scene master) and the
+  blocking half of A2, both unbuilt.
+- Wardrobe drifts in the details: the raincoat is zipped in one shot and
+  open in the next, and gains drawstrings. That is B2 (looks), unbuilt.
+
+Found by rendering and fixed along the way: reference pictures went out at
+nine megabytes each and overran the request limit; a review whose critic
+failed still printed a flattering score; a location's reference picture with
+a man in it put that man in three shots; a video model's moderation refuses
+some lifelike faces as references, and says so on the first poll, not when
+the take is queued; a transcript of the whole film slid lines out of their
+shots, and over music alone the speech model made words up; every shot cut
+from one paragraph of script was drawn as the whole paragraph.
 
 ## Track A: Continuity
 
@@ -312,11 +380,10 @@ more provider and never degrades the other routes.
 
 ## Unresolved questions
 
-1. First film type to optimise for: photoreal dialogue drama (hardest),
-   stylised animation, or music video?
-2. Character Studio as its own room in Preproduction, or a deeper Library?
-3. New vendors for the missing verbs: OpenRouter, ElevenLabs and fal are
+1. New vendors for the missing verbs: OpenRouter, ElevenLabs and fal are
    proposed. Any to add or rule out?
-4. Provisional auto-casting for one-click films: acceptable, or should an
-   uncast character stay a text description until the filmmaker casts it?
-5. Should the 2026-12-17 consistency study be checked in under `docs/`?
+2. Should the 2026-12-17 consistency study be checked in under `docs/`?
+3. The quality tiers in `ai/quality.rs` are one person's judgement. Who
+   reviews them, and should film-loop scores correct them automatically?
+4. Provisional casting spends up to 50 cents after a breakdown without
+   asking. Keep, lower, or ask first?
