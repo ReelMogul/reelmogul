@@ -62,6 +62,27 @@
   --rm-script: "Courier Prime", "Courier New", ui-monospace, monospace;
 }
 
+/* Character Studio. Headshots are photographed against a mid-grey seamless,
+   so the wall they hang on is the same grey: a round of them reads as a
+   line-up on one backdrop. The grey is a photographed object, like the
+   paper, and does not change with the theme. */
+:root {
+  --rm-seamless: #77777c;
+  --rm-seamless-floor: #606065;
+  --rm-seamless-ink: #f4f4f5;
+  --rm-marker: #f6a821;
+}
+
+.rm-seamless {
+  background: linear-gradient(
+    180deg,
+    var(--rm-seamless) 0%,
+    var(--rm-seamless) 70%,
+    var(--rm-seamless-floor) 100%
+  );
+  color: var(--rm-seamless-ink);
+}
+
 .rm-sheet {
   background: var(--rm-paper);
   color: var(--rm-ink);

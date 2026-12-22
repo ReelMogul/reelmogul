@@ -748,7 +748,7 @@ pub fn evaluate_production_guide(s: &ProjectReadinessSnapshot) -> ProductionGuid
         (
             "cast",
             "Cast & World",
-            "library",
+            "character-studio",
             s.locked_elements > 0,
             if s.locked_elements > 0 {
                 format!("{} locked in Library", s.locked_elements)
@@ -758,8 +758,8 @@ pub fn evaluate_production_guide(s: &ProjectReadinessSnapshot) -> ProductionGuid
                 "Create or lock key characters & locations".to_string()
             },
             "Cast & lock your hero characters and locations",
-            "Open Library to generate or upload reference angles for your key characters & locations, then Lock v1 so every episode stays visually consistent.",
-            "Cast & Lock in Library",
+            "Open Character Studio to give each character a face and a voice, then lock them so every shot holds to the same people. Locations are locked in the Library.",
+            "Open Character Studio",
         ),
         (
             "storyboard",
@@ -2070,7 +2070,7 @@ Frost crawls across the circular steel hatch as the beacon pulses amber.
 
         snap.has_creative_direction = true;
         let g2 = evaluate_production_guide(&snap);
-        assert_eq!(g2.next_step_room, "library");
+        assert_eq!(g2.next_step_room, "character-studio");
 
         snap.locked_elements = 2;
         let g3 = evaluate_production_guide(&snap);

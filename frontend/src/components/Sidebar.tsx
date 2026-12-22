@@ -4,6 +4,7 @@
 import {
   Activity,
   Clapperboard,
+  Drama,
   Film,
   FolderKanban,
   Home,
@@ -40,6 +41,7 @@ const ROOM_ICONS: Record<RoomId, typeof Home> = {
   library: FolderKanban,
   "creative-direction": Palette,
   "writers-room": PenTool,
+  "character-studio": Drama,
   storyboard: LayoutGrid,
   "directors-room": Clapperboard,
   "screening-room": Tv,

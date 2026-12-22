@@ -245,10 +245,10 @@ export type CharacterCasting = {
 /**  A character's brief and cast state. */
 export type CharacterSheet = {
 	element_id: string,
-	traits?: CharacterTraits,
-	cast_state?: CastState,
+	traits: CharacterTraits,
+	cast_state: CastState,
 	/**  Empty until the sheet is first written. */
-	updated_at_ms?: string,
+	updated_at_ms: string,
 };
 
 /**

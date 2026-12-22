@@ -39,6 +39,8 @@ import { blobMediaUrl, fileToBase64 } from "../lib/mediaUrl";
 interface LibraryRoomProps {
   activeProject: Project | null;
   onAssetsChanged: () => Promise<void>;
+  /** Opens a character in Character Studio, where casting is done. */
+  onOpenCharacter?: (elementId: string) => void;
 }
 
 type LibraryScope = "global" | "project";
@@ -63,6 +65,7 @@ const MAX_UPLOAD_BYTES = 48 * 1024 * 1024;
 export function LibraryRoom({
   activeProject,
   onAssetsChanged,
+  onOpenCharacter,
 }: LibraryRoomProps) {
   const [scope, setScope] = useState<LibraryScope>("global");
   const [tab, setTab] = useState<LibraryTab>("media");
@@ -1248,6 +1251,21 @@ export function LibraryRoom({
                   </div>
 
                   <div className="flex flex-wrap gap-2">
+                    {selectedElement.kind === "character" && onOpenCharacter && (
+                      <button
+                        type="button"
+                        data-testid="open-character-studio-btn"
+                        onClick={() => onOpenCharacter(selectedElement.id)}
+                        className="rm-focus flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-medium"
+                        style={{
+                          background: "var(--rm-elevated)",
+                          border: "1px solid var(--rm-hairline-strong)",
+                          color: "var(--rm-text)",
+                        }}
+                      >
+                        Cast in Character Studio
+                      </button>
+                    )}
                     {selectedElement.lifecycle !== "locked" && (
                       <button
                         type="button"

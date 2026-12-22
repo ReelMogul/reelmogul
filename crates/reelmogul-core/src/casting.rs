@@ -145,12 +145,9 @@ impl CastState {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct CharacterSheet {
     pub element_id: String,
-    #[serde(default)]
     pub traits: CharacterTraits,
-    #[serde(default)]
     pub cast_state: CastState,
     /// Empty until the sheet is first written.
-    #[serde(default)]
     pub updated_at_ms: String,
 }
 
