@@ -125,6 +125,40 @@ fn use_only(store: &StudioStore, providers: &[String]) {
     }
 }
 
+/// Checks each listed service and says which ones the run can use. With
+/// none, there is nothing to render or review with: the run stops and takes
+/// its empty iteration folder with it, so the next run does not compare
+/// itself against a review no model took part in.
+async fn connect(
+    store: &StudioStore,
+    secrets: &SecretStore,
+    providers: &[String],
+    iter_dir: &Path,
+) {
+    let mut connected = 0;
+    for pid in providers {
+        match store.verify_provider(pid, secrets).await {
+            Ok(st) if st.connected => {
+                connected += 1;
+                println!("connected {pid}");
+            }
+            Ok(st) => println!(
+                "skipping {pid}: {}",
+                st.check.map(|c| c.message).unwrap_or_default()
+            ),
+            Err(e) => println!("skipping {pid}: {e}"),
+        }
+    }
+    if connected == 0 {
+        eprintln!(
+            "none of the listed services ({}) is connected; add a key in the app's setup, in ~/.config/reelmogul/secrets.env, or in the environment",
+            providers.join(", ")
+        );
+        std::fs::remove_dir_all(iter_dir).ok();
+        std::process::exit(2);
+    }
+}
+
 /// Existing iteration directories, oldest first.
 fn iterations(base: &Path) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(base)
@@ -273,9 +307,7 @@ async fn main() {
             use_only(&store, &args.providers);
             // Refresh what each provider offers (e.g. transcription models
             // added since this studio last verified).
-            for pid in &args.providers {
-                let _ = store.verify_provider(pid, &secrets).await;
-            }
+            connect(&store, &secrets, &args.providers, &iter_dir).await;
             let project = store
                 .list_projects()
                 .expect("projects")
@@ -317,16 +349,7 @@ async fn main() {
                 .update_budget_limit((args.cap_usd * 100.0).round() as u32)
                 .expect("budget");
             use_only(&store, &args.providers);
-            for pid in &args.providers {
-                match store.verify_provider(pid, &secrets).await {
-                    Ok(st) if st.connected => println!("connected {pid}"),
-                    Ok(st) => println!(
-                        "skipping {pid}: {}",
-                        st.check.map(|c| c.message).unwrap_or_default()
-                    ),
-                    Err(e) => println!("skipping {pid}: {e}"),
-                }
-            }
+            connect(&store, &secrets, &args.providers, &iter_dir).await;
             let outputs = iter_dir.join("outputs");
             std::fs::create_dir_all(&outputs).expect("outputs");
             let mut report = Report::default();
