@@ -819,7 +819,7 @@ mod tests {
         assert_eq!(content[1]["source"]["media_type"], "image/jpeg");
         let t = content[2]["text"].as_str().unwrap();
         assert!(
-            t.starts_with("Image 1 is the character Mara, for their face and build only"),
+            t.starts_with("Image 1 is the character Mara, for their appearance only"),
             "{t}"
         );
         assert!(t.ends_with("Does the still match?"), "{t}");

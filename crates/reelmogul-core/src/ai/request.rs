@@ -175,7 +175,7 @@ impl AudioIntent {
 }
 
 /// Describes labeled reference images for models without per-image role
-/// fields: "Image 2 is the character Mara, for their face and build only…
+/// fields: "Image 2 is the character Mara, for their appearance only…
 /// Image 3 is the location Harbor, for the setting only…"
 /// `first_index` is the 1-based position of the first reference among all
 /// images sent (e.g. 2 when a start frame is image 1).
@@ -193,11 +193,13 @@ pub fn reference_legend(refs: &[ImageInput], first_index: usize) -> String {
             // asked to match the picture brings them along. A character's
             // picture is a casting headshot, square to the camera with
             // eyes on the lens, and a model asked to match it copies that
-            // too: the stance and the look, into every shot.
+            // too: the stance and the look, into every shot. What the
+            // picture is for is everything else (the face, the build, the
+            // clothes: a costume is sent under this role too).
             let only = match r.role {
                 RefRole::Location => ", for the setting only: leave out anyone pictured in it",
                 RefRole::Character => {
-                    ", for their face and build only: how they stand and where they look \
+                    ", for their appearance only: how they stand and where they look \
                      come from the description, not from this picture"
                 }
                 _ => "",
@@ -745,7 +747,7 @@ mod tests {
         // is a face only.
         assert_eq!(
             legend,
-            "Image 2 is the character Mara, for their face and build only: how \
+            "Image 2 is the character Mara, for their appearance only: how \
              they stand and where they look come from the description, not from \
              this picture. Image 3 is the location, for the setting only: leave \
              out anyone pictured in it."
