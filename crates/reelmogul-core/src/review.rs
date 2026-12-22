@@ -35,7 +35,7 @@
 //! Optional stages degrade gracefully: a missing vision or transcription
 //! model is recorded in [`FilmReview::notes`] and the review continues.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -2205,9 +2205,10 @@ impl StudioStore {
 
         // Library context for likely causes and the critic prompt.
         let elements = self.list_library_elements(Some(&project_id), true, None)?;
+        // Whoever can be on screen as themselves: characters and creatures.
         let characters: Vec<LibraryElement> = elements
             .iter()
-            .filter(|e| e.kind == ElementKind::Character)
+            .filter(|e| matches!(e.kind, ElementKind::Character | ElementKind::Creature))
             .cloned()
             .collect();
         let element_by_id: HashMap<&str, &LibraryElement> =
@@ -3309,10 +3310,17 @@ impl StudioStore {
             .filter(|e| called_for(e))
             .filter_map(|e| face(e))
             .collect();
+        // The cast's own images are chosen above and below; everything else
+        // the shot links (costume, location, props) is what it is judged
+        // against.
+        let cast_images: HashSet<&str> = film_cast
+            .iter()
+            .flat_map(|e| e.assets.iter().map(|a| a.asset.id.as_str()))
+            .collect();
         wanted.extend(
             ctx.references
                 .into_iter()
-                .filter(|r| r.role != RefRole::Character),
+                .filter(|r| !cast_images.contains(r.asset_id.as_str())),
         );
         wanted.extend(
             film_cast
@@ -4846,6 +4854,129 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
         let md = render_markdown(&review);
         assert!(md.contains("## Cast across shots"), "{md}");
         assert!(md.contains("Holds together"), "{md}");
+    }
+
+    /// A costume linked to a shot is what wardrobe is judged against, and a
+    /// creature is cast like anyone else: both reach the critic.
+    #[tokio::test]
+    async fn the_critic_sees_the_costume_and_counts_a_creature_as_cast() {
+        use crate::library::CreateElementRequest;
+        use crate::production::{CreateVideoRequest, UpdateShotRequest};
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = StudioStore::open_in_dir(dir.path().join("studio")).expect("store");
+        store.set_demo_providers(true);
+        let secrets = SecretStore::isolated_file(dir.path().join("secrets.env"));
+        let answer = json!({
+            "scores": {"identity": 9, "wardrobe": 9, "location": 9, "adherence": 9,
+                       "composition": 8, "artifacts": 9},
+            "people": [
+                {"who": "Mara", "description": "woman, 40s", "matches_reference": "yes"},
+                {"who": "The Hound", "description": "grey wolfhound", "matches_reference": "yes"}
+            ],
+            "issues": [],
+            "summary": "Fine."
+        })
+        .to_string();
+        let critic = crate::generation::tests::anthropic_mock(&answer).await;
+        store
+            .set_base_url_override("anthropic", &critic.base_url)
+            .unwrap();
+        store
+            .connect_key(&secrets, "sk-ant-api03-test-key", None)
+            .await
+            .expect("critic connects");
+
+        let proj = store.create_project("Harbor Light").expect("project");
+        let video = store
+            .create_video(CreateVideoRequest {
+                project_id: proj.id.clone(),
+                title: "Harbor Light".to_string(),
+                synopsis: String::new(),
+                script_text: "INT. HARBOR OFFICE - NIGHT\n\nMARA\nNothing out there.\n".to_string(),
+            })
+            .expect("video");
+        let detail = store
+            .analyze_and_populate_video(&video.id, true)
+            .expect("analyze")
+            .detail;
+        let png = dir.path().join("ref.png");
+        let with_image = |kind, name: &str, colour: &str| {
+            let el = store
+                .create_library_element(CreateElementRequest {
+                    project_id: Some(proj.id.clone()),
+                    kind,
+                    name: name.into(),
+                    description: String::new(),
+                    prompt_notes: String::new(),
+                    initial_asset_ids: Vec::new(),
+                })
+                .expect("element");
+            media::generate_demo_image(&png, colour, 320, 320).expect("image");
+            let asset = store
+                .import_media_file(&png, Some(&proj.id), "test", "{}")
+                .expect("import");
+            store
+                .add_element_asset(&el.id, &asset.id, "Reference", true)
+                .expect("attach");
+            el.id
+        };
+        let coat = with_image(ElementKind::Costume, "Yellow raincoat", "#ddcc11");
+        let hound = with_image(ElementKind::Creature, "The Hound", "#777777");
+        let shot = detail
+            .shots
+            .iter()
+            .find(|s| s.dialogue_speaker == "Mara")
+            .expect("MARA's shot");
+        let mut linked = shot.linked_element_ids.clone();
+        linked.extend([coat, hound]);
+        store
+            .update_shot(UpdateShotRequest {
+                sync_strategy: None,
+                shot_id: shot.id.clone(),
+                title: shot.title.clone(),
+                description: shot.description.clone(),
+                dialogue_speaker: shot.dialogue_speaker.clone(),
+                dialogue_line: shot.dialogue_line.clone(),
+                framing: shot.framing.clone(),
+                camera_movement: shot.camera_movement.clone(),
+                lens_mm: shot.lens_mm,
+                lighting_note: shot.lighting_note.clone(),
+                duration_ms: shot.duration_ms,
+                linked_element_ids: linked,
+                linked_collection_ids: shot.linked_collection_ids.clone(),
+            })
+            .expect("link costume and creature");
+
+        let review = store
+            .review_video(
+                &secrets,
+                &video.id,
+                ReviewOptions {
+                    transcribe: false,
+                    ..ReviewOptions::default()
+                },
+            )
+            .await
+            .expect("review");
+
+        let sent = critic.requests_to("/v1/messages")[0].json();
+        let body = sent.to_string();
+        assert!(
+            body.contains("Yellow raincoat"),
+            "the costume reference was not sent"
+        );
+        let who = sent["output_config"]["format"]["schema"]["properties"]["people"]["items"]
+            ["properties"]["who"]["enum"]
+            .to_string();
+        assert!(who.contains("The Hound"), "{who}");
+        assert!(
+            !review
+                .issues
+                .iter()
+                .any(|i| i.detail.contains("The Hound") || i.detail.contains("Mara")),
+            "{:#?}",
+            review.issues
+        );
     }
 
     /// The cross-shot pass pays per comparison, so it keeps what it has
