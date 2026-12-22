@@ -204,6 +204,9 @@ struct CastCharacterVoiceArgs {
 struct SetVoiceCastingArgs {
     voice_element_id: String,
     provider_id: String,
+    /// The speech model the voice belongs to; empty for any model.
+    #[serde(default)]
+    model_id: String,
     voice_id: String,
 }
 
@@ -1068,6 +1071,7 @@ async fn dispatch_api(
                     store.set_voice_casting(
                         &parsed.voice_element_id,
                         &parsed.provider_id,
+                        &parsed.model_id,
                         &parsed.voice_id,
                     )
                 })

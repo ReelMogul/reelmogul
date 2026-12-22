@@ -761,14 +761,9 @@ pub async fn speech(
     spec: &ModelSpec,
     req: &SpeechRequest,
 ) -> Result<Submission, CoreError> {
-    let default_voice = spec.constraints.voices.first().map(|v| v.id.clone());
     let mut segments = Vec::new();
     for line in &req.lines {
-        let voice = line
-            .voice_id
-            .clone()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| default_voice.clone());
+        let voice = spec.voice_for(line.voice_id.as_deref())?;
         for piece in split_text(&line.text, SPEECH_MAX_CHARS) {
             let mut body = json!({
                 "model": spec.model_id,
@@ -1400,17 +1395,30 @@ mod tests {
         ])
         .await;
         let mut spec = catalog().remove(3);
-        spec.constraints.voices = vec![VoiceOption {
-            id: "Zoey".into(),
-            label: "Zoey".into(),
-            description: String::new(),
-        }];
+        spec.constraints.voices = ["Zoey", "Max"]
+            .map(|id| VoiceOption {
+                id: id.into(),
+                label: id.into(),
+                description: String::new(),
+            })
+            .to_vec();
         let line = |text: &str, voice: Option<&str>| SpeechLine {
             speaker: "MARA".into(),
             text: text.into(),
             voice_id: voice.map(str::to_string),
             style: String::new(),
         };
+        // A voice the model does not list is an error, never its first voice.
+        let err = speech(
+            &ctx(&mock.base_url, None),
+            &spec,
+            &SpeechRequest {
+                lines: vec![line("We're late.", Some("Nobody"))],
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("Nobody"), "{err}");
         let sub = speech(
             &ctx(&mock.base_url, None),
             &spec,

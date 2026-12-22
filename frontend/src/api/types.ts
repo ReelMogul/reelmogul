@@ -770,6 +770,12 @@ export type ProviderStatus = {
 
 export type ProviderVoice = {
 	provider_id: string,
+	/**
+	 *  The speech model this voice belongs to. Empty means any model of the
+	 *  service that offers the voice (casting made before voices were kept
+	 *  per model).
+	 */
+	model_id: string,
 	voice_id: string,
 };
 
@@ -1132,7 +1138,7 @@ export type VideoDetail = {
 /**  One character's voice casting, for the Library UI. */
 export type VoiceCasting = {
 	voice_element_id: string,
-	/**  provider_id -> provider voice id. */
+	/**  The concrete voice picked for each speech model. */
 	provider_voices: ProviderVoice[],
 	/**  Characters cast with this voice. */
 	character_element_ids: string[],

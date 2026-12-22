@@ -263,6 +263,38 @@ impl ModelSpec {
         self.capabilities.contains(&cap)
     }
 
+    /// Whether this model lists `voice_id` among its voices.
+    pub fn offers_voice(&self, voice_id: &str) -> bool {
+        self.constraints
+            .voices
+            .iter()
+            .any(|v| v.id.eq_ignore_ascii_case(voice_id.trim()))
+    }
+
+    /// The voice id to speak with. `requested` when this model offers it (a
+    /// model that lists no voices takes any id); the model's first voice
+    /// when nothing is requested. A requested voice the model does not offer
+    /// is an error: a line is never spoken in someone else's voice.
+    pub fn voice_for(&self, requested: Option<&str>) -> Result<Option<String>, CoreError> {
+        let voices = &self.constraints.voices;
+        let Some(id) = requested.map(str::trim).filter(|v| !v.is_empty()) else {
+            return Ok(voices.first().map(|v| v.id.clone()));
+        };
+        if voices.is_empty() {
+            return Ok(Some(id.to_string()));
+        }
+        voices
+            .iter()
+            .find(|v| v.id.eq_ignore_ascii_case(id))
+            .map(|v| Some(v.id.clone()))
+            .ok_or_else(|| {
+                CoreError::InvalidInput(format!(
+                    "{} has no voice called \"{id}\". Cast a voice this model offers.",
+                    self.display_name
+                ))
+            })
+    }
+
     pub fn categories(&self) -> Vec<ServiceCategory> {
         let mut cats: Vec<ServiceCategory> =
             self.capabilities.iter().map(|c| c.category()).collect();

@@ -262,10 +262,16 @@ export const api = {
       characterElementId,
       ...(voiceElementId ? { voiceElementId } : {}),
     }),
-  setVoiceCasting: (voiceElementId: string, providerId: string, voiceId: string) =>
+  setVoiceCasting: (
+    voiceElementId: string,
+    providerId: string,
+    modelId: string,
+    voiceId: string,
+  ) =>
     callApi<VoiceCasting>("set_voice_casting", {
       voiceElementId,
       providerId,
+      modelId,
       voiceId,
     }),
   getVoiceCasting: (voiceElementId: string) =>

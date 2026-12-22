@@ -61,6 +61,13 @@ A shot with dialogue can be produced two ways:
 - **Split** — the video is generated silent or ambience-only, and the line is
   produced by TTS in the character's cast voice and mixed at the shot start.
 
+A cast voice is picked per speech model (`voice_castings`, keyed by Voice
+element, provider and model), because one service's models have different
+voices. When the routed model does not offer a character's cast voice, the
+studio speaks the line on a connected model that does and says so on the job;
+when none does, the take is refused. A line is never spoken in a voice nobody
+picked. Lines by uncast speakers use the model's default voice.
+
 `shots.sync_strategy` is `auto | joint | split`. `auto` resolves to joint when
 the shot has an on-screen line (speaker not marked `V.O.`/`O.S.`) and the routed
 video model has `video_native_audio` + `video_lip_sync`; otherwise split.

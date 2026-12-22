@@ -244,7 +244,7 @@ pub async fn film(
                 .map_err(e)?;
         }
         for (p, v) in voices {
-            let _ = store.set_voice_casting(&voice.id, p, v);
+            let _ = store.set_voice_casting(&voice.id, p, "", v);
         }
     }
 

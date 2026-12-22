@@ -682,15 +682,9 @@ fn speech_body(spec: &ModelSpec, req: &SpeechRequest) -> Result<Value, CoreError
         )
         .into());
     }
-    let voices = &spec.constraints.voices;
-    let default_voice = voices.first().map_or("marin", |v| v.id.as_str());
-    // A voice cast for another provider/model falls back to this model's default.
-    let voice = first
-        .voice_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| voices.is_empty() || voices.iter().any(|o| o.id == *v))
-        .unwrap_or(default_voice);
+    let voice = spec
+        .voice_for(first.voice_id.as_deref())?
+        .unwrap_or_else(|| "marin".to_string());
     let mut body = json!({
         "model": spec.model_id,
         "input": input,
@@ -1292,8 +1286,14 @@ mod tests {
                    "instructions": "whispered urgently", "response_format": "wav", "speed": 1.0})
         );
 
-        // tts-1: no instructions; a voice it lacks falls back to its default.
-        speech(&c, &spec("tts-1"), &req).await.unwrap();
+        // tts-1 has no "cedar": an error, never another voice.
+        let err = speech(&c, &spec("tts-1"), &req).await.unwrap_err();
+        assert!(err.to_string().contains("cedar"), "{err}");
+        // tts-1: no instructions; an uncast line takes the model's default voice.
+        let uncast = SpeechRequest {
+            lines: vec![line("We're late.", None, "whispered urgently")],
+        };
+        speech(&c, &spec("tts-1"), &uncast).await.unwrap();
         let b = mock.requests_to("/v1/audio/speech")[1].json();
         assert_eq!(b["voice"], "alloy");
         assert!(b.get("instructions").is_none());

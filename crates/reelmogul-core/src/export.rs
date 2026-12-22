@@ -96,6 +96,9 @@ struct ProjectBundle {
 struct VoiceCastingRecord {
     voice_element_id: String,
     provider_id: String,
+    /// Absent in archives written before schema v9 (one voice per service).
+    #[serde(default)]
+    model_id: String,
     voice_id: String,
 }
 
@@ -279,14 +282,16 @@ impl StudioStore {
         let (voice_castings, character_voices) = {
             let ids: HashSet<&str> = elements.iter().map(|e| e.id.as_str()).collect();
             let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
-            let mut stmt =
-                conn.prepare("SELECT voice_element_id, provider_id, voice_id FROM voice_castings")?;
+            let mut stmt = conn.prepare(
+                "SELECT voice_element_id, provider_id, model_id, voice_id FROM voice_castings",
+            )?;
             let castings: Vec<VoiceCastingRecord> = stmt
                 .query_map([], |r| {
                     Ok(VoiceCastingRecord {
                         voice_element_id: r.get(0)?,
                         provider_id: r.get(1)?,
-                        voice_id: r.get(2)?,
+                        model_id: r.get(2)?,
+                        voice_id: r.get(3)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?
@@ -662,11 +667,17 @@ impl StudioStore {
                 && crate::ai::canonical_provider_id(&vc.provider_id).is_ok()
                 && !vc.voice_id.trim().is_empty()
                 && vc.voice_id.len() <= 128
+                && vc.model_id.len() <= 200
             {
                 tx.execute(
-                    "INSERT OR REPLACE INTO voice_castings (voice_element_id, provider_id, voice_id)
-                     VALUES (?1, ?2, ?3)",
-                    params![new_vid, vc.provider_id, vc.voice_id.trim()],
+                    "INSERT OR REPLACE INTO voice_castings (voice_element_id, provider_id, model_id, voice_id)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        new_vid,
+                        vc.provider_id,
+                        vc.model_id.trim(),
+                        vc.voice_id.trim()
+                    ],
                 )?;
             }
         }
@@ -1729,7 +1740,7 @@ mod tests {
             .cast_character_voice(&hero.id, Some(&voice.id))
             .expect("cast");
         src_store
-            .set_voice_casting(&voice.id, "google", "Kore")
+            .set_voice_casting(&voice.id, "google", "gemini-tts", "Kore")
             .expect("voice casting");
 
         let video = src_store
@@ -1776,7 +1787,11 @@ mod tests {
             .expect("import rmproject");
         // Voice casting survives the round trip, remapped to the new elements.
         let cast = dst_store
-            .cast_voice_for(&imported.project.id, "CAPTAIN MARA", Some("google"))
+            .cast_voice_for(
+                &imported.project.id,
+                "CAPTAIN MARA",
+                Some(("google", "gemini-tts")),
+            )
             .expect("cast voice");
         assert_eq!(cast.description, "low, steady alto");
         assert_eq!(cast.voice_id.as_deref(), Some("Kore"));

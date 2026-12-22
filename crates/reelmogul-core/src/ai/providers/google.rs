@@ -1270,13 +1270,23 @@ fn normalize_audio(
 // Speech
 // ---------------------------------------------------------------------------
 
-/// Canonical Google voice name, or `None` when casting holds something else
-/// (e.g. another provider's voice id).
-fn known_voice(id: &str) -> Option<&'static str> {
+/// Canonical Google voice name for a cast voice id. No cast voice is `None`
+/// (the default voice speaks); a voice Google does not have is an error, so
+/// a line is never spoken in someone else's voice.
+fn known_voice(id: Option<&str>) -> Result<Option<&'static str>, CoreError> {
+    let Some(id) = id.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
     VOICES
         .iter()
         .copied()
-        .find(|v| v.eq_ignore_ascii_case(id.trim()))
+        .find(|v| v.eq_ignore_ascii_case(id))
+        .map(Some)
+        .ok_or_else(|| {
+            CoreError::InvalidInput(format!(
+                "Google has no voice called \"{id}\". Cast a voice this model offers."
+            ))
+        })
 }
 
 fn speaker_name(line: &SpeechLine) -> String {
@@ -1299,7 +1309,7 @@ fn speech_body(spec: &ModelSpec, req: &SpeechRequest) -> Result<Value, CoreError
     let mut speakers: Vec<(String, Option<&'static str>)> = Vec::new();
     for l in &lines {
         let name = speaker_name(l);
-        let voice = l.voice_id.as_deref().and_then(known_voice);
+        let voice = known_voice(l.voice_id.as_deref())?;
         match speakers.iter_mut().find(|(n, _)| *n == name) {
             Some((_, v)) => *v = v.or(voice),
             None => speakers.push((name, voice)),
@@ -2256,10 +2266,22 @@ mod tests {
         let req = SpeechRequest {
             lines: vec![
                 line("Mara", "Go.", Some("Puck"), ""),
-                line("Ilya", "Now?", Some("not-a-google-voice"), "doubtful"),
+                line("Ilya", "Now?", None, "doubtful"),
                 line("Mara", "Now.", None, ""),
             ],
         };
+        // A voice Google does not have is an error, never the default voice.
+        let miscast = SpeechRequest {
+            lines: vec![line("Ilya", "Now?", Some("not-a-google-voice"), "")],
+        };
+        let err = speech(
+            &ctx(&mock.base_url),
+            &model("gemini-3.8-flash-tts"),
+            &miscast,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("not-a-google-voice"), "{err}");
         let Submission::Done(out) =
             speech(&ctx(&mock.base_url), &model("gemini-3.8-flash-tts"), &req)
                 .await

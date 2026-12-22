@@ -1260,14 +1260,7 @@ pub async fn speech(
             spec.display_name
         )));
     }
-    let voices = &spec.constraints.voices;
-    let voice = first
-        .voice_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|v| !v.is_empty() && (voices.is_empty() || voices.iter().any(|o| o.id == *v)))
-        .map(str::to_string)
-        .or_else(|| voices.first().map(|v| v.id.clone()));
+    let voice = spec.voice_for(first.voice_id.as_deref())?;
     let mut body = json!({
         "model": spec.model_id,
         "input": input,
@@ -2490,7 +2483,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn speech_joins_lines_in_first_voice() {
+    async fn speech_joins_lines_in_the_first_lines_voice() {
         let mock = MockProvider::start(vec![MockRoute::bytes(
             "POST",
             "/api/v1/audio/speech",
@@ -2516,15 +2509,22 @@ mod tests {
         };
         assert_eq!(out.ext, "wav");
         assert_eq!(out.bytes, b"RIFF");
+        // A voice the model does not offer is an error, never its first
+        // voice: that is how every character once spoke as one.
         let unknown_voice = SpeechRequest {
             lines: vec![line("Hello.", Some("nope"))],
         };
-        speech(&c, &spec("tts-kokoro"), &unknown_voice)
-            .await
-            .unwrap();
-        speech(&c, &spec("tts-qwen3-1-7b"), &unknown_voice)
-            .await
-            .unwrap();
+        for model in ["tts-kokoro", "tts-qwen3-1-7b"] {
+            let err = speech(&c, &spec(model), &unknown_voice).await.unwrap_err();
+            assert!(matches!(err, CoreError::InvalidInput(_)), "{err}");
+            assert!(err.to_string().contains("nope"), "{err}");
+        }
+        // An uncast line takes the model's default voice.
+        let uncast = SpeechRequest {
+            lines: vec![line("Hello.", None)],
+        };
+        speech(&c, &spec("tts-kokoro"), &uncast).await.unwrap();
+        speech(&c, &spec("tts-qwen3-1-7b"), &uncast).await.unwrap();
 
         let sent = mock.requests_to("/api/v1/audio/speech");
         let first = sent[0].json();

@@ -13,8 +13,9 @@ interface VoiceCastingPanelProps {
 
 /**
  * Casting for dialogue. A Character is cast with a Voice element; a Voice
- * element picks a concrete voice per connected speech service. The Voice's
- * prompt notes also direct video models that speak lines in-picture.
+ * element picks a concrete voice for each connected speech model (one
+ * service's models have different voices). The Voice's prompt notes also
+ * direct video models that speak lines in-picture.
  */
 export function VoiceCastingPanel({ element, elements }: VoiceCastingPanelProps) {
   const voices = elements.filter((e) => e.kind === "voice");
@@ -123,47 +124,55 @@ export function VoiceCastingPanel({ element, elements }: VoiceCastingPanelProps)
     );
   }
 
-  // Voice element: one concrete voice per connected speech service.
+  // Voice element: one concrete voice per connected speech model.
   const casting = castings[element.id];
-  const speechProviders = (overview?.providers ?? [])
+  const speechModels = (overview?.providers ?? [])
     .filter((p) => p.connected)
-    .map((p) => ({
-      provider: p,
-      voices: Array.from(
-        new Map(
-          p.models
-            .filter((m) => m.capabilities.includes("speech"))
-            .flatMap((m) => m.constraints.voices)
-            .map((v) => [v.id, v]),
-        ).values(),
-      ),
-    }))
-    .filter((x) => x.voices.length > 0);
+    .flatMap((p) =>
+      p.models
+        .filter((m) => m.capabilities.includes("speech") && m.constraints.voices.length > 0)
+        .map((m) => ({ provider: p, model: m })),
+    );
+  const castFor = (providerId: string, modelId: string) =>
+    casting?.provider_voices.find((pv) => pv.provider_id === providerId && pv.model_id === modelId)
+      ?.voice_id ?? "";
 
   return (
     <section className="space-y-2 border-t pt-3" style={{ borderColor: "var(--rm-hairline)" }}>
       <h3 className="text-xs font-semibold">Casting</h3>
       <p className="text-[11px]" style={{ color: "var(--rm-text-muted)" }}>
         Describe the voice in the notes above; video models that speak lines in-picture use that
-        description. Pick a concrete voice for each speech service.
+        description. Pick a concrete voice for each speech model you use; a line is never spoken
+        in a voice you did not pick.
       </p>
-      {speechProviders.length === 0 && (
+      {speechModels.length === 0 && (
         <p className="text-[11px]" style={{ color: "var(--rm-text-secondary)" }}>
-          No connected service offers named voices yet.
+          No connected model offers named voices yet.
         </p>
       )}
-      {speechProviders.map(({ provider, voices: opts }) => {
+      {speechModels.map(({ provider, model }) => {
         const pid = provider.info.provider_id;
-        const current = casting?.provider_voices.find((pv) => pv.provider_id === pid)?.voice_id ?? "";
+        const mid = model.model_id;
+        const opts = model.constraints.voices;
+        // A voice picked before casting was per model applies to every model
+        // of the service that offers it.
+        const shared = castFor(pid, "");
+        const current =
+          castFor(pid, mid) || (opts.some((v) => v.id === shared) ? shared : "");
         return (
-          <label key={pid} className="flex flex-wrap items-center gap-2 text-xs">
-            <span className="w-20">{provider.info.display_name}</span>
+          <label key={`${pid}/${mid}`} className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="w-36 min-w-0">
+              <span className="block truncate">{model.display_name}</span>
+              <span className="block truncate text-[11px]" style={{ color: "var(--rm-text-muted)" }}>
+                {provider.info.display_name}
+              </span>
+            </span>
             <select
-              data-testid={`voice-casting-${pid}`}
+              data-testid={`voice-casting-${pid}-${mid}`}
               value={current}
               onChange={async (e) => {
                 try {
-                  await api.setVoiceCasting(element.id, pid, e.target.value);
+                  await api.setVoiceCasting(element.id, pid, mid, e.target.value);
                   await load();
                 } catch (err) {
                   setError(err instanceof Error ? err.message : String(err));
@@ -176,7 +185,7 @@ export function VoiceCastingPanel({ element, elements }: VoiceCastingPanelProps)
                 color: "var(--rm-text)",
               }}
             >
-              <option value="">Service default</option>
+              <option value="">Not cast</option>
               {opts.map((v) => (
                 <option key={v.id} value={v.id}>
                   {v.label}

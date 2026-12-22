@@ -18,7 +18,7 @@ use crate::project::{MediaAsset, PingInfo, Project, StudioSettings};
 /// Environment variable overriding the studio storage root directory.
 pub const DATA_DIR_ENV: &str = "REELMOGUL_DATA_DIR";
 
-const SCHEMA_VERSION: i32 = 8;
+const SCHEMA_VERSION: i32 = 9;
 
 /// Thread-safe native studio metadata store backed by SQLite (WAL + FULL sync)
 /// and a SHA-256 content-addressable blob store.
@@ -1058,6 +1058,27 @@ fn migrate(conn: &mut Connection) -> Result<(), CoreError> {
         )?;
     }
 
+    if current < 9 {
+        // Voice casting is per model: one service's speech models have
+        // disjoint voices, so one voice per service could not name a voice
+        // for each. Existing rows keep `model_id = ''`, meaning any model of
+        // the service that offers the voice.
+        tx.execute_batch(
+            "CREATE TABLE voice_castings_v9 (
+                 voice_element_id TEXT NOT NULL REFERENCES library_elements(id) ON DELETE CASCADE,
+                 provider_id TEXT NOT NULL,
+                 model_id TEXT NOT NULL DEFAULT '',
+                 voice_id TEXT NOT NULL,
+                 PRIMARY KEY (voice_element_id, provider_id, model_id)
+             );
+             INSERT INTO voice_castings_v9 (voice_element_id, provider_id, model_id, voice_id)
+                 SELECT voice_element_id, provider_id, '', voice_id FROM voice_castings;
+             DROP TABLE voice_castings;
+             ALTER TABLE voice_castings_v9 RENAME TO voice_castings;
+             PRAGMA user_version = 9;",
+        )?;
+    }
+
     tx.commit()?;
     Ok(())
 }
@@ -1260,6 +1281,49 @@ mod tests {
         assert_eq!(projects.len(), 1);
         assert_eq!(projects[0].name, "Legacy Film");
         assert_eq!(projects[0].description, "");
+    }
+
+    /// v8 kept one voice per service; v9 keys casting per model and keeps
+    /// the old rows as "any model of this service".
+    #[test]
+    fn upgrades_v8_voice_casting_to_per_model() {
+        let dir = TempDir::new().expect("temp dir");
+        {
+            let store = StudioStore::open_in_dir(dir.path()).expect("fresh store");
+            let conn = store.conn.lock().expect("lock");
+            // Put the table back in its v8 shape with one row.
+            conn.execute_batch(
+                "INSERT INTO library_elements (id, scope, kind, name, created_at_ms, updated_at_ms)
+                     VALUES ('v1', 'global', 'voice', 'Mara voice', '1', '1');
+                 DROP TABLE voice_castings;
+                 CREATE TABLE voice_castings (
+                     voice_element_id TEXT NOT NULL REFERENCES library_elements(id) ON DELETE CASCADE,
+                     provider_id TEXT NOT NULL,
+                     voice_id TEXT NOT NULL,
+                     PRIMARY KEY (voice_element_id, provider_id)
+                 );
+                 INSERT INTO voice_castings VALUES ('v1', 'venice', 'af_bella');
+                 PRAGMA user_version = 8;",
+            )
+            .expect("seed v8");
+        }
+        let store = StudioStore::open_in_dir(dir.path()).expect("migrate v8->v9");
+        let casting = store.get_voice_casting("v1").expect("casting");
+        assert_eq!(casting.provider_voices.len(), 1);
+        let kept = &casting.provider_voices[0];
+        assert_eq!(
+            (
+                kept.provider_id.as_str(),
+                kept.model_id.as_str(),
+                kept.voice_id.as_str()
+            ),
+            ("venice", "", "af_bella")
+        );
+        // The same service can now hold a second voice for another model.
+        let casting = store
+            .set_voice_casting("v1", "venice", "tts-qwen3-1-7b", "Vivian")
+            .expect("per-model voice");
+        assert_eq!(casting.provider_voices.len(), 2);
     }
 
     #[test]
