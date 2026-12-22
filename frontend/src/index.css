@@ -83,6 +83,39 @@
   color: var(--rm-seamless-ink);
 }
 
+/* A frame on the contact sheet. Selecting one puts it under the loupe:
+   a light inner frame, the way a viewer sits on a print. */
+.rm-frame {
+  color: var(--rm-seamless-ink);
+}
+.rm-frame:focus-visible {
+  outline: 2px solid var(--rm-marker);
+  outline-offset: -2px;
+}
+.rm-frame-loupe {
+  position: absolute;
+  inset: 3px;
+  border: 2px solid var(--rm-seamless-ink);
+  pointer-events: none;
+}
+
+/* The china marker is drawn when a frame is kept, and simply there after. */
+@keyframes rm-marker-stroke {
+  from {
+    stroke-dashoffset: 1;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+.rm-marker-draw path {
+  stroke-dasharray: 1;
+  animation: rm-marker-stroke 0.42s cubic-bezier(0.3, 0, 0.2, 1) both;
+}
+.rm-marker-draw path.rm-marker-second {
+  animation-delay: 0.3s;
+}
+
 .rm-sheet {
   background: var(--rm-paper);
   color: var(--rm-ink);
@@ -182,7 +215,8 @@
 @media (prefers-reduced-motion: reduce) {
   .rm-check-in,
   .rm-tally,
-  .rm-indeterminate {
+  .rm-indeterminate,
+  .rm-marker-draw path {
     animation: none;
   }
 }

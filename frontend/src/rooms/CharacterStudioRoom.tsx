@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
 import type { CastMember, CharacterCasting, Project } from "../api/types";
 import { BriefDesk } from "../components/character/BriefDesk";
+import { CastingDesk } from "../components/character/CastingDesk";
 import { CastRail } from "../components/character/CastRail";
 import { castStatus, count, toneColor } from "../components/character/castStatus";
 import type { RoomId } from "../lib/rooms";
@@ -144,6 +145,13 @@ export function CharacterStudioRoom({
   );
 }
 
+type Desk = "brief" | "casting";
+
+const DESKS: { id: Desk; label: string }[] = [
+  { id: "brief", label: "Brief" },
+  { id: "casting", label: "Casting" },
+];
+
 function CharacterStage({
   casting,
   onChanged,
@@ -151,6 +159,7 @@ function CharacterStage({
   casting: CharacterCasting;
   onChanged: () => Promise<void>;
 }) {
+  const [desk, setDesk] = useState<Desk>("brief");
   const status = castStatus(casting.member);
   return (
     <section aria-label={casting.element.name} className="space-y-5">
@@ -166,7 +175,37 @@ function CharacterStage({
           {count(casting.member.line_count, "line")}
         </span>
       </div>
-      <BriefDesk casting={casting} onSaved={onChanged} />
+      <div role="tablist" aria-label="Departments" className="flex gap-5 border-b" style={{ borderColor: "var(--rm-hairline)" }}>
+        {DESKS.map((d) => {
+          const active = d.id === desk;
+          return (
+            <button
+              key={d.id}
+              type="button"
+              role="tab"
+              id={`desk-tab-${d.id}`}
+              aria-selected={active}
+              aria-controls="desk-panel"
+              data-testid={`desk-tab-${d.id}`}
+              onClick={() => setDesk(d.id)}
+              className="rm-focus -mb-px border-b-2 px-0.5 pb-2 text-sm font-medium"
+              style={{
+                borderColor: active ? "var(--rm-accent)" : "transparent",
+                color: active ? "var(--rm-text)" : "var(--rm-text-secondary)",
+              }}
+            >
+              {d.label}
+            </button>
+          );
+        })}
+      </div>
+      <div role="tabpanel" id="desk-panel" aria-labelledby={`desk-tab-${desk}`}>
+        {desk === "brief" ? (
+          <BriefDesk casting={casting} onSaved={onChanged} />
+        ) : (
+          <CastingDesk casting={casting} onChanged={onChanged} />
+        )}
+      </div>
     </section>
   );
 }
