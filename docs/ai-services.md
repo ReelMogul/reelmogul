@@ -76,7 +76,8 @@ and those still in the room from earlier, and how each line is delivered.
 
 Its answer is written onto the shots (`linked_element_ids`, `delivery`,
 `plan_source = scene_plan`), so every shot carries a reference for everyone in
-it. Two things the script settles outrank the plan: an on-screen speaker is in
+it. From then on the shot's cast is who the plan linked: the film review
+does not read names out of a planned shot's text. Two things the script settles outrank the plan: an on-screen speaker is in
 their own shot, and a voice-over or off-screen speaker is not. With no text
 service, an unreadable answer, or the offline demo, the parser's shots are left
 as they are and the result says why. Editing a shot by hand marks it

@@ -1839,8 +1839,17 @@ fn mentions(hay_lower: &str, name: &str) -> bool {
     false
 }
 
-/// Characters a shot calls for, from its description and on-screen speaker.
+/// Characters a shot calls for. Once the scene plan has decided who is on
+/// screen, those are the characters it linked: the action text a shot
+/// carries describes the whole beat, and names people the camera is not on.
+/// Until then, whoever the description and the on-screen speaker name.
 fn named_characters<'a>(shot: &Shot, characters: &'a [LibraryElement]) -> Vec<&'a LibraryElement> {
+    if shot.plan_source == "scene_plan" {
+        return characters
+            .iter()
+            .filter(|c| shot.linked_element_ids.contains(&c.id))
+            .collect();
+    }
     let mut hay = format!("{} {}", shot.title, shot.description);
     if !shot.dialogue_speaker.trim().is_empty() && !is_off_screen_speaker(&shot.dialogue_speaker) {
         hay.push(' ');
@@ -4738,6 +4747,56 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
             schema["properties"]["people"]["items"]["properties"]["who"]["enum"],
             json!(["MARA", "JONAS", "extra", "unknown"])
         );
+    }
+
+    /// Live render 2026-12-22: the scene plan put MARA alone in her
+    /// close-up, the action text it carried still named JONAS, and the
+    /// cross-shot check compared Jonas's reference with Mara's face and
+    /// reported that Jonas had changed.
+    #[test]
+    fn a_planned_shot_calls_for_who_the_plan_put_in_it() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = StudioStore::open_in_dir(dir.path().join("studio")).expect("store");
+        let proj = store.create_project("Harbor Light").expect("project");
+        let character = |name: &str| {
+            store
+                .create_library_element(crate::library::CreateElementRequest {
+                    project_id: Some(proj.id.clone()),
+                    kind: ElementKind::Character,
+                    name: name.into(),
+                    description: String::new(),
+                    prompt_notes: String::new(),
+                    initial_asset_ids: Vec::new(),
+                })
+                .expect("element")
+        };
+        let cast = vec![character("MARA"), character("JONAS")];
+        let by_id: HashMap<&str, &LibraryElement> =
+            cast.iter().map(|e| (e.id.as_str(), e)).collect();
+        let calls_for = |s: &Shot| shot_calls_for(s, &named_characters(s, &cast), &by_id).0;
+
+        let mut close_up = shot(2000, true);
+        close_up.description =
+            "Mara speaks. A weathered hand stops her pencil. JONAS, 70s, stares at the letters."
+                .into();
+        close_up.dialogue_speaker = "Mara".into();
+        close_up.linked_element_ids = vec![cast[0].id.clone()];
+
+        // As the parser left it, the text is all there is to go on.
+        assert_eq!(calls_for(&close_up), ["MARA", "JONAS"]);
+
+        // Once the scene plan has said who is on screen, that is the answer.
+        close_up.plan_source = "scene_plan".into();
+        assert_eq!(calls_for(&close_up), ["MARA"]);
+        let facts = ShotFacts {
+            shot: &close_up,
+            source: ShotSource::VideoTake,
+            named: named_characters(&close_up, &cast),
+            linked_locations: 0,
+            refs_dropped: false,
+        };
+        let cause = likely_cause(IssueCategory::Identity, &facts).unwrap_or_default();
+        assert!(!cause.contains("not linked"), "{cause}");
     }
 
     #[test]
