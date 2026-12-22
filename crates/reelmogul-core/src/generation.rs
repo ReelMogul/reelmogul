@@ -2252,6 +2252,18 @@ impl StudioStore {
         })
     }
 
+    /// The labeled references a job was submitted with, in order.
+    fn job_references(&self, job_id: &str) -> Result<Vec<String>, CoreError> {
+        let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let raw: String = conn.query_row(
+            "SELECT params_json FROM generation_jobs WHERE id = ?1",
+            params![job_id],
+            |r| r.get(0),
+        )?;
+        let p: StoredJobParams = serde_json::from_str(&raw).unwrap_or_default();
+        Ok(p.labeled_refs.into_iter().map(|r| r.asset_id).collect())
+    }
+
     fn store_remote(&self, job_id: &str, remote: &RemoteJob) -> Result<(), CoreError> {
         let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
         conn.execute(
@@ -2697,7 +2709,9 @@ impl StudioStore {
                     .strip_prefix("identity_view.")
                     .and_then(crate::refpack::ViewRole::parse)
                 {
-                    self.land_identity_view(element_id, view, &a.id)?;
+                    // The face it was made from is the job's one reference.
+                    let made_from = self.job_references(&job.id)?.into_iter().next();
+                    self.land_identity_view(element_id, view, &a.id, made_from.as_deref())?;
                 }
             }
             ("onboarding_probe", _, _) => {

@@ -453,6 +453,19 @@ pub struct CharacterCasting {
     pub auditions: Vec<VoiceAudition>,
     /// The voice cast for each speech model.
     pub voices: Vec<ProviderVoice>,
+    /// The identity set: front, three-quarter, profile, full body, each
+    /// with the picture that fills it.
+    pub identity: Vec<IdentityFrame>,
+}
+
+/// One view of the identity set.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct IdentityFrame {
+    pub view: ViewRole,
+    pub asset_id: Option<String>,
+    pub blob_sha256: Option<String>,
+    /// Being shot right now.
+    pub in_flight: bool,
 }
 
 /// Who the camera is looking for: the brief, else whatever the Library says.
@@ -796,7 +809,21 @@ impl StudioStore {
             cast_state: member.cast_state,
             ..self.character_sheet(element_id)?
         };
+        let identity = [ViewRole::FaceFront]
+            .into_iter()
+            .chain(IDENTITY_VIEWS)
+            .map(|view| {
+                let filed = identity_picture(&element, view);
+                IdentityFrame {
+                    view,
+                    asset_id: filed.map(|a| a.asset_id.clone()),
+                    blob_sha256: filed.map(|a| a.asset.blob_sha256.clone()),
+                    in_flight: self.in_hand(&format!("view:{element_id}:{}", view.as_str())),
+                }
+            })
+            .collect();
         Ok(CharacterCasting {
+            identity,
             sides: self.character_sides(element_id)?,
             rounds: self.casting_rounds(element_id)?,
             auditions: self.voice_auditions(element_id)?,
@@ -900,7 +927,13 @@ impl StudioStore {
         call_back: &[String],
     ) -> Result<CastingRound, CoreError> {
         self.require_character(element_id)?;
-        let count = count.clamp(1, MAX_ROUND_SIZE);
+        if call_back.len() > MAX_ROUND_SIZE as usize {
+            return Err(CoreError::InvalidInput(format!(
+                "Call back at most {MAX_ROUND_SIZE} faces at a time."
+            )));
+        }
+        // Everyone called back is photographed again at least once.
+        let count = count.max(call_back.len() as u32).clamp(1, MAX_ROUND_SIZE);
         let note: String = note.trim().chars().take(MAX_TRAIT_CHARS).collect();
         let mut faces: Vec<String> = Vec::new();
         for id in call_back {
@@ -962,6 +995,10 @@ impl StudioStore {
         if candidate.asset_id.is_some() {
             return Ok(candidate);
         }
+        // Already being shot (the round's own shoot, or an earlier click).
+        let Some(_shooting) = self.take_in_hand(format!("candidate:{candidate_id}")) else {
+            return Ok(candidate);
+        };
         let element = self.get_library_element(&candidate.element_id)?;
         let (round_number, note, size): (u32, String, u32) = {
             let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
@@ -1162,12 +1199,26 @@ impl StudioStore {
     /// come off the character (they stay in the project's media), and stills
     /// and takes that show the character are marked to redo.
     pub fn cast_candidate(&self, candidate_id: &str) -> Result<CharacterCasting, CoreError> {
+        // One at a time: the steps below read, then write.
+        let _one_at_a_time = self
+            .casting_gate
+            .lock()
+            .map_err(|_| CoreError::LockPoisoned)?;
         let c = self.casting_candidate(candidate_id)?;
         let Some(asset_id) = c.asset_id.clone() else {
             return Err(CoreError::InvalidInput(
                 "this headshot is not finished".into(),
             ));
         };
+        if c.state == CandidateState::Cast
+            && face_asset(&self.get_library_element(&c.element_id)?) == Some(asset_id.as_str())
+        {
+            return self.character_casting(&c.element_id);
+        }
+        // Somebody's own choice of face clears the studio's mark, unless a
+        // voice the studio picked is still waiting to be heard.
+        let before = self.character_casting(&c.element_id)?.member;
+        let keep_mark = before.cast_state == CastState::Provisional && before.has_voice;
         // Forks a new draft when the character is locked.
         let element =
             self.add_element_asset(&c.element_id, &asset_id, ViewRole::FaceFront.label(), true)?;
@@ -1194,7 +1245,9 @@ impl StudioStore {
             )?;
             tx.commit()?;
         }
-        self.set_cast_state(&c.element_id, CastState::Cast)?;
+        if !keep_mark {
+            self.set_cast_state(&c.element_id, CastState::Cast)?;
+        }
         self.mark_character_shots_stale(&element, false, "Recast: redo to show the new face")?;
         self.character_casting(&c.element_id)
     }
@@ -1294,6 +1347,12 @@ impl StudioStore {
                 element.name
             )));
         };
+        let Some(_shooting) = self.take_in_hand(format!("view:{element_id}:{}", view.as_str()))
+        else {
+            return Err(CoreError::InvalidInput(
+                "That view is already being shot.".into(),
+            ));
+        };
         let pin = self.face_holding_model(secrets)?;
         let traits = self.character_sheet(element_id)?.traits;
         let look = self.casting_look(element.project_id.as_deref());
@@ -1353,24 +1412,39 @@ impl StudioStore {
         Ok(jobs)
     }
 
-    /// A finished identity view is filed on the character, in place of an
-    /// earlier one of the same view (`finalize_job`).
+    /// A finished identity view is filed on the character, in place of the
+    /// studio's earlier one of the same view (`finalize_job`). Pictures
+    /// somebody filed by hand stay, whatever their label reads as.
+    ///
+    /// `made_from` is the face the view was made from. When the character
+    /// has been recast since, the view shows somebody else and is not
+    /// filed; `false` says so.
     pub(crate) fn land_identity_view(
         &self,
         element_id: &str,
         view: ViewRole,
         asset_id: &str,
-    ) -> Result<(), CoreError> {
+        made_from: Option<&str>,
+    ) -> Result<bool, CoreError> {
+        let _one_at_a_time = self
+            .casting_gate
+            .lock()
+            .map_err(|_| CoreError::LockPoisoned)?;
+        if let Some(face) = made_from
+            && face_asset(&self.get_library_element(element_id)?) != Some(face)
+        {
+            return Ok(false);
+        }
         let element = self.add_element_asset(element_id, asset_id, view.label(), false)?;
         let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
         for old in element.assets.iter().filter(|a| {
             a.asset.kind == MediaKind::Image
                 && a.asset_id != asset_id
-                && ViewRole::of(&a.angle_label) == view
+                && a.angle_label == view.label()
         }) {
             conn.execute("DELETE FROM element_assets WHERE id = ?1", params![old.id])?;
         }
-        Ok(())
+        Ok(true)
     }
 
     // ---- Voice ----
@@ -1633,25 +1707,60 @@ impl StudioStore {
             }
         };
         self.set_voice_casting(&voice_element, provider_id, model_id, voice_id)?;
-        {
-            let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
-            conn.execute(
-                "UPDATE voice_auditions SET state = 'ready'
-                 WHERE element_id = ?1 AND state = 'cast'",
-                params![element_id],
-            )?;
-            conn.execute(
-                "UPDATE voice_auditions SET state = 'cast'
-                 WHERE element_id = ?1 AND provider_id = ?2 AND model_id = ?3 AND voice_id = ?4
-                   AND asset_id IS NOT NULL",
-                params![element_id, provider_id, model_id, voice_id],
-            )?;
-        }
+        self.mark_cast_audition(element_id, provider_id, model_id, voice_id)?;
         if before != self.character_voices(element_id)? {
             self.mark_character_shots_stale(&element, true, "Voice recast: redo the line")?;
         }
         self.character_casting(element_id)
     }
+}
+
+impl StudioStore {
+    /// Marks the audition of the voice just cast. A character has one cast
+    /// voice per speech model, so only that model's earlier mark is cleared.
+    pub(crate) fn mark_cast_audition(
+        &self,
+        element_id: &str,
+        provider_id: &str,
+        model_id: &str,
+        voice_id: &str,
+    ) -> Result<(), CoreError> {
+        let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        conn.execute(
+            "UPDATE voice_auditions SET state = 'ready'
+             WHERE element_id = ?1 AND provider_id = ?2 AND model_id = ?3 AND state = 'cast'",
+            params![element_id, provider_id, model_id],
+        )?;
+        conn.execute(
+            "UPDATE voice_auditions SET state = 'cast'
+             WHERE element_id = ?1 AND provider_id = ?2 AND model_id = ?3 AND voice_id = ?4
+               AND asset_id IS NOT NULL",
+            params![element_id, provider_id, model_id, voice_id],
+        )?;
+        Ok(())
+    }
+}
+
+/// The picture that fills one view of the identity set: the face for the
+/// front, else the studio's own view, else whatever was filed by hand under
+/// a label that reads as that view.
+fn identity_picture(
+    element: &LibraryElement,
+    view: ViewRole,
+) -> Option<&crate::library::ElementAsset> {
+    let pictures = || {
+        element
+            .assets
+            .iter()
+            .filter(|a| a.asset.kind == MediaKind::Image)
+    };
+    if view == ViewRole::FaceFront {
+        let face = face_asset(element)?;
+        return pictures().find(|a| a.asset_id == face);
+    }
+    pictures()
+        .find(|a| a.angle_label == view.label())
+        .or_else(|| pictures().find(|a| ViewRole::of(&a.angle_label) == view))
 }
 
 const CANDIDATE_SELECT: &str = "SELECT c.id, c.round_id, c.element_id, c.slot, c.job_id,
@@ -1834,6 +1943,17 @@ mod tests {
             .into_iter()
             .find(|e| e.name.eq_ignore_ascii_case(name))
             .expect("character")
+    }
+
+    /// A picture somebody brought in themselves.
+    fn picture(store: &StudioStore, name: &str) -> crate::project::MediaAsset {
+        let path = store.data_dir.join(name.replace('/', "-"));
+        crate::media::generate_demo_image(&path, "#445566", 320, 180).expect("demo image");
+        let asset = store
+            .import_media_file(&path, None, "test", "{}")
+            .expect("import");
+        let _ = std::fs::remove_file(&path);
+        asset
     }
 
     fn blank_character(name: &str) -> LibraryElement {
@@ -2120,6 +2240,262 @@ mod tests {
                 .generate_identity_view(&secrets, &mara.id, ViewRole::FaceFront, false)
                 .await
                 .is_err()
+        );
+    }
+
+    /// Review of phase 1: a view still rendering when the character was
+    /// recast landed on the new face, so wide shots led with one person's
+    /// body beside another's face.
+    #[tokio::test]
+    async fn a_view_of_an_earlier_face_is_not_filed_on_a_recast_character() {
+        let (_dir, store, secrets, project_id, _video) = harbor();
+        let mara = character(&store, &project_id, "Mara");
+        let round = store
+            .run_casting_round(&secrets, &mara.id, "", 2, &[], false)
+            .await
+            .expect("round");
+        let (first, second) = (&round.candidates[0], &round.candidates[1]);
+        store.cast_candidate(&first.id).expect("cast the first");
+        // A view of the first face, made but not yet landed...
+        let late = store
+            .run_generation_job(
+                &secrets,
+                SubmitJobRequest::new(ProductionTask::DesignReference, "full length".to_string()),
+            )
+            .await
+            .expect("a picture")
+            .output_asset
+            .expect("asset");
+        // ...when the second is cast.
+        store.cast_candidate(&second.id).expect("recast");
+        let old_face = first.asset_id.as_deref();
+        assert!(
+            !store
+                .land_identity_view(&mara.id, ViewRole::FullBody, &late.id, old_face)
+                .expect("land")
+        );
+        let after = store.character_casting(&mara.id).expect("casting");
+        assert_eq!(after.member.views, [ViewRole::FaceFront]);
+        // Made from the face the character has now, it is filed.
+        let new_face = second.asset_id.as_deref();
+        assert!(
+            store
+                .land_identity_view(&mara.id, ViewRole::FullBody, &late.id, new_face)
+                .expect("land")
+        );
+
+        // Casting the face that is already cast changes nothing.
+        let before = store.character_casting(&mara.id).expect("casting");
+        let again = store.cast_candidate(&second.id).expect("cast again");
+        assert_eq!(pictures(&again.element), pictures(&before.element));
+        assert_eq!(
+            again.element.current_revision,
+            before.element.current_revision
+        );
+    }
+
+    /// Review of phase 1: landing a view removed any picture whose label
+    /// read as the same view, so a hand-filed "Wardrobe" picture vanished
+    /// when the full-length view was made; and the app read labels its own
+    /// way, offering to pay for a view the character already had.
+    #[tokio::test]
+    async fn pictures_filed_by_hand_stay_and_fill_their_frame() {
+        let (_dir, store, secrets, project_id, _video) = harbor();
+        let mara = character(&store, &project_id, "Mara");
+        let round = store
+            .run_casting_round(&secrets, &mara.id, "", 1, &[], false)
+            .await
+            .expect("round");
+        store.cast_candidate(&round.candidates[0].id).expect("cast");
+        let by_hand = |label: &str| {
+            let asset = picture(&store, &format!("{label}.png"));
+            store
+                .add_element_asset(&mara.id, &asset.id, label, false)
+                .expect("filed");
+            asset.id
+        };
+        let wardrobe = by_hand("Wardrobe");
+        let turn = by_hand("3/4 Turn");
+
+        let frame = |c: &CharacterCasting, view: ViewRole| {
+            c.identity
+                .iter()
+                .find(|f| f.view == view)
+                .cloned()
+                .expect("a frame per view")
+        };
+        let casting = store.character_casting(&mara.id).expect("casting");
+        assert_eq!(casting.identity.len(), 4);
+        assert_eq!(
+            frame(&casting, ViewRole::FaceThreeQuarter)
+                .asset_id
+                .as_deref(),
+            Some(turn.as_str())
+        );
+        assert_eq!(
+            frame(&casting, ViewRole::FullBody).asset_id.as_deref(),
+            Some(wardrobe.as_str())
+        );
+        assert!(frame(&casting, ViewRole::FaceProfile).asset_id.is_none());
+        // Only the profile is missing, so only the profile is made.
+        let made = store
+            .generate_identity_views(&secrets, &mara.id, false)
+            .await
+            .expect("views");
+        assert_eq!(made.len(), 1);
+
+        // Shooting the studio's own full-length view leaves the wardrobe
+        // picture on file, and the frame shows the studio's.
+        store
+            .generate_identity_view(&secrets, &mara.id, ViewRole::FullBody, false)
+            .await
+            .expect("full body");
+        let casting = store.character_casting(&mara.id).expect("casting");
+        let labels: Vec<String> = pictures(&casting.element)
+            .into_iter()
+            .map(|p| p.0)
+            .collect();
+        assert!(labels.contains(&"Wardrobe".to_string()), "{labels:?}");
+        assert!(labels.contains(&"Full body".to_string()), "{labels:?}");
+        assert_ne!(
+            frame(&casting, ViewRole::FullBody).asset_id.as_deref(),
+            Some(wardrobe.as_str())
+        );
+    }
+
+    /// Review of phase 1: leaving the desk and coming back re-armed the
+    /// paid buttons, because only the page knew a picture was being shot.
+    #[tokio::test]
+    async fn a_picture_in_hand_is_not_started_twice() {
+        let (_dir, store, secrets, project_id, _video) = harbor();
+        let mara = character(&store, &project_id, "Mara");
+        let round = store
+            .open_casting_round(&mara.id, "", 1, &[])
+            .expect("round");
+        let headshot = &round.candidates[0];
+        let jobs = |store: &StudioStore| -> u32 {
+            let conn = store.conn.lock().unwrap();
+            conn.query_row("SELECT COUNT(*) FROM generation_jobs", [], |r| r.get(0))
+                .unwrap()
+        };
+        {
+            let _shooting = store
+                .take_in_hand(format!("candidate:{}", headshot.id))
+                .expect("in hand");
+            let same = store
+                .shoot_candidate(&secrets, &headshot.id, false)
+                .await
+                .expect("already being shot");
+            assert_eq!(same.state, CandidateState::Pending);
+            assert_eq!(jobs(&store), 0);
+        }
+        let shot = store
+            .shoot_candidate(&secrets, &headshot.id, false)
+            .await
+            .expect("shot");
+        assert_eq!(shot.state, CandidateState::Ready);
+        store.cast_candidate(&shot.id).expect("cast");
+
+        let before = jobs(&store);
+        let _shooting = store
+            .take_in_hand(format!("view:{}:full_body", mara.id))
+            .expect("in hand");
+        let casting = store.character_casting(&mara.id).expect("casting");
+        let in_flight: Vec<ViewRole> = casting
+            .identity
+            .iter()
+            .filter(|f| f.in_flight)
+            .map(|f| f.view)
+            .collect();
+        assert_eq!(in_flight, [ViewRole::FullBody]);
+        let err = store
+            .generate_identity_view(&secrets, &mara.id, ViewRole::FullBody, false)
+            .await
+            .expect_err("already being shot");
+        assert!(err.to_string().contains("already being shot"), "{err}");
+        assert_eq!(jobs(&store), before);
+    }
+
+    /// Review of phase 1: a headshot whose shoot died with the app stayed
+    /// "still being shot" for a quarter of an hour, with the desk locked.
+    #[tokio::test]
+    async fn pictures_cut_short_by_a_restart_can_be_shot_again_at_once() {
+        let dir = TempDir::new().expect("temp dir");
+        let data = dir.path().join("studio");
+        let secrets = SecretStore::isolated_file(dir.path().join("secrets.env"));
+        let (mara_id, headshot_id) = {
+            let store = StudioStore::open_in_dir(&data).expect("store");
+            let proj = store.create_project("Harbor Light").expect("project");
+            let mara = store
+                .create_library_element(CreateElementRequest {
+                    project_id: Some(proj.id.clone()),
+                    kind: ElementKind::Character,
+                    name: "Mara".into(),
+                    description: String::new(),
+                    prompt_notes: String::new(),
+                    initial_asset_ids: Vec::new(),
+                })
+                .expect("character");
+            let round = store
+                .open_casting_round(&mara.id, "", 1, &[])
+                .expect("round");
+            assert_eq!(round.candidates[0].state, CandidateState::Pending);
+            (mara.id, round.candidates[0].id.clone())
+        };
+        let store = StudioStore::open_in_dir(&data).expect("reopened");
+        store.set_demo_providers(true);
+        let rounds = store.casting_rounds(&mara_id).expect("rounds");
+        let cut_short = &rounds[0].candidates[0];
+        assert_eq!(cut_short.state, CandidateState::Failed);
+        assert!(
+            cut_short.error.contains("closed before"),
+            "{}",
+            cut_short.error
+        );
+        let shot = store
+            .shoot_candidate(&secrets, &headshot_id, false)
+            .await
+            .expect("shot again");
+        assert_eq!(shot.state, CandidateState::Ready);
+    }
+
+    /// Review of phase 1: voices are cast per speech model, but casting one
+    /// cleared the cast mark on every model's audition.
+    #[test]
+    fn casting_a_voice_leaves_other_models_auditions_marked() {
+        let (_dir, store, _secrets, project_id, _video) = harbor();
+        let mara = character(&store, &project_id, "Mara");
+        let asset = picture(&store, "a.png");
+        let audition = |id: &str, model: &str, voice: &str, state: &str| {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO voice_auditions
+                    (id, element_id, provider_id, model_id, voice_id, asset_id, state, created_at_ms)
+                 VALUES (?1, ?2, 'venice', ?3, ?4, ?5, ?6, '1')",
+                params![id, mara.id, model, voice, asset.id, state],
+            )
+            .unwrap();
+        };
+        audition("a1", "tts-kokoro", "af_bella", "cast");
+        audition("a2", "tts-kokoro", "af_sky", "ready");
+        audition("a3", "tts-eleven", "Rachel", "cast");
+        store
+            .mark_cast_audition(&mara.id, "venice", "tts-kokoro", "af_sky")
+            .expect("mark");
+        let states: Vec<(String, String)> = {
+            let conn = store.conn.lock().unwrap();
+            let mut q = conn
+                .prepare("SELECT id, state FROM voice_auditions ORDER BY id")
+                .unwrap();
+            q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let want = [("a1", "ready"), ("a2", "cast"), ("a3", "cast")];
+        assert_eq!(
+            states,
+            want.map(|(a, b)| (a.to_string(), b.to_string())).to_vec()
         );
     }
 

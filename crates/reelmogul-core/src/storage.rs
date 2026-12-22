@@ -38,6 +38,8 @@ pub struct StudioStore {
     pub(crate) active_polls: Mutex<std::collections::HashSet<String>>,
     /// Render batches with a live runner (one runner per batch).
     pub(crate) active_batches: Mutex<std::collections::HashSet<String>>,
+    /// Serializes the read-then-write steps of casting a face.
+    pub(crate) casting_gate: Mutex<()>,
     /// Paid work this process has in hand, by key (see [`InHand`]).
     pub(crate) active_work: Mutex<std::collections::HashSet<String>>,
     /// Opt-in replay cache for identical generation requests (film test
@@ -143,6 +145,24 @@ impl StudioStore {
              WHERE status IN ('queued', 'running') AND remote_json IS NULL",
             params![reconciled_at],
         )?;
+        // A headshot or a reading whose shoot died with the process (no job
+        // yet, or a job just failed above) will never land: say so now, so
+        // it can be shot again. One still running at the service keeps its
+        // job and lands when that finishes.
+        for table in ["casting_candidates", "voice_auditions"] {
+            conn.execute(
+                &format!(
+                    "UPDATE {table}
+                     SET state = 'failed',
+                         error = 'The studio closed before this was finished. Shoot it again.'
+                     WHERE state = 'pending' AND asset_id IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM generation_jobs j
+                                       WHERE j.target_id = {table}.id
+                                         AND j.status IN ('queued', 'running'))"
+                ),
+                [],
+            )?;
+        }
 
         Ok(Self {
             data_dir,
@@ -158,6 +178,7 @@ impl StudioStore {
             active_polls: Mutex::new(std::collections::HashSet::new()),
             active_batches: Mutex::new(std::collections::HashSet::new()),
             active_work: Mutex::new(std::collections::HashSet::new()),
+            casting_gate: Mutex::new(()),
             generation_cache: Mutex::new(None),
         })
     }

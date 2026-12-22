@@ -242,6 +242,11 @@ export type CharacterCasting = {
 	auditions: VoiceAudition[],
 	/**  The voice cast for each speech model. */
 	voices: ProviderVoice[],
+	/**
+	 *  The identity set: front, three-quarter, profile, full body, each
+	 *  with the picture that fills it.
+	 */
+	identity: IdentityFrame[],
 };
 
 /**  A character's brief and cast state. */
@@ -535,6 +540,15 @@ export type GuideStep = {
 	/**  `"complete"`, `"current"`, or `"upcoming"`. */
 	status: string,
 	summary: string,
+};
+
+/**  One view of the identity set. */
+export type IdentityFrame = {
+	view: ViewRole,
+	asset_id: string | null,
+	blob_sha256: string | null,
+	/**  Being shot right now. */
+	in_flight: boolean,
 };
 
 /**  Summary returned to UI / API callers after importing a `.rmlibrary` pack. */
