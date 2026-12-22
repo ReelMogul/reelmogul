@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 
 use crate::CoreError;
+use crate::ai::quality;
 use crate::ai::spec::{Capability, Lifecycle, ModelSpec};
 
 /// Something the studio does that needs an AI model.
@@ -103,6 +104,12 @@ impl ProductionTask {
             self,
             Self::DesignReference | Self::StoryboardStill | Self::ShotTake | Self::Dialogue
         )
+    }
+
+    /// Whether the cheapest good-enough model should do this task rather
+    /// than the best one. True for high-volume judgement calls.
+    pub const fn prefers_cheap(self) -> bool {
+        matches!(self, Self::Decide)
     }
 
     /// Capabilities a model must have: every group must be satisfied by at
@@ -201,9 +208,16 @@ pub struct TaskFit {
     pub missing_preferred: Vec<Capability>,
     /// Lifecycle or other warnings in plain words.
     pub warnings: Vec<String>,
-    /// Higher is better; used to rank qualifying models.
+    /// The studio's quality tier for this model on this task, 1 to 5
+    /// (see [`quality::tier`]).
+    pub quality: u8,
+    /// Higher is better; used to rank qualifying models. Quality outranks
+    /// preferred capabilities: one tier is worth two of them.
     pub score: u32,
 }
+
+/// Score points per quality tier (a preferred capability is worth 10).
+const QUALITY_WEIGHT: u32 = 20;
 
 /// Evaluates `spec` against `task`.
 pub fn evaluate_fit(spec: &ModelSpec, task: ProductionTask) -> TaskFit {
@@ -241,8 +255,9 @@ pub fn evaluate_fit(spec: &ModelSpec, task: ProductionTask) -> TaskFit {
         Lifecycle::Deprecated { .. } => 1,
         Lifecycle::Retired => 0,
     };
+    let quality = quality::tier(spec, task);
     let score = if qualifies {
-        100 + preferred_hit * 10 + lifecycle_bonus
+        100 + u32::from(quality) * QUALITY_WEIGHT + preferred_hit * 10 + lifecycle_bonus
     } else {
         0
     };
@@ -252,6 +267,7 @@ pub fn evaluate_fit(spec: &ModelSpec, task: ProductionTask) -> TaskFit {
         missing_required,
         missing_preferred,
         warnings,
+        quality,
         score,
     }
 }
@@ -369,6 +385,32 @@ pub fn suggest_connections(
 mod tests {
     use super::*;
     use crate::ai::spec::{Lifecycle, ModelSpec};
+
+    #[test]
+    fn quality_outranks_preferred_capabilities() {
+        use Capability as C;
+        // The weak voice model has one more preferred flag than the strong
+        // one; counting flags alone used to pick it.
+        let weak = spec("venice", "tts-qwen3-1-7b", &[C::Speech, C::SpeechStyle]);
+        let strong = spec("venice", "tts-elevenlabs-turbo-v2-5", &[C::Speech]);
+        let weak_fit = evaluate_fit(&weak, ProductionTask::Dialogue);
+        let strong_fit = evaluate_fit(&strong, ProductionTask::Dialogue);
+        assert!(weak_fit.missing_preferred.len() < strong_fit.missing_preferred.len());
+        assert!(strong_fit.quality > weak_fit.quality);
+        assert!(strong_fit.score > weak_fit.score);
+        let models = [weak, strong];
+        assert_eq!(
+            best_model_for(&models, ProductionTask::Dialogue)
+                .unwrap()
+                .model_id,
+            "tts-elevenlabs-turbo-v2-5"
+        );
+
+        // On the shipped Venice catalog, dialogue goes to ElevenLabs.
+        let venice = crate::ai::catalog_for("venice");
+        let pick = best_model_for(&venice, ProductionTask::Dialogue).expect("venice speaks");
+        assert!(pick.model_id.contains("elevenlabs"), "{}", pick.model_id);
+    }
 
     fn spec(provider: &str, id: &str, caps: &[Capability]) -> ModelSpec {
         ModelSpec {

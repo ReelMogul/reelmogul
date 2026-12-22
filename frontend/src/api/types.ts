@@ -1011,7 +1011,15 @@ export type TaskFit = {
 	missing_preferred: Capability[],
 	/**  Lifecycle or other warnings in plain words. */
 	warnings: string[],
-	/**  Higher is better; used to rank qualifying models. */
+	/**
+	 *  The studio's quality tier for this model on this task, 1 to 5
+	 *  (see [`quality::tier`]).
+	 */
+	quality: number,
+	/**
+	 *  Higher is better; used to rank qualifying models. Quality outranks
+	 *  preferred capabilities: one tier is worth two of them.
+	 */
 	score: number,
 };
 

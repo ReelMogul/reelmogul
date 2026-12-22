@@ -11,6 +11,7 @@ pub mod http;
 #[cfg(any(test, feature = "test-support"))]
 pub mod mock;
 pub mod providers;
+pub mod quality;
 pub mod request;
 pub mod routing;
 pub mod spec;

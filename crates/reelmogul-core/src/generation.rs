@@ -575,6 +575,26 @@ fn provider_rank(task: ProductionTask, provider_id: &str) -> usize {
         .unwrap_or(if provider_id == "demo" { 1000 } else { 100 })
 }
 
+/// Lowest quality tier trusted with judgement calls when a cheaper model is
+/// preferred over the best one.
+const GOOD_ENOUGH_TIER: u8 = 4;
+
+/// Price of a typical judgement call (mostly input), for comparing text
+/// models only. A model with no published price sorts last.
+fn relative_text_price(spec: &ModelSpec) -> u32 {
+    match spec.pricing {
+        ai::Pricing::Quote | ai::Pricing::Unknown => u32::MAX,
+        _ => ai::estimate_cents(
+            spec,
+            ai::EstimateUnits {
+                input_tokens: 4_000_000,
+                output_tokens: 300_000,
+                ..ai::EstimateUnits::default()
+            },
+        ),
+    }
+}
+
 fn kind_of(provider_id: &str) -> ProviderKind {
     crate::ai::providers::provider_info(provider_id).map_or(ProviderKind::ApiKey, |i| i.kind)
 }
@@ -1220,6 +1240,10 @@ impl StudioStore {
 
     /// Qualifying connected models for a task, best first (provider
     /// preference, then fit score, then catalog order).
+    ///
+    /// Tasks that prefer a cheap model ([`ProductionTask::prefers_cheap`])
+    /// are ranked differently: models at or above the good-enough quality
+    /// tier come first, cheapest first, then provider preference.
     fn ranked_options(task: ProductionTask, connected: &[ModelSpec]) -> Vec<(ModelSpec, TaskFit)> {
         let mut opts: Vec<(usize, usize, ModelSpec, TaskFit)> = connected
             .iter()
@@ -1230,11 +1254,25 @@ impl StudioStore {
                     .then(|| (provider_rank(task, &m.provider_id), i, m.clone(), fit))
             })
             .collect();
-        opts.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then(b.3.score.cmp(&a.3.score))
-                .then(a.1.cmp(&b.1))
-        });
+        if task.prefers_cheap() {
+            // Good enough means the judging tier, or the best on offer when
+            // nothing connected reaches it.
+            let best = opts.iter().map(|o| o.3.quality).max().unwrap_or(0);
+            let floor = GOOD_ENOUGH_TIER.min(best);
+            opts.sort_by(|a, b| {
+                (a.3.quality < floor)
+                    .cmp(&(b.3.quality < floor))
+                    .then(relative_text_price(&a.2).cmp(&relative_text_price(&b.2)))
+                    .then(a.0.cmp(&b.0))
+                    .then(a.1.cmp(&b.1))
+            });
+        } else {
+            opts.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then(b.3.score.cmp(&a.3.score))
+                    .then(a.1.cmp(&b.1))
+            });
+        }
         opts.into_iter().map(|(_, _, m, f)| (m, f)).collect()
     }
 
@@ -3240,6 +3278,37 @@ pub(crate) mod tests {
         let store = StudioStore::open_in_dir(dir).expect("open store");
         store.set_demo_providers(false);
         store
+    }
+
+    #[test]
+    fn judgement_calls_use_the_cheapest_good_enough_model() {
+        let ids = |task, models: &[ModelSpec]| -> Vec<String> {
+            StudioStore::ranked_options(task, models)
+                .into_iter()
+                .map(|(m, _)| m.model_id)
+                .collect()
+        };
+        let claude = ai::catalog_for("anthropic");
+        // Writing keeps the catalog's best-first order.
+        assert_eq!(
+            ids(ProductionTask::Screenplay, &claude)[0],
+            "claude-opus-5-5"
+        );
+        // Judging takes the cheapest model at the good-enough tier: Sonnet
+        // undercuts Opus and Fable, and Haiku sits below the tier.
+        let judging = ids(ProductionTask::Decide, &claude);
+        assert_eq!(judging[0], "claude-sonnet-5-5");
+        assert_eq!(judging.last().unwrap(), "claude-haiku-5-5");
+        // With nothing at that tier connected, the best on offer judges.
+        let only_haiku: Vec<ModelSpec> = claude
+            .iter()
+            .filter(|m| m.model_id == "claude-haiku-5-5")
+            .cloned()
+            .collect();
+        assert_eq!(
+            ids(ProductionTask::Decide, &only_haiku),
+            vec!["claude-haiku-5-5"]
+        );
     }
 
     #[test]

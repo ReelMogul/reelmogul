@@ -42,7 +42,14 @@ lifecycle so retiring models are flagged before they fail.
   (`StudioStore::decide`). Decisions never define the film's look, so they may
   fall back to another connected service. An answer outside the listed choices
   is an error, never a guess.
+- **Quality tier**: the studio's own 1-5 judgement of a model's output for a
+  kind of work (`ai/quality.rs`, matched on model id so discovered models are
+  rated too; unlisted models sit at 3). Capability flags say what a model can
+  do, not how well, so a tier outranks preferred-capability counts.
 - **Route**: task → (provider, model). Only qualifying models can be routed.
+  Ranking is provider preference, then fit score (quality tier first), then
+  catalog order. Judgement calls instead take the cheapest model at tier 4 or
+  better.
 
 ## Audio/video sync
 
