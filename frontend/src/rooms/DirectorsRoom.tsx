@@ -30,6 +30,7 @@ import type {
   Video,
   VideoDetail,
 } from "../api/types";
+import { CastNotice } from "../components/character/CastNotice";
 import { authorizeGenerationSpend } from "../lib/confirmSpend";
 import { blobMediaUrl, fileToBase64 } from "../lib/mediaUrl";
 import type { RoomId } from "../lib/rooms";
@@ -495,6 +496,12 @@ export function DirectorsRoom({
           </button>
         </div>
       </div>
+
+      <CastNotice
+        videoId={detail?.video.id ?? null}
+        refreshKey={detail}
+        onOpenStudio={() => onNavigate("character-studio")}
+      />
 
       {/* Budget Authorization & Batch Shoot Bar */}
       {detail && detail.shots.length > 0 && (

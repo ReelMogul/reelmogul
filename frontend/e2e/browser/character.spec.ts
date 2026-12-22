@@ -155,3 +155,85 @@ test("Character Studio: a round of headshots, kept, called back and cast, then t
     await shot(page, "character-studio-casting-light");
   });
 });
+
+test("Character Studio: voices heard and cast, the studio casts the rest, lock, and the cast notice shrinks", async ({
+  page,
+}) => {
+  test.setTimeout(90_000);
+  await withStudio(page, "character-voice", async (studio) => {
+    await projectWithScript(page);
+
+    // Breaking the script down cast nobody: the demo's pictures are
+    // placeholders, and the studio does not cast those unasked.
+    await page.getByTestId("nav-room-storyboard").click();
+    const notice = page.getByTestId("cast-notice");
+    await expect(notice.getByTestId("cast-notice-item")).toHaveCount(2);
+    await expect(notice).toContainText("Captain Mara, shots 2 and 5.");
+    await expect(notice).toContainText("No face yet, so each shot will invent one.");
+    await expect(notice).toContainText("No voice cast");
+    await page.getByTestId("nav-room-directors-room").click();
+    await expect(page.getByTestId("cast-notice").getByTestId("cast-notice-item")).toHaveCount(2);
+    await page.getByTestId("cast-notice-open-btn").click();
+    await expect(page.getByTestId("character-studio-room")).toBeVisible();
+
+    // Hear a voice read Mara's own line, then another line, and cast it.
+    await page.getByTestId("desk-tab-voice").click();
+    const rows = page.getByTestId("voice-row");
+    await expect(rows).toHaveCount(3);
+    await expect(page.getByTestId("reading-line")).toContainText("Twelve seconds of signal lag.");
+    await rows.nth(0).getByTestId("hear-voice-btn").click();
+    await expect(page.getByTestId("audition-player")).toHaveAttribute("src", /\/m\/[0-9a-f]{64}\/[0-9a-f]{64}$/);
+    await page.getByTestId("read-line-btn").click();
+    await expect(page.getByTestId("reading-line")).toContainText("Too late.");
+    await rows.nth(0).getByTestId("cast-voice-btn").click();
+    await expect(rows.nth(0)).toHaveAttribute("data-cast", "true");
+    await expect(rows.nth(0)).toContainText("Captain Mara's voice");
+    await expect(page.getByTestId("character-status")).toHaveText("Needs a face");
+    await shot(page, "character-studio-voice-dark");
+
+    // The next character is told that voice is taken, and takes another.
+    await page.getByTestId("cast-rail-item").filter({ hasText: "Director Vance" }).click();
+    await expect(page.getByTestId("character-name")).toHaveText("Director Vance");
+    await expect(rows.nth(0).getByTestId("voice-taken")).toHaveText(
+      "Already the voice of Captain Mara",
+    );
+    await rows.nth(2).getByTestId("cast-voice-btn").click();
+    await expect(rows.nth(2)).toHaveAttribute("data-cast", "true");
+
+    // Asked to, the studio casts whoever still has no face.
+    await page.getByTestId("cast-everyone-btn").click();
+    await expect(page.getByTestId("cast-everyone-note")).toContainText("The studio picked 2 faces", {
+      timeout: 30_000,
+    });
+    await expect(page.getByTestId("cast-everyone-btn")).toHaveCount(0);
+    const mara = page.getByTestId("cast-rail-item").filter({ hasText: "Captain Mara" });
+    await expect(mara.getByTestId("cast-rail-status")).toHaveText("Picked by the studio");
+
+    // Say yes to the pick, then lock her.
+    await mara.click();
+    await page.getByTestId("desk-tab-lock").click();
+    await expect(page.getByTestId("lock-row-face")).toContainText("Picked by the studio");
+    await page.getByTestId("confirm-cast-btn").click();
+    await expect(page.getByTestId("character-status")).toHaveText("Cast");
+    await expect(page.getByTestId("lock-row-face")).toHaveAttribute("data-ok", "true");
+    await page.getByTestId("lock-cast-btn").click();
+    await expect(page.getByTestId("character-status")).toHaveText("Locked");
+    await expect(page.getByTestId("lock-message")).toContainText("Captain Mara is locked.");
+    await shot(page, "character-studio-lock-dark");
+
+    // The notice now names only the character nobody has reviewed.
+    await page.getByTestId("nav-room-storyboard").click();
+    await expect(page.getByTestId("cast-notice").getByTestId("cast-notice-item")).toHaveCount(1);
+    await expect(page.getByTestId("cast-notice")).toContainText("Director Vance");
+    await expect(page.getByTestId("cast-notice")).toContainText("Nobody has reviewed the choice.");
+
+    await studio.restart();
+    await page.reload();
+    await page.getByTestId("nav-room-character-studio").click();
+    await expect(page.getByTestId("character-status")).toHaveText("Locked");
+    await page.getByTestId("desk-tab-voice").click();
+    await expect(page.getByTestId("voice-row").nth(0)).toHaveAttribute("data-cast", "true");
+    await page.getByTestId("theme-toggle").click();
+    await shot(page, "character-studio-voice-light");
+  });
+});

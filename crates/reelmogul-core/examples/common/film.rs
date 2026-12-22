@@ -274,6 +274,7 @@ pub async fn film(
             AutoCastOptions {
                 budget_cents: 300,
                 confirm_paid: true,
+                allow_placeholder: false,
             },
         )
         .await

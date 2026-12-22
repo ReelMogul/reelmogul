@@ -7,6 +7,9 @@ import type { CastMember, CharacterCasting, Project } from "../api/types";
 import { BriefDesk } from "../components/character/BriefDesk";
 import { CastingDesk } from "../components/character/CastingDesk";
 import { CastRail } from "../components/character/CastRail";
+import { LockDesk } from "../components/character/LockDesk";
+import { VoiceDesk } from "../components/character/VoiceDesk";
+import { authorizeGenerationSpend } from "../lib/confirmSpend";
 import { castStatus, count, toneColor } from "../components/character/castStatus";
 import type { RoomId } from "../lib/rooms";
 
@@ -27,12 +30,18 @@ export function CharacterStudioRoom({
   activeProject,
   openCharacterId,
   onNavigate,
+  onProjectMutated,
 }: CharacterStudioRoomProps) {
   const projectId = activeProject?.id ?? null;
   const [cast, setCast] = useState<CastMember[] | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(openCharacterId);
   const [casting, setCasting] = useState<CharacterCasting | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // The department stays put from one character to the next: voices are
+  // cast down the list, not character by character.
+  const [desk, setDesk] = useState<Desk>("brief");
+  const [castingAll, setCastingAll] = useState(false);
+  const [castAllNote, setCastAllNote] = useState<string | null>(null);
   // Only the latest request for the current project or character may write.
   const seq = useRef(0);
 
@@ -58,6 +67,7 @@ export function CharacterStudioRoom({
 
   useEffect(() => {
     setCasting(null);
+    setCastAllNote(null);
     void loadCast();
   }, [loadCast]);
 
@@ -90,6 +100,47 @@ export function CharacterStudioRoom({
   }, [loadCast, loadCasting, selectedId]);
 
   const shown = casting && casting.element.id === selectedId ? casting : null;
+  const uncast = (cast ?? []).filter((m) => m.missing.length > 0 && m.shot_count + m.line_count > 0);
+
+  // Faces and voices appear on the board as the studio picks them.
+  useEffect(() => {
+    if (!castingAll) return;
+    const t = window.setInterval(() => void reload(), 1500);
+    return () => window.clearInterval(t);
+  }, [castingAll, reload]);
+
+  const castEveryone = async () => {
+    if (!projectId) return;
+    setError(null);
+    setCastAllNote(null);
+    try {
+      const spend = await authorizeGenerationSpend("image", uncast.length * 2);
+      if (!spend.authorized) return;
+      setCastingAll(true);
+      const done = await api.autoCast(projectId, {
+        confirmPaid: spend.confirmPaid,
+        allowPlaceholder: true,
+      });
+      const parts = [
+        done.faces.length > 0 ? `${count(done.faces.length, "face")}` : "",
+        done.voices.length > 0 ? `${count(done.voices.length, "voice")}` : "",
+      ].filter(Boolean);
+      setCastAllNote(
+        [
+          parts.length > 0
+            ? `The studio picked ${parts.join(" and ")}. Review each one, then say it looks right or recast.`
+            : "Nothing was cast.",
+          ...done.notes,
+        ].join(" "),
+      );
+      await onProjectMutated();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCastingAll(false);
+      await reload();
+    }
+  };
 
   return (
     <div data-testid="character-studio-room" className="space-y-6">
@@ -129,10 +180,33 @@ export function CharacterStudioRoom({
         </div>
       ) : (
         <div className="grid gap-6 lg:grid-cols-[15rem_minmax(0,1fr)]">
-          <CastRail cast={cast} selectedId={selectedId} onSelect={setSelectedId} />
+          <div className="space-y-3">
+            <CastRail cast={cast} selectedId={selectedId} onSelect={setSelectedId} />
+            {(uncast.length > 0 || castingAll) && (
+              <button
+                type="button"
+                data-testid="cast-everyone-btn"
+                disabled={castingAll}
+                onClick={() => void castEveryone()}
+                className="rm-focus w-full rounded-xl px-3 py-2 text-xs font-medium disabled:opacity-50"
+                style={{
+                  background: "var(--rm-elevated)",
+                  border: "1px solid var(--rm-hairline-strong)",
+                  color: "var(--rm-text)",
+                }}
+              >
+                {castingAll ? "The studio is casting…" : "Let the studio cast the rest"}
+              </button>
+            )}
+            {castAllNote && (
+              <p role="status" data-testid="cast-everyone-note" className="text-xs" style={{ color: "var(--rm-text-secondary)" }}>
+                {castAllNote}
+              </p>
+            )}
+          </div>
           <div className="min-w-0">
             {shown ? (
-              <CharacterStage casting={shown} onChanged={reload} />
+              <CharacterStage casting={shown} desk={desk} onDesk={setDesk} onChanged={reload} />
             ) : (
               <div className="rm-card rounded-2xl p-10 text-center text-sm" style={{ color: "var(--rm-text-muted)" }}>
                 Loading…
@@ -145,21 +219,26 @@ export function CharacterStudioRoom({
   );
 }
 
-type Desk = "brief" | "casting";
+type Desk = "brief" | "casting" | "voice" | "lock";
 
 const DESKS: { id: Desk; label: string }[] = [
   { id: "brief", label: "Brief" },
   { id: "casting", label: "Casting" },
+  { id: "voice", label: "Voice" },
+  { id: "lock", label: "Lock" },
 ];
 
 function CharacterStage({
   casting,
+  desk,
+  onDesk,
   onChanged,
 }: {
   casting: CharacterCasting;
+  desk: Desk;
+  onDesk: (desk: Desk) => void;
   onChanged: () => Promise<void>;
 }) {
-  const [desk, setDesk] = useState<Desk>("brief");
   const status = castStatus(casting.member);
   return (
     <section aria-label={casting.element.name} className="space-y-5">
@@ -187,7 +266,7 @@ function CharacterStage({
               aria-selected={active}
               aria-controls="desk-panel"
               data-testid={`desk-tab-${d.id}`}
-              onClick={() => setDesk(d.id)}
+              onClick={() => onDesk(d.id)}
               className="rm-focus -mb-px border-b-2 px-0.5 pb-2 text-sm font-medium"
               style={{
                 borderColor: active ? "var(--rm-accent)" : "transparent",
@@ -202,8 +281,12 @@ function CharacterStage({
       <div role="tabpanel" id="desk-panel" aria-labelledby={`desk-tab-${desk}`}>
         {desk === "brief" ? (
           <BriefDesk casting={casting} onSaved={onChanged} />
-        ) : (
+        ) : desk === "casting" ? (
           <CastingDesk casting={casting} onChanged={onChanged} />
+        ) : desk === "voice" ? (
+          <VoiceDesk casting={casting} onChanged={onChanged} />
+        ) : (
+          <LockDesk casting={casting} onChanged={onChanged} />
         )}
       </div>
     </section>

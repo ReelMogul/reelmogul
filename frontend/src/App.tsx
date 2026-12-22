@@ -406,6 +406,7 @@ export default function App() {
             ) : activeRoom === "storyboard" ? (
               <StoryboardRoom
                 activeProject={activeProject}
+                onNavigate={setActiveRoom}
                 onProjectMutated={handleProjectMutated}
               />
             ) : activeRoom === "directors-room" ? (

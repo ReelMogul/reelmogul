@@ -322,6 +322,10 @@ struct AutoCastArgs {
     project_id: String,
     #[serde(default)]
     confirm_paid: bool,
+    /// The filmmaker asked for it, so the offline demo's placeholder
+    /// pictures will do.
+    #[serde(default)]
+    allow_placeholder: bool,
 }
 
 #[derive(Deserialize)]
@@ -1925,6 +1929,7 @@ async fn dispatch_api(
                         &parsed.project_id,
                         AutoCastOptions {
                             confirm_paid: parsed.confirm_paid,
+                            allow_placeholder: parsed.allow_placeholder,
                             ..AutoCastOptions::default()
                         },
                     )

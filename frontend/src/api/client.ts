@@ -334,8 +334,13 @@ export const api = {
   confirmCast: (elementId: string) =>
     callApi<CharacterCasting>("confirm_cast", { elementId }),
   lockCast: (elementId: string) => callApi<CharacterCasting>("lock_cast", { elementId }),
-  autoCast: (projectId: string, confirmPaid = false) =>
-    callApi<AutoCastResult>("auto_cast", { projectId, confirmPaid }),
+  /** `allowPlaceholder`: the filmmaker asked, so the demo's pictures will do. */
+  autoCast: (projectId: string, opts: { confirmPaid?: boolean; allowPlaceholder?: boolean } = {}) =>
+    callApi<AutoCastResult>("auto_cast", {
+      projectId,
+      confirmPaid: opts.confirmPaid ?? false,
+      allowPlaceholder: opts.allowPlaceholder ?? false,
+    }),
   getBudgetSummary: () => callApi<BudgetSummary>("get_budget_summary"),
   updateBudgetLimit: (limitCents: number) =>
     callApi<BudgetSummary>("update_budget_limit", { limitCents }),

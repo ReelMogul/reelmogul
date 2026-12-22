@@ -54,6 +54,10 @@ pub struct AutoCastOptions {
     pub budget_cents: u32,
     /// Whether a single job above the confirmation threshold may run.
     pub confirm_paid: bool,
+    /// Cast even when the only image service is the offline demo, whose
+    /// pictures are placeholders. Off unless the filmmaker asked: a colour
+    /// card is not a face worth casting on their behalf.
+    pub allow_placeholder: bool,
 }
 
 impl Default for AutoCastOptions {
@@ -61,6 +65,7 @@ impl Default for AutoCastOptions {
         Self {
             budget_cents: AUTO_CAST_BUDGET_CENTS,
             confirm_paid: false,
+            allow_placeholder: false,
         }
     }
 }
@@ -448,6 +453,12 @@ impl StudioStore {
         if needy.is_empty() {
             return Ok(out);
         }
+        let placeholder_only = self
+            .route_pinned(secrets, ProductionTask::DesignReference, None)
+            .is_ok_and(|m| m.provider_id == "demo");
+        if placeholder_only && !opts.allow_placeholder {
+            return Ok(out);
+        }
         let cost = |store: &Self, job_id: Option<&str>| -> u32 {
             job_id
                 .and_then(|id| store.get_job(id).ok())
@@ -612,6 +623,14 @@ mod tests {
         (dir, store, secrets, proj.id, video.id)
     }
 
+    /// The tests cast with the offline demo's placeholder pictures.
+    fn demo_cast() -> AutoCastOptions {
+        AutoCastOptions {
+            allow_placeholder: true,
+            ..AutoCastOptions::default()
+        }
+    }
+
     fn names(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| (*s).to_string()).collect()
     }
@@ -688,7 +707,7 @@ mod tests {
         assert_eq!(store.cast_warnings(&video_id).unwrap().len(), 2);
 
         let done = store
-            .auto_cast(&secrets, &project_id, AutoCastOptions::default())
+            .auto_cast(&secrets, &project_id, demo_cast())
             .await
             .expect("auto-cast");
         // Equally seen, so in name order.
@@ -717,9 +736,20 @@ mod tests {
                 .all(|w| w.problems.len() == 1 && w.problems[0].starts_with("Cast by the studio"))
         );
 
+        // (Unasked, the studio would not have cast placeholders at all.)
+        let (_d2, fresh, fresh_secrets, fresh_project, _v2) = harbor();
+        let unasked = fresh
+            .auto_cast(&fresh_secrets, &fresh_project, AutoCastOptions::default())
+            .await
+            .expect("auto-cast");
+        assert!(
+            unasked.did_nothing() && unasked.notes.is_empty(),
+            "{unasked:?}"
+        );
+
         // A second pass finds nothing to do and changes nothing.
         let again = store
-            .auto_cast(&secrets, &project_id, AutoCastOptions::default())
+            .auto_cast(&secrets, &project_id, demo_cast())
             .await
             .expect("auto-cast");
         assert!(again.did_nothing() && again.notes.is_empty(), "{again:?}");
@@ -750,7 +780,7 @@ mod tests {
                 &project_id,
                 AutoCastOptions {
                     budget_cents: 0,
-                    confirm_paid: false,
+                    ..demo_cast()
                 },
             )
             .await
@@ -762,7 +792,7 @@ mod tests {
         assert_eq!(broke.voices, ["Jonas", "Mara"]);
 
         let done = store
-            .auto_cast(&secrets, &project_id, AutoCastOptions::default())
+            .auto_cast(&secrets, &project_id, demo_cast())
             .await
             .expect("auto-cast");
         assert_eq!(done.faces, ["Jonas"]);
@@ -828,7 +858,7 @@ mod tests {
         assert!(sent.contains("MARA pencils four letters"), "{sent}");
 
         let done = store
-            .auto_cast(&secrets, &project_id, AutoCastOptions::default())
+            .auto_cast(&secrets, &project_id, demo_cast())
             .await
             .expect("auto-cast");
         assert_eq!(done.briefs, ["Mara"]);

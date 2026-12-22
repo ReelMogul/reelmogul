@@ -122,7 +122,16 @@ model, else by the voice's description), and a full-length view. What the
 studio picks is marked `provisional` and shows up in the cast warnings until
 the filmmaker confirms or recasts. It never touches a face or voice already
 chosen, and it stops starting paid work at a spend limit (50 cents unless the
-caller raises it).
+caller raises it). The Writer's Room runs it after every script breakdown.
+When the only image service is the offline demo it does nothing unless asked
+(`allow_placeholder`): a colour card is not a face worth casting on anyone's
+behalf. Character Studio's "Let the studio cast the rest" is that ask.
+
+**In the app**: the Character Studio room (`frontend/src/rooms/CharacterStudioRoom.tsx`,
+`frontend/src/components/character/`) holds the brief, the casting contact
+sheet, the identity set, the voice desk and the lock. The Storyboard and the
+Director's Room show the cast warnings before paid stills and takes; the
+notice warns and never blocks.
 
 Recasting a face or a voice marks the stills and takes made with the old one
 to redo. Headshots, views and readings land through `finalize_job`

@@ -301,6 +301,22 @@ export function WritersRoom({
         `Extracted ${result.detail.scenes.length} scene(s), ${result.detail.shots.length} shot(s), ${result.extracted_characters.length} character(s), and ${result.extracted_locations.length} location(s) (${result.reused_element_count} reused from Library).`,
       );
       await onProjectMutated();
+      // So that every shot has a face and a voice to be made from, the
+      // studio picks a provisional cast for whoever has none. It runs on
+      // after this returns, and does nothing on placeholder-only services.
+      void api
+        .autoCast(targetProjectId)
+        .then(async (cast) => {
+          const picked = new Set([...cast.faces, ...cast.voices]).size;
+          if (picked === 0 || !mountedRef.current) return;
+          if (activeProjectIdRef.current === targetProjectId) {
+            setNotice((cur) =>
+              `${cur ?? ""} The studio picked a provisional cast for ${picked} character(s). Review them in Character Studio.`.trim(),
+            );
+          }
+          await onProjectMutated();
+        })
+        .catch(() => undefined);
     } catch (err) {
       if (
         !mountedRef.current ||
