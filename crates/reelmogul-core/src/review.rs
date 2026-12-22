@@ -19,11 +19,17 @@
 //! 3. Per shot: frames sampled inside the window, saved as JPEGs plus a
 //!    horizontal contact sheet; one film-wide grid.
 //! 4. Vision critique per shot through the job engine
-//!    ([`ProductionTask::ContinuityReview`]) against the cast/location
-//!    references and the shot description.
+//!    ([`ProductionTask::ContinuityReview`]) against the whole cast, the
+//!    location references and the shot description. Every person on screen
+//!    is accounted for ([`account_for_people`]). Then, across shots, each
+//!    character's appearances are compared with their reference, one
+//!    judgement call each ([`ProductionTask::Decide`]).
 //! 5. Dialogue check: the master's audio is transcribed once and each line is
 //!    compared against the words heard inside its shot.
-//! 6. Scores ([`shot_score`], [`film_score`]) and issues with likely causes.
+//! 6. Voice and pacing, read from the edit's own records with no model:
+//!    one voice per character ([`check_voices`]), rhythm ([`check_pacing`]).
+//!    Scores ([`shot_score`], [`film_score`], and how the film holds
+//!    together, see [`FilmScores`]) and issues with likely causes.
 //! 7. `review.json` + `review.md` (and the images) in `out_dir`.
 //!
 //! Optional stages degrade gracefully: a missing vision or transcription
@@ -164,7 +170,28 @@ pub struct FilmScores {
     pub artifacts: Option<f32>,
     /// Mean dialogue match over checked dialogue shots.
     pub dialogue: Option<f32>,
+    /// Each character is the same person in every shot (mean of
+    /// [`CharacterConsistency::score`], weighted by shots checked).
+    #[serde(default)]
+    pub cross_shot_identity: Option<f32>,
+    /// Each character keeps one voice and no two share one.
+    #[serde(default)]
+    pub voice: Option<f32>,
+    /// Rhythm of the cut (see [`check_pacing`]).
+    #[serde(default)]
+    pub pacing: Option<f32>,
+    /// Mean of the cross-shot dimensions above that were measured. When
+    /// present, `overall` is 80% the shots' mean and 20% this: a film of
+    /// fine shots that do not hold together is not a fine film.
+    #[serde(default)]
+    pub continuity: Option<f32>,
+    /// People on screen that no shot called for, over the whole film.
+    #[serde(default)]
+    pub unexpected_people: Option<u32>,
 }
+
+/// Share of `overall` that comes from the cross-shot dimensions.
+pub const CONTINUITY_WEIGHT: f32 = 0.2;
 
 /// Measured properties of the master.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, Type)]
@@ -369,6 +396,10 @@ pub enum IssueCategory {
     Aspect,
     Loudness,
     Pipeline,
+    /// A character's voice changes, or two characters share one.
+    Voice,
+    /// Rhythm of the cut: held frames, dead air, rushed lines.
+    Pacing,
 }
 
 impl IssueCategory {
@@ -415,6 +446,8 @@ impl IssueCategory {
             Self::Aspect => "aspect",
             Self::Loudness => "loudness",
             Self::Pipeline => "pipeline",
+            Self::Voice => "voice",
+            Self::Pacing => "pacing",
         }
     }
 }
@@ -1304,6 +1337,276 @@ pub fn account_for_people(expected: &[ExpectedPerson], people: &[PersonSeen]) ->
         }
     }
     acct
+}
+
+/// A film-level or per-shot finding from a deterministic check:
+/// shot number (`None` = the film), severity, detail, likely cause.
+pub type Finding = (Option<u32>, Severity, String, Option<String>);
+
+/// One spoken line and the voice that spoke it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpokenLine {
+    pub shot_number: u32,
+    pub speaker: String,
+    /// What spoke: a voice (`"model/voice id"`), or `None` when it cannot
+    /// be told.
+    pub voice: Option<String>,
+    /// The video model spoke the line in-picture, in a voice of its own.
+    pub by_video_model: bool,
+}
+
+/// Checks that each character keeps one voice and no two share one.
+///
+/// Nothing here listens to the audio: it reads which voice each line was
+/// generated with, which is exact and free. Returns the findings and a 0-10
+/// score (the share of lines with nothing wrong); `None` when no line's
+/// voice is known.
+pub fn check_voices(lines: &[SpokenLine]) -> (Vec<Finding>, Option<f32>) {
+    let mut findings: Vec<Finding> = Vec::new();
+    let mut faulty: Vec<u32> = Vec::new();
+    let known: Vec<&SpokenLine> = lines
+        .iter()
+        .filter(|l| l.voice.is_some() || l.by_video_model)
+        .collect();
+    if known.is_empty() {
+        return (findings, None);
+    }
+    let shots_of = |ls: &[&SpokenLine]| {
+        ls.iter()
+            .map(|l| l.shot_number.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    // Speakers in order of first line.
+    let mut speakers: Vec<&str> = Vec::new();
+    for l in &known {
+        if !speakers.iter().any(|s| s.eq_ignore_ascii_case(&l.speaker)) {
+            speakers.push(&l.speaker);
+        }
+    }
+    // The voice each speaker mostly has (ties go to the earliest).
+    let mut main_voice: Vec<(&str, &str)> = Vec::new();
+    for sp in &speakers {
+        let mine: Vec<&SpokenLine> = known
+            .iter()
+            .copied()
+            .filter(|l| l.speaker.eq_ignore_ascii_case(sp))
+            .collect();
+        let by_model: Vec<&SpokenLine> =
+            mine.iter().copied().filter(|l| l.by_video_model).collect();
+        if !by_model.is_empty() {
+            findings.push((
+                None,
+                Severity::Medium,
+                format!(
+                    "{sp} is voiced by the video model in shot{} {}, not by a cast voice",
+                    if by_model.len() == 1 { "" } else { "s" },
+                    shots_of(&by_model)
+                ),
+                Some(
+                    "the shot is set to joint sync; the video model picks its own voice each take"
+                        .into(),
+                ),
+            ));
+            faulty.extend(by_model.iter().map(|l| l.shot_number));
+        }
+        let mut voices: Vec<(&str, Vec<&SpokenLine>)> = Vec::new();
+        for l in mine.iter().copied().filter(|l| !l.by_video_model) {
+            let v = l.voice.as_deref().unwrap_or_default();
+            match voices.iter_mut().find(|(k, _)| *k == v) {
+                Some((_, ls)) => ls.push(l),
+                None => voices.push((v, vec![l])),
+            }
+        }
+        let Some(top) = voices.iter().map(|(_, ls)| ls.len()).max() else {
+            continue;
+        };
+        let main = voices
+            .iter()
+            .find(|(_, ls)| ls.len() == top)
+            .map(|(v, _)| *v)
+            .unwrap_or_default();
+        main_voice.push((sp, main));
+        if voices.len() > 1 {
+            findings.push((
+                None,
+                Severity::High,
+                format!(
+                    "{sp} speaks in {} different voices: {}",
+                    voices.len(),
+                    voices
+                        .iter()
+                        .map(|(v, ls)| format!("{v} in shot{} {}", if ls.len() == 1 { "" } else { "s" }, shots_of(ls)))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ),
+                Some("lines were generated on different speech models or before the voice was cast: regenerate the odd ones".into()),
+            ));
+            for (v, ls) in &voices {
+                if *v != main {
+                    faulty.extend(ls.iter().map(|l| l.shot_number));
+                }
+            }
+        }
+    }
+    // Two characters, one voice.
+    for (i, (a, va)) in main_voice.iter().enumerate() {
+        let sharers: Vec<&str> = main_voice[i + 1..]
+            .iter()
+            .filter(|(_, vb)| vb == va)
+            .map(|(b, _)| *b)
+            .collect();
+        let first = !main_voice[..i].iter().any(|(_, v)| v == va);
+        if sharers.is_empty() || !first {
+            continue;
+        }
+        findings.push((
+            None,
+            Severity::High,
+            format!("{a} and {} share one voice ({va})", sharers.join(", ")),
+            Some("cast a different voice for each character".into()),
+        ));
+        // The first speaker keeps the voice; the others' lines are wrong.
+        for l in &known {
+            if !l.by_video_model
+                && l.voice.as_deref() == Some(*va)
+                && sharers.iter().any(|b| b.eq_ignore_ascii_case(&l.speaker))
+            {
+                faulty.push(l.shot_number);
+            }
+        }
+    }
+    faulty.sort_unstable();
+    faulty.dedup();
+    let score = 10.0 * (known.len().saturating_sub(faulty.len()) as f32) / (known.len() as f32);
+    (findings, Some(score.clamp(0.0, 10.0)))
+}
+
+/// What the pacing check needs to know about one shot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PacingInput {
+    pub shot_number: u32,
+    pub duration_ms: u32,
+    /// Last frame held because the take ended before the line.
+    pub held_ms: u32,
+    /// Length of the separately voiced line, when there is one.
+    pub speech_ms: Option<u32>,
+    pub speech_lead_ms: u32,
+    /// Words in the shot's line (0 = no line).
+    pub words: u32,
+}
+
+/// Slowest and fastest a line can be said and still sound spoken.
+pub const MIN_WORDS_PER_S: f32 = 1.2;
+pub const MAX_WORDS_PER_S: f32 = 4.5;
+/// Silence after a line beyond which the shot drags.
+pub const DEAD_AIR_MS: u32 = 1500;
+/// A shot shorter than this cannot be read.
+pub const FLASH_SHOT_MS: u32 = 700;
+
+/// Checks the rhythm of the cut from the edit's own numbers.
+///
+/// Per shot: a frame held because the take ran out, silence left after a
+/// line, a line said implausibly fast or slow, a shot too short to read.
+/// Over the film: every line shot running the same length. Returns findings
+/// and a 0-10 score: each shot loses a share by its worst finding (High 1,
+/// Medium 0.6, Low 0.3).
+pub fn check_pacing(shots: &[PacingInput]) -> (Vec<Finding>, Option<f32>) {
+    if shots.is_empty() {
+        return (Vec::new(), None);
+    }
+    let mut findings: Vec<Finding> = Vec::new();
+    let mut lost = 0.0f32;
+    for s in shots {
+        let mut worst: Option<Severity> = None;
+        let mut note = |sev: Severity, detail: String, cause: &str| {
+            findings.push((Some(s.shot_number), sev, detail, Some(cause.to_string())));
+            worst = Some(worst.map_or(sev, |w| w.max(sev)));
+        };
+        if s.held_ms > 0 {
+            note(
+                if s.held_ms >= 500 {
+                    Severity::High
+                } else {
+                    Severity::Medium
+                },
+                format!(
+                    "the last frame holds for {:.1}s: the take ends before the line does",
+                    f64::from(s.held_ms) / 1000.0
+                ),
+                "shoot a longer take, or shorten the line",
+            );
+        }
+        if let Some(speech) = s.speech_ms {
+            let after = s.duration_ms.saturating_sub(s.speech_lead_ms + speech);
+            if after > DEAD_AIR_MS {
+                note(
+                    Severity::Low,
+                    format!(
+                        "{:.1}s of nothing after the line",
+                        f64::from(after) / 1000.0
+                    ),
+                    "trim the take to the line",
+                );
+            }
+            if s.words >= 3 && speech > 0 {
+                let rate = s.words as f32 / (speech as f32 / 1000.0);
+                if rate > MAX_WORDS_PER_S {
+                    note(
+                        Severity::Medium,
+                        format!("the line is rushed: {rate:.1} words a second"),
+                        "the speech model cut the line short or sped it up: regenerate it",
+                    );
+                } else if rate < MIN_WORDS_PER_S {
+                    note(
+                        Severity::Low,
+                        format!("the line drags: {rate:.1} words a second"),
+                        "the speech take has long pauses or trailing silence",
+                    );
+                }
+            }
+        } else if s.duration_ms < FLASH_SHOT_MS {
+            note(
+                Severity::Low,
+                format!(
+                    "the shot lasts {:.1}s, too short to read",
+                    f64::from(s.duration_ms) / 1000.0
+                ),
+                "lengthen the shot or drop it",
+            );
+        }
+        lost += match worst {
+            Some(Severity::High) => 1.0,
+            Some(Severity::Medium) => 0.6,
+            Some(Severity::Low) => 0.3,
+            None => 0.0,
+        };
+    }
+    // A cut whose line shots all run the same length ticks like a clock.
+    let lines: Vec<f32> = shots
+        .iter()
+        .filter(|s| s.words > 0)
+        .map(|s| s.duration_ms as f32)
+        .collect();
+    if lines.len() >= 5 {
+        let mean = lines.iter().sum::<f32>() / lines.len() as f32;
+        let var = lines.iter().map(|d| (d - mean).powi(2)).sum::<f32>() / lines.len() as f32;
+        if mean > 0.0 && var.sqrt() / mean < 0.08 {
+            findings.push((
+                None,
+                Severity::Low,
+                format!(
+                    "all {} line shots run about {:.1}s: the cut has one rhythm",
+                    lines.len(),
+                    mean / 1000.0
+                ),
+                Some("shot length is not following the lines as spoken".into()),
+            ));
+            lost += 0.3 * lines.len() as f32;
+        }
+    }
+    let score = 10.0 * (1.0 - lost / shots.len() as f32);
+    (findings, Some(score.clamp(0.0, 10.0)))
 }
 
 /// Most appearance comparisons one review will pay for.
@@ -2442,6 +2745,60 @@ impl StudioStore {
             });
         }
 
+        // 6b. Voice and pacing, from the edit's own records.
+        let mut spoken: Vec<SpokenLine> = Vec::new();
+        let mut pacing_in: Vec<PacingInput> = Vec::with_capacity(detail.shots.len());
+        for (i, shot) in detail.shots.iter().enumerate() {
+            let video = selected_video[i];
+            let speech = takes
+                .iter()
+                .find(|t| t.shot_id == shot.id && t.modality == "speech" && t.is_selected);
+            let timing = crate::assembly::shot_timing(shot, video, speech);
+            let has_line = !shot.dialogue_line.trim().is_empty();
+            let by_video_model = has_line
+                && video
+                    .is_some_and(|v| v.has_audio && v.use_take_audio && v.audio_role == "dialogue");
+            let speech = speech.filter(|_| has_line && !by_video_model);
+            pacing_in.push(PacingInput {
+                shot_number: shot.shot_number,
+                duration_ms: timing.duration_ms,
+                held_ms: timing.held_ms,
+                speech_ms: speech.map(|t| t.duration_ms),
+                speech_lead_ms: timing.speech_lead_ms,
+                words: shot.dialogue_line.split_whitespace().count() as u32,
+            });
+            if has_line && (by_video_model || speech.is_some()) {
+                let speaker = clean_speaker(&shot.dialogue_speaker);
+                let voice = match speech {
+                    Some(t) => self.spoken_voice(&project_id, &speaker, t)?,
+                    None => None,
+                };
+                spoken.push(SpokenLine {
+                    shot_number: shot.shot_number,
+                    speaker,
+                    voice,
+                    by_video_model,
+                });
+            }
+        }
+        let (voice_findings, voice_score) = check_voices(&spoken);
+        let (pacing_findings, pacing_score) = check_pacing(&pacing_in);
+        for (category, source, found) in [
+            (IssueCategory::Voice, IssueSource::Pipeline, voice_findings),
+            (IssueCategory::Pacing, IssueSource::Metrics, pacing_findings),
+        ] {
+            for (shot_number, severity, detail, likely_cause) in found {
+                issues.push(ReviewIssue {
+                    shot_number,
+                    category,
+                    severity,
+                    detail,
+                    likely_cause,
+                    source,
+                });
+            }
+        }
+
         // Order issues and count them per shot.
         issues.sort_by(|a, b| {
             b.severity
@@ -2462,14 +2819,36 @@ impl StudioStore {
                 .enumerate()
                 .filter_map(|(i, s)| s.vision.as_ref().filter(|v| !v.placeholder).map(|v| (i, v)))
         };
+        let cross_shot_identity = weighted_mean(
+            cast_consistency
+                .iter()
+                .map(|c| (c.score, c.shots_checked.len() as u64)),
+        );
+        let held_together: Vec<f32> = [cross_shot_identity, voice_score, pacing_score]
+            .into_iter()
+            .flatten()
+            .collect();
+        let continuity = (!held_together.is_empty())
+            .then(|| held_together.iter().sum::<f32>() / held_together.len() as f32);
+        let shots_mean = film_score(
+            &shots_out
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (s.score, dur(i)))
+                .collect::<Vec<_>>(),
+        );
         let scores = FilmScores {
-            overall: film_score(
-                &shots_out
-                    .iter()
-                    .enumerate()
-                    .map(|(i, s)| (s.score, dur(i)))
-                    .collect::<Vec<_>>(),
-            ),
+            overall: continuity.map_or(shots_mean, |c| {
+                (1.0 - CONTINUITY_WEIGHT) * shots_mean + CONTINUITY_WEIGHT * c
+            }),
+            cross_shot_identity,
+            voice: voice_score,
+            pacing: pacing_score,
+            continuity,
+            unexpected_people: critiqued()
+                .next()
+                .is_some()
+                .then(|| critiqued().map(|(_, v)| v.unexpected_people).sum()),
             identity: weighted_mean(critiqued().map(|(i, v)| (v.scores.identity, dur(i)))),
             wardrobe: weighted_mean(critiqued().map(|(i, v)| (v.scores.wardrobe, dur(i)))),
             location: weighted_mean(critiqued().map(|(i, v)| (v.scores.location, dur(i)))),
@@ -2650,6 +3029,58 @@ impl StudioStore {
                 });
             }
         }
+    }
+
+    /// The voice that spoke a speech take, as `"model/voice id"`. `None`
+    /// when it cannot be told (no job on record, or the offline demo, whose
+    /// placeholder tone is nobody's voice).
+    fn spoken_voice(
+        &self,
+        project_id: &str,
+        speaker: &str,
+        take: &Take,
+    ) -> Result<Option<String>, CoreError> {
+        let Some(job) = take.job_id.as_deref().and_then(|id| self.get_job(id).ok()) else {
+            return Ok(None);
+        };
+        if job.provider_id == "demo" {
+            return Ok(None);
+        }
+        let spec = self
+            .provider_models(&job.provider_id)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|m| m.model_id == job.model_id);
+        let model_default = || {
+            spec.as_ref()
+                .and_then(|m| m.constraints.voices.first())
+                .map_or_else(|| "default".to_string(), |v| v.id.clone())
+        };
+        let voice = match self.job_speech_voices(&job.id)? {
+            Some(asked) => asked
+                .into_iter()
+                .next()
+                .flatten()
+                .unwrap_or_else(model_default),
+            // A take from before jobs recorded their voice. Adapters then
+            // spoke the cast voice when the model had it and otherwise fell
+            // back, without a word, to the model's first voice.
+            None => {
+                let cast = self
+                    .cast_voice_for(project_id, speaker, Some((&job.provider_id, &job.model_id)))?
+                    .voice_id;
+                match (cast, &spec) {
+                    (Some(id), Some(m))
+                        if m.constraints.voices.is_empty() || m.offers_voice(&id) =>
+                    {
+                        id
+                    }
+                    (Some(id), None) => id,
+                    _ => model_default(),
+                }
+            }
+        };
+        Ok(Some(format!("{}/{voice}", job.model_id)))
     }
 
     /// Checks that each character looks like the same person in every shot
@@ -3252,6 +3683,18 @@ pub fn render_markdown(r: &FilmReview) -> String {
         fmt_opt(r.scores.artifacts),
         fmt_opt(r.scores.dialogue),
     ));
+    if r.scores.continuity.is_some() {
+        s.push_str(&format!(
+            "**Holds together {}/10** — same face across shots {}, one voice per character {}, pacing {}, people nobody called for {}\n\n",
+            fmt_opt(r.scores.continuity),
+            fmt_opt(r.scores.cross_shot_identity),
+            fmt_opt(r.scores.voice),
+            fmt_opt(r.scores.pacing),
+            r.scores
+                .unexpected_people
+                .map_or_else(|| "–".to_string(), |n| n.to_string()),
+        ));
+    }
     s.push_str(&format!(
         "Master: `{}` ({})",
         r.master_asset_id, r.master_path
@@ -3361,6 +3804,29 @@ pub fn render_markdown(r: &FilmReview) -> String {
     ));
     if let Some(e) = &m.analysis_error {
         s.push_str(&format!("- Analysis error: {}\n", md_cell(e)));
+    }
+
+    if !r.cast_consistency.is_empty() {
+        s.push_str("\n## Cast across shots\n\n| Character | Compared with | Shots checked | Looks different in | Score |\n|---|---|---|---|---|\n");
+        for c in &r.cast_consistency {
+            let odd = if c.outliers.is_empty() {
+                "none".to_string()
+            } else {
+                c.outliers
+                    .iter()
+                    .map(|o| format!("shot {} ({})", o.shot_number, md_cell(&o.reason)))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            };
+            s.push_str(&format!(
+                "| {} | {} | {} | {} | {:.1} |\n",
+                md_cell(&c.character),
+                md_cell(&c.compared_with),
+                c.shots_checked.len(),
+                odd,
+                c.score
+            ));
+        }
     }
 
     s.push_str(&format!("\n## Issues ({})\n\n", r.issues.len()));
@@ -4026,6 +4492,126 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
         );
     }
 
+    fn line(shot: u32, speaker: &str, voice: Option<&str>) -> SpokenLine {
+        SpokenLine {
+            shot_number: shot,
+            speaker: speaker.into(),
+            voice: voice.map(str::to_string),
+            by_video_model: false,
+        }
+    }
+
+    /// The 2026-12-17 render: every character spoke as "Aiden".
+    #[test]
+    fn characters_sharing_a_voice_is_a_high_issue() {
+        let (found, score) = check_voices(&[
+            line(2, "MARA", Some("tts-qwen3/Aiden")),
+            line(3, "JONAS", Some("tts-qwen3/Aiden")),
+            line(4, "MARA", Some("tts-qwen3/Aiden")),
+            line(5, "JONAS", Some("tts-qwen3/Aiden")),
+        ]);
+        assert_eq!(found.len(), 1, "{found:?}");
+        let (shot, sev, detail, _) = &found[0];
+        assert_eq!((*shot, *sev), (None, Severity::High));
+        assert!(
+            detail.contains("MARA and JONAS share one voice"),
+            "{detail}"
+        );
+        // MARA keeps the voice; both of JONAS's lines are wrong.
+        assert_eq!(score, Some(5.0));
+    }
+
+    #[test]
+    fn voice_check_rules() {
+        // One voice each, different voices: clean.
+        let (found, score) = check_voices(&[
+            line(1, "MARA", Some("kokoro/af_bella")),
+            line(2, "JONAS", Some("kokoro/am_adam")),
+            line(3, "mara", Some("kokoro/af_bella")),
+        ]);
+        assert!(found.is_empty(), "{found:?}");
+        assert_eq!(score, Some(10.0));
+
+        // A character whose voice changes: the odd line is named.
+        let (found, score) = check_voices(&[
+            line(1, "MARA", Some("kokoro/af_bella")),
+            line(2, "MARA", Some("kokoro/af_bella")),
+            line(3, "MARA", Some("qwen3/Vivian")),
+            line(4, "JONAS", Some("kokoro/am_adam")),
+        ]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1, Severity::High);
+        assert!(found[0].2.contains("MARA speaks in 2 different voices"));
+        assert!(
+            found[0].2.contains("qwen3/Vivian in shot 3"),
+            "{}",
+            found[0].2
+        );
+        assert_eq!(score, Some(7.5));
+
+        // A line the video model voiced is not the cast voice.
+        let mut joint = line(2, "MARA", None);
+        joint.by_video_model = true;
+        let (found, score) = check_voices(&[line(1, "MARA", Some("kokoro/af_bella")), joint]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1, Severity::Medium);
+        assert!(found[0].2.contains("voiced by the video model in shot 2"));
+        assert_eq!(score, Some(5.0));
+
+        // Nothing known: nothing claimed.
+        assert_eq!(check_voices(&[line(1, "MARA", None)]), (Vec::new(), None));
+        assert_eq!(check_voices(&[]), (Vec::new(), None));
+    }
+
+    #[test]
+    fn pacing_check_rules() {
+        let shot = |n, duration_ms, held_ms, speech_ms: Option<u32>, words| PacingInput {
+            shot_number: n,
+            duration_ms,
+            held_ms,
+            speech_ms,
+            speech_lead_ms: if speech_ms.is_some() { 200 } else { 0 },
+            words,
+        };
+        // A well-cut scene: nothing to say.
+        let (found, score) = check_pacing(&[
+            shot(1, 2500, 0, None, 0),
+            shot(2, 2600, 0, Some(2100), 6),
+            shot(3, 4100, 0, Some(3600), 9),
+        ]);
+        assert!(found.is_empty(), "{found:?}");
+        assert_eq!(score, Some(10.0));
+
+        let (found, score) = check_pacing(&[
+            // The take ran out a second before the line did.
+            shot(1, 4000, 1000, Some(4000), 9),
+            // Three seconds of nothing after a short line.
+            shot(2, 5000, 0, Some(1500), 4),
+            // Twelve words in a second and a half.
+            shot(3, 2000, 0, Some(1500), 12),
+            // A flash of a shot.
+            shot(4, 400, 0, None, 0),
+        ]);
+        let by_shot =
+            |n: u32| -> Vec<&Finding> { found.iter().filter(|f| f.0 == Some(n)).collect() };
+        assert_eq!(by_shot(1)[0].1, Severity::High);
+        assert!(by_shot(1)[0].2.contains("holds for 1.0s"));
+        assert_eq!(by_shot(2)[0].1, Severity::Low);
+        assert!(by_shot(2)[0].2.contains("3.3s of nothing"));
+        assert_eq!(by_shot(3)[0].1, Severity::Medium);
+        assert!(by_shot(3)[0].2.contains("rushed"));
+        assert!(by_shot(4)[0].2.contains("too short to read"));
+        // 1 + 0.3 + 0.6 + 0.3 of four shots lost.
+        assert!((score.unwrap() - 10.0 * (1.0 - 2.2 / 4.0)).abs() < 1e-3);
+
+        // Five line shots of one length: the metronome.
+        let even: Vec<PacingInput> = (1..=5).map(|n| shot(n, 3000, 0, Some(2500), 7)).collect();
+        let (found, _) = check_pacing(&even);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].0.is_none() && found[0].2.contains("one rhythm"));
+        assert_eq!(check_pacing(&[]), (Vec::new(), None));
+    }
+
     #[test]
     fn consistency_is_the_share_of_matching_shots() {
         assert_eq!(consistency_score(0, 0), 10.0);
@@ -4194,6 +4780,16 @@ frame=    2 fps=0.0 q=-0.0 Lsize=N/A time=00:00:04.50 bitrate=N/A speed=97.9x
             .filter(|id| store.get_job(id).unwrap().task == Some(ProductionTask::Decide))
             .count();
         assert_eq!(calls, 3, "judgement calls are on the ledger");
+
+        // The scorecard carries it.
+        let cross = review.scores.cross_shot_identity.expect("cross-shot score");
+        assert!((cross - 10.0 * 2.0 / 3.0).abs() < 1e-3);
+        assert!(review.scores.continuity.is_some());
+        // The mock critic sees MARA in all five shots; two do not call for her.
+        assert_eq!(review.scores.unexpected_people, Some(2));
+        let md = render_markdown(&review);
+        assert!(md.contains("## Cast across shots"), "{md}");
+        assert!(md.contains("Holds together"), "{md}");
     }
 
     #[tokio::test]

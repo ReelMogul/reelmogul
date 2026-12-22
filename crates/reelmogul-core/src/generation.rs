@@ -522,6 +522,11 @@ struct StoredJobParams {
     /// Replay-cache key when the generation cache is enabled.
     #[serde(default)]
     cache_key: Option<String>,
+    /// The voice asked for on each spoken line of a speech job (`None` on a
+    /// line means the model's default voice). Absent on jobs recorded
+    /// before voices were kept.
+    #[serde(default)]
+    speech_voices: Option<Vec<Option<String>>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -955,7 +960,7 @@ impl StudioStore {
     }
 
     /// Models usable for routing from one provider.
-    fn provider_models(&self, provider_id: &str) -> Result<Vec<ModelSpec>, CoreError> {
+    pub(crate) fn provider_models(&self, provider_id: &str) -> Result<Vec<ModelSpec>, CoreError> {
         let cached = self.cached_models(provider_id)?;
         if kind_of(provider_id) == ProviderKind::Builtin {
             return Ok(ai::catalog_for(provider_id));
@@ -967,6 +972,26 @@ impl StudioStore {
         }
         // Unverified key: optimistic catalog until the first check refines it.
         Ok(ai::catalog_for(provider_id))
+    }
+
+    /// The voice asked for on each line of a speech job: `Some(None)` per
+    /// line when the model's default voice spoke. `None` when the job did
+    /// not record its voices (it predates that) or is not a speech job.
+    pub(crate) fn job_speech_voices(
+        &self,
+        job_id: &str,
+    ) -> Result<Option<Vec<Option<String>>>, CoreError> {
+        let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
+        let params_json: Option<String> = conn
+            .query_row(
+                "SELECT params_json FROM generation_jobs WHERE id = ?1",
+                params![job_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(params_json
+            .and_then(|p| serde_json::from_str::<StoredJobParams>(&p).ok())
+            .and_then(|p| p.speech_voices))
     }
 
     /// All models from connected providers.
@@ -1824,6 +1849,13 @@ impl StudioStore {
             audio_role: extras.audio_role.clone(),
             system: extras.system.clone(),
             json_schema: extras.json_schema.clone(),
+            speech_voices: (!extras.speech_lines.is_empty()).then(|| {
+                extras
+                    .speech_lines
+                    .iter()
+                    .map(|l| l.voice_id.clone().filter(|v| !v.trim().is_empty()))
+                    .collect()
+            }),
             labeled_refs: extras
                 .references
                 .iter()
