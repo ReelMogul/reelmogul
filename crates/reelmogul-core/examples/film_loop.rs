@@ -22,7 +22,9 @@
 //! whatever keys are in the keychain. `--review-existing` changes the studio
 //! it is pointed at (its database is upgraded and its services switched), so
 //! point it at a copy. It replays earlier answers from the shared cache and
-//! may spend up to `--cap-usd` on top of what the studio already spent.
+//! may spend up to `--cap-usd` on top of what the studio already spent. Add
+//! `--recut` to cut the film again from its existing takes first (free), so
+//! a studio rendered by an older version is reviewed as this version cuts it.
 //!
 //! Layout under `--out` (default `~/ReelMogul Film Loop`): `cache/` (replayed
 //! generations shared by all iterations) and `iter-NNN-<label>/` holding the
@@ -42,6 +44,8 @@ struct Args {
     out: PathBuf,
     label: String,
     review_existing: Option<PathBuf>,
+    /// With `review_existing`: cut the film again from its takes first.
+    recut: bool,
     cap_usd: f64,
     providers: Vec<String>,
     no_vision: bool,
@@ -56,6 +60,7 @@ fn parse_args() -> Args {
             .join("ReelMogul Film Loop"),
         label: "run".into(),
         review_existing: None,
+        recut: false,
         cap_usd: 25.0,
         providers: vec!["openai".into(), "venice".into()],
         no_vision: false,
@@ -76,6 +81,7 @@ fn parse_args() -> Args {
                     .unwrap_or(a.providers)
             }
             "--script" => a.script = it.next().map(PathBuf::from),
+            "--recut" => a.recut = true,
             "--no-vision" => a.no_vision = true,
             "--no-transcribe" => a.no_transcribe = true,
             other => eprintln!("ignoring unknown argument {other}"),
@@ -95,7 +101,6 @@ fn parse_args() -> Args {
     a
 }
 
-/// Existing iteration directories, oldest first.
 /// Turns off every service not named in `--providers` for this studio, so a
 /// run uses exactly the services asked for. Without this a key left in the
 /// keychain counts as connected, and work is routed to (and billed by) a
@@ -120,6 +125,7 @@ fn use_only(store: &StudioStore, providers: &[String]) {
     }
 }
 
+/// Existing iteration directories, oldest first.
 fn iterations(base: &Path) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(base)
         .map(|rd| {
@@ -287,6 +293,19 @@ async fn main() {
                 studio_dir.display().to_string(),
             )
             .ok();
+            if args.recut {
+                // Same takes, this version's cut: costs nothing, and the
+                // review then measures the film this software would make.
+                let (master, _) = store
+                    .assemble_video_master(&video.id)
+                    .unwrap_or_else(|e| panic!("recut failed: {e}"));
+                let outputs = iter_dir.join("outputs");
+                std::fs::create_dir_all(&outputs).expect("outputs");
+                if let Ok(src) = store.cas().blob_path(&master.blob_sha256) {
+                    std::fs::copy(src, outputs.join("Harbor Light.mp4")).ok();
+                }
+                println!("cut the film again from its existing takes");
+            }
             (store, video.id)
         }
         None => {
