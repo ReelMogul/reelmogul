@@ -399,7 +399,45 @@ fn parse_scene_heading(line: &str) -> Option<(String, String, String)> {
     Some((clean.to_string(), loc, tod))
 }
 
-fn is_character_cue(line: &str) -> Option<String> {
+/// A screenplay character cue.
+struct Cue {
+    /// Who speaks, in title case ("Captain Mara").
+    name: String,
+    /// The extension that marks the line as heard but not seen: `(V.O.)`,
+    /// `(O.S.)` or `(O.C.)`.
+    off_screen: Option<&'static str>,
+}
+
+impl Cue {
+    /// The speaker as stored on the shot, off-screen extension kept.
+    fn speaker(&self) -> String {
+        match self.off_screen {
+            Some(tag) => format!("{} {tag}", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
+/// The off-screen extension among a cue's parentheticals, if any. Others
+/// (`(CONT'D)`) say nothing about who is on screen and are dropped.
+fn off_screen_extension(cue_line: &str) -> Option<&'static str> {
+    cue_line.split('(').skip(1).find_map(|part| {
+        let tag: String = part
+            .chars()
+            .take_while(|c| *c != ')')
+            .filter(|c| c.is_ascii_alphabetic())
+            .collect::<String>()
+            .to_ascii_uppercase();
+        match tag.as_str() {
+            "VO" => Some("(V.O.)"),
+            "OS" => Some("(O.S.)"),
+            "OC" => Some("(O.C.)"),
+            _ => None,
+        }
+    })
+}
+
+fn character_cue(line: &str) -> Option<Cue> {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.len() > 42 {
         return None;
@@ -413,7 +451,7 @@ fn is_character_cue(line: &str) -> Option<String> {
     {
         return None;
     }
-    // Strip trailing Fountain parentheticals like "(V.O.)", "(O.S.)", "(CONT'D)"
+    // The name is what precedes Fountain extensions like "(V.O.)", "(CONT'D)".
     let base = trimmed.split('(').next().unwrap_or(trimmed).trim();
     if base.len() < 2 {
         return None;
@@ -423,7 +461,10 @@ fn is_character_cue(line: &str) -> Option<String> {
         c.is_ascii_uppercase() || c.is_ascii_digit() || matches!(c, ' ' | '-' | '\'' | '.')
     });
     if has_alpha && all_upper_cue {
-        Some(title_case_phrase(base))
+        Some(Cue {
+            name: title_case_phrase(base),
+            off_screen: off_screen_extension(trimmed),
+        })
     } else {
         None
     }
@@ -447,7 +488,8 @@ fn parse_scene_body_into_shots(
             continue;
         }
 
-        if let Some(speaker) = is_character_cue(line) {
+        if let Some(cue) = character_cue(line) {
+            let speaker = cue.name.clone();
             let cue_start = i;
             i += 1;
             // Skip optional parenthetical like "(whispering)"
@@ -464,7 +506,7 @@ fn parse_scene_body_into_shots(
             }
             let mut dialogue_parts = Vec::new();
             while i < lines.len() && !lines[i].trim().is_empty() {
-                if is_character_cue(&lines[i]).is_some() {
+                if character_cue(&lines[i]).is_some() {
                     break;
                 }
                 dialogue_parts.push(lines[i].trim().to_string());
@@ -475,6 +517,31 @@ fn parse_scene_body_into_shots(
                 char_set.insert(speaker.clone());
                 let words = dialogue.split_whitespace().count() as u32;
                 let dur = (1500 + words.saturating_mul(320)).clamp(2000, 6000);
+                if let Some(tag) = cue.off_screen {
+                    // Heard, not seen: the camera stays on the last action,
+                    // and the speaker is neither named in the frame nor
+                    // linked to the shot as visible cast.
+                    shots.push(ParsedShot {
+                        title: if tag == "(V.O.)" {
+                            format!("Voice-over — {location}")
+                        } else {
+                            format!("Off-screen line — {location}")
+                        },
+                        description: if last_action.is_empty() {
+                            format!("{location}.")
+                        } else {
+                            last_action.clone()
+                        },
+                        dialogue_speaker: cue.speaker(),
+                        dialogue_line: dialogue,
+                        framing: "Medium".to_string(),
+                        camera_movement: "Static".to_string(),
+                        lens_mm: 35,
+                        duration_ms: dur,
+                        character_names: Vec::new(),
+                    });
+                    continue;
+                }
                 let how = if paren_note.is_empty() {
                     String::new()
                 } else {
@@ -539,7 +606,7 @@ fn parse_scene_body_into_shots(
         let mut action_parts = vec![line.to_string()];
         i += 1;
         while i < lines.len() && !lines[i].trim().is_empty() {
-            if is_character_cue(&lines[i]).is_some() {
+            if character_cue(&lines[i]).is_some() {
                 break;
             }
             action_parts.push(lines[i].trim().to_string());
@@ -1379,8 +1446,11 @@ impl StudioStore {
         visual.push(CLEAN_FRAME.to_string());
         let visual_prompt = visual.join(". ");
         // Stills benefit from knowing the line (expression, gesture); video
-        // takes carry dialogue only through their audio intent.
-        let prompt = if shot.dialogue_line.is_empty() {
+        // takes carry dialogue only through their audio intent. A line heard
+        // from off screen is left out, or the still draws someone saying it.
+        let prompt = if shot.dialogue_line.is_empty()
+            || crate::takes::is_off_screen_speaker(&shot.dialogue_speaker)
+        {
             visual_prompt.clone()
         } else {
             format!(
@@ -1789,6 +1859,79 @@ Frost crawls across the circular steel hatch as the beacon pulses amber.
                 .iter()
                 .any(|s| s.dialogue_speaker == "Vance" && s.dialogue_line.contains("Copy that"))
         );
+    }
+
+    /// Film-loop regression: the parser dropped "(V.O.)" and "(O.S.)" from
+    /// the cue, so a narrator became an on-screen close-up, was linked to the
+    /// shot as visible cast and could be lip-synced.
+    #[test]
+    fn off_screen_lines_stay_off_screen() {
+        let parsed = parse_screenplay(SAMPLE_FOUNTAIN);
+        // The character still exists (they need a voice)...
+        assert!(parsed.characters.contains(&"Director Vance".to_string()));
+        let vo = &parsed.scenes[0].shots[2];
+        // ...but the line is marked off screen and the camera is not on them.
+        assert_eq!(vo.dialogue_speaker, "Director Vance (V.O.)");
+        assert!(vo.character_names.is_empty(), "{:?}", vo.character_names);
+        assert!(!mentions_name(&vo.title, "Director Vance"), "{}", vo.title);
+        assert!(!vo.description.contains("speaks"), "{}", vo.description);
+        assert_ne!(vo.framing, "Close-Up");
+        // The camera stays on what the last action showed.
+        assert!(vo.description.contains("radar sweep"), "{}", vo.description);
+
+        let p = parse_screenplay(
+            "INT. PIER - NIGHT\n\nJONAS (O.S.)\nMara?\n\nMARA (CONT'D)\nHere.\n\nMARA (V.O.) (CONT'D)\nI was always here.\n",
+        );
+        let speakers: Vec<&str> = p.scenes[0]
+            .shots
+            .iter()
+            .map(|s| s.dialogue_speaker.as_str())
+            .collect();
+        assert_eq!(speakers, vec!["Jonas (O.S.)", "Mara", "Mara (V.O.)"]);
+        assert_eq!(p.characters, vec!["Jonas".to_string(), "Mara".to_string()]);
+
+        // Through analysis: the narrator is not linked to the shot as visible
+        // cast, and is never lip-synced even when the shot asks for joint sync.
+        let dir = TempDir::new().expect("temp dir");
+        let store = StudioStore::open_in_dir(dir.path()).expect("store");
+        store.set_demo_providers(true);
+        let proj = store.create_project("Orbital Lighthouse").expect("project");
+        let video = store
+            .create_video(CreateVideoRequest {
+                project_id: proj.id.clone(),
+                title: "Ep 1".into(),
+                synopsis: String::new(),
+                script_text: SAMPLE_FOUNTAIN.into(),
+            })
+            .expect("video");
+        let detail = store
+            .analyze_and_populate_video(&video.id, true)
+            .expect("analyze")
+            .detail;
+        let vance = store
+            .list_library_elements(Some(&proj.id), true, None)
+            .expect("elements")
+            .into_iter()
+            .find(|e| e.name == "Director Vance")
+            .expect("Vance is in the cast");
+        let mut shot = detail
+            .shots
+            .iter()
+            .find(|s| s.dialogue_line.contains("airlock"))
+            .expect("narrated shot")
+            .clone();
+        assert!(!shot.linked_element_ids.contains(&vance.id));
+        let mut omni = crate::ai::ModelSpec::new("google", "omni", "Omni");
+        omni.capabilities = vec![
+            crate::ai::Capability::VideoImage,
+            crate::ai::Capability::VideoNativeAudio,
+            crate::ai::Capability::VideoLipSync,
+        ];
+        shot.sync_strategy = "joint".into();
+        assert!(!crate::takes::plan_shot_sync(&shot, &omni).unwrap().joint);
+        // The still is not asked to draw the unseen speaker saying the line.
+        let ctx = store.shot_generation_context(&shot.id).expect("context");
+        assert!(!ctx.prompt.contains("Action/Dialogue"), "{}", ctx.prompt);
     }
 
     #[test]

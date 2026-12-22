@@ -1015,12 +1015,14 @@ pub fn clean_speaker(speaker: &str) -> String {
 pub fn plan_shot_sync(shot: &Shot, spec: &ModelSpec) -> Result<SyncPlan, CoreError> {
     let can_joint = spec.has(Capability::VideoNativeAudio) && spec.has(Capability::VideoLipSync);
     let has_line = !shot.dialogue_line.trim().is_empty();
+    // A line heard from off screen has no lips to sync.
+    let on_screen = has_line && !is_off_screen_speaker(&shot.dialogue_speaker);
     match shot.sync_strategy.as_str() {
         "joint" if !can_joint => Err(CoreError::InvalidInput(format!(
             "{} can't speak dialogue in-picture. Switch this shot to split sync or route video to a model with lip-synced audio.",
             spec.display_name
         ))),
-        "joint" => Ok(SyncPlan { joint: has_line }),
+        "joint" => Ok(SyncPlan { joint: on_screen }),
         _ => Ok(SyncPlan { joint: false }),
     }
 }
