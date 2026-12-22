@@ -85,10 +85,22 @@ pub struct Shot {
     /// lip-synced) or `split` (silent/ambient picture + cast-voice TTS).
     #[serde(default = "default_sync_strategy")]
     pub sync_strategy: String,
+    /// How the line is delivered ("quietly", "over the radio"), from the
+    /// script's parenthetical or the scene plan. Directs the speech take.
+    #[serde(default)]
+    pub delivery: String,
+    /// Who decided what this shot shows: `parser` (the screenplay parser),
+    /// `scene_plan` (the script supervisor pass) or `manual` (edited by hand).
+    #[serde(default = "default_plan_source")]
+    pub plan_source: String,
 }
 
 fn default_sync_strategy() -> String {
     "auto".to_string()
+}
+
+fn default_plan_source() -> String {
+    "parser".to_string()
 }
 
 /// Generation inputs for one shot (see `StudioStore::shot_generation_context`).
@@ -1193,6 +1205,11 @@ impl StudioStore {
                 params![req.shot_id, strategy],
             )?;
         }
+        // The filmmaker's edit now stands for what this shot shows.
+        tx.execute(
+            "UPDATE shots SET plan_source = 'manual' WHERE id = ?1",
+            params![req.shot_id],
+        )?;
         let shot = load_shot(&tx, &req.shot_id)?;
         // Selective staleness: editing this shot invalidates ONLY this shot's takes
         // and its parent video's master assembly — untouched shots stay fresh!
@@ -1718,6 +1735,8 @@ pub(crate) fn load_shot(conn: &Connection, shot_id: &str) -> Result<Shot, CoreEr
         created_at_ms: String,
         updated_at_ms: String,
         sync_strategy: String,
+        delivery: String,
+        plan_source: String,
     }
 
     let raw = conn
@@ -1726,7 +1745,8 @@ pub(crate) fn load_shot(conn: &Connection, shot_id: &str) -> Result<Shot, CoreEr
                     s.dialogue_speaker, s.dialogue_line, s.framing, s.camera_movement, s.lens_mm,
                     s.lighting_note, s.duration_ms, s.still_asset_id, m.blob_sha256,
                     s.linked_element_ids_json, s.linked_collection_ids_json, s.is_stale,
-                    s.stale_reason, s.created_at_ms, s.updated_at_ms, s.sync_strategy
+                    s.stale_reason, s.created_at_ms, s.updated_at_ms, s.sync_strategy,
+                    s.delivery, s.plan_source
              FROM shots s
              LEFT JOIN media_assets m ON m.id = s.still_asset_id
              WHERE s.id = ?1",
@@ -1755,6 +1775,8 @@ pub(crate) fn load_shot(conn: &Connection, shot_id: &str) -> Result<Shot, CoreEr
                     created_at_ms: r.get(19)?,
                     updated_at_ms: r.get(20)?,
                     sync_strategy: r.get(21)?,
+                    delivery: r.get(22)?,
+                    plan_source: r.get(23)?,
                 })
             },
         )
@@ -1784,6 +1806,8 @@ pub(crate) fn load_shot(conn: &Connection, shot_id: &str) -> Result<Shot, CoreEr
         created_at_ms: raw.created_at_ms,
         updated_at_ms: raw.updated_at_ms,
         sync_strategy: raw.sync_strategy,
+        delivery: raw.delivery,
+        plan_source: raw.plan_source,
     })
 }
 

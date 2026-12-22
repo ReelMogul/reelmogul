@@ -4049,6 +4049,8 @@ mod tests {
             created_at_ms: "0".into(),
             updated_at_ms: "0".into(),
             sync_strategy: "auto".into(),
+            delivery: String::new(),
+            plan_source: "parser".into(),
         }
     }
 

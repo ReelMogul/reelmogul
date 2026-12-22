@@ -926,6 +926,16 @@ export type Shot = {
 	 *  lip-synced) or `split` (silent/ambient picture + cast-voice TTS).
 	 */
 	sync_strategy?: string,
+	/**
+	 *  How the line is delivered ("quietly", "over the radio"), from the
+	 *  script's parenthetical or the scene plan. Directs the speech take.
+	 */
+	delivery?: string,
+	/**
+	 *  Who decided what this shot shows: `parser` (the screenplay parser),
+	 *  `scene_plan` (the script supervisor pass) or `manual` (edited by hand).
+	 */
+	plan_source?: string,
 };
 
 /**  User-facing grouping of tasks (rows on the setup board). */

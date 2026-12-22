@@ -18,6 +18,7 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::cas::validate_sha256;
+use crate::casting::CharacterSheet;
 use crate::direction::{CreativeDirection, DirectionScope, ProjectBible};
 use crate::error::CoreError;
 use crate::library::{Collection, ElementLifecycle, ElementRevision, LibraryElement};
@@ -90,6 +91,10 @@ struct ProjectBundle {
     /// Character element -> cast Voice element.
     #[serde(default)]
     character_voices: Vec<CharacterVoiceRecord>,
+    /// Each character's brief and cast state. Casting rounds and auditions
+    /// are working history and stay in the studio they were made in.
+    #[serde(default)]
+    character_sheets: Vec<CharacterSheet>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -316,7 +321,16 @@ impl StudioStore {
                 .collect();
             (castings, cast)
         };
+        let character_sheets = elements
+            .iter()
+            .filter(|e| e.kind == crate::library::ElementKind::Character)
+            .map(|e| self.character_sheet(&e.id))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|s| !s.updated_at_ms.is_empty())
+            .collect();
         let bundle = ProjectBundle {
+            character_sheets,
             voice_castings,
             character_voices,
             project,
@@ -694,6 +708,22 @@ impl StudioStore {
             }
         }
 
+        for sheet in &bundle.character_sheets {
+            if let Some(new_id) = elem_map.get(&sheet.element_id) {
+                tx.execute(
+                    "INSERT OR REPLACE INTO character_sheets
+                         (element_id, traits_json, cast_state, updated_at_ms)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        new_id,
+                        serde_json::to_string(&sheet.traits.clamped())?,
+                        sheet.cast_state.as_str(),
+                        now_ms.to_string()
+                    ],
+                )?;
+            }
+        }
+
         // 4. Collections
         let mut coll_map: HashMap<String, String> = HashMap::new();
         for c in &bundle.collections {
@@ -829,8 +859,9 @@ impl StudioStore {
                         dialogue_speaker, dialogue_line, framing, camera_movement,
                         lens_mm, lighting_note, duration_ms, still_asset_id,
                         linked_element_ids_json, linked_collection_ids_json,
-                        is_stale, stale_reason, created_at_ms, updated_at_ms, sync_strategy
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?19, ?20)",
+                        is_stale, stale_reason, created_at_ms, updated_at_ms, sync_strategy,
+                        delivery, plan_source
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?19, ?20, ?21, ?22)",
                     params![
                         new_shid,
                         new_scid,
@@ -854,6 +885,11 @@ impl StudioStore {
                         match sh.sync_strategy.as_str() {
                             s @ ("joint" | "split") => s,
                             _ => "auto",
+                        },
+                        sh.delivery.chars().take(200).collect::<String>(),
+                        match sh.plan_source.as_str() {
+                            s @ ("scene_plan" | "manual") => s,
+                            _ => "parser",
                         },
                     ],
                 )?;
@@ -1742,6 +1778,19 @@ mod tests {
         src_store
             .set_voice_casting(&voice.id, "google", "gemini-tts", "Kore")
             .expect("voice casting");
+        src_store
+            .set_character_traits(
+                &hero.id,
+                &crate::casting::CharacterTraits {
+                    age: "40s".into(),
+                    hair: "cropped grey".into(),
+                    ..Default::default()
+                },
+            )
+            .expect("brief");
+        src_store
+            .set_cast_state(&hero.id, crate::casting::CastState::Cast)
+            .expect("cast state");
 
         let video = src_store
             .create_video(CreateVideoRequest {
@@ -1795,6 +1844,16 @@ mod tests {
             .expect("cast voice");
         assert_eq!(cast.description, "low, steady alto");
         assert_eq!(cast.voice_id.as_deref(), Some("Kore"));
+        // So does the character's sheet.
+        let dst_hero = dst_store
+            .list_library_elements(Some(&imported.project.id), true, None)
+            .expect("elements")
+            .into_iter()
+            .find(|e| e.name.eq_ignore_ascii_case("Captain Mara"))
+            .expect("hero");
+        let sheet = dst_store.character_sheet(&dst_hero.id).expect("sheet");
+        assert_eq!(sheet.traits.hair, "cropped grey");
+        assert_eq!(sheet.cast_state, crate::casting::CastState::Cast);
         assert_eq!(imported.project.name, "Orbital Lighthouse");
         assert_eq!(imported.imported_videos, 1);
         assert!(imported.imported_shots >= 2);
