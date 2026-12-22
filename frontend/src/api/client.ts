@@ -6,6 +6,7 @@ import { setMediaBaseUrl } from "../lib/mediaUrl";
 import type {
   ApplyDirectorProposalResult,
   AutoCastResult,
+  FilmCallSheet,
   CandidateState,
   CastMember,
   CastWarning,
@@ -36,6 +37,7 @@ import type {
   GeneratedTakeResult,
   GenerationJob,
   GenerationJobResult,
+  StudioNeed,
   ImportLibraryResult,
   ImportProjectResult,
   LibraryElement,
@@ -341,6 +343,12 @@ export const api = {
       confirmPaid: opts.confirmPaid ?? false,
       allowPlaceholder: opts.allowPlaceholder ?? false,
     }),
+  /** The call sheet for a project: what the film asks of each need. */
+  getFilmCallSheet: (projectId: string | null) =>
+    callApi<FilmCallSheet>("get_film_call_sheet", { projectId }),
+  /** One small real job for a need, as proof its service works. */
+  testNeed: (need: StudioNeed, confirmPaid = false) =>
+    callApi<GenerationJobResult>("test_need", { need, confirmPaid }),
   getBudgetSummary: () => callApi<BudgetSummary>("get_budget_summary"),
   updateBudgetLimit: (limitCents: number) =>
     callApi<BudgetSummary>("update_budget_limit", { limitCents }),

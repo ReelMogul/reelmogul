@@ -765,7 +765,7 @@ impl StudioStore {
         Ok(())
     }
 
-    fn demo_enabled(&self) -> bool {
+    pub(crate) fn demo_enabled(&self) -> bool {
         self.demo_providers
             .load(std::sync::atomic::Ordering::Relaxed)
     }

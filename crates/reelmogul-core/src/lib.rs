@@ -11,6 +11,7 @@ pub mod ai;
 pub mod assembly;
 pub mod auto_cast;
 pub mod batches;
+pub mod callsheet;
 pub mod cas;
 pub mod casting;
 pub mod decide;
@@ -37,6 +38,7 @@ pub use assembly::{
 };
 pub use auto_cast::{AUTO_CAST_BUDGET_CENTS, AutoCastOptions, AutoCastResult};
 pub use batches::{BatchAction, BatchFallback, BatchHold, BatchStatus, RenderBatch};
+pub use callsheet::{FilmCallSheet, GapLine, NeedLine, ProofState};
 pub use cas::{
     BlobSlice, CasStore, ParsedRange, StoredBlob, parse_byte_range, parse_byte_range_rfc9110,
     read_blob_range, validate_sha256,

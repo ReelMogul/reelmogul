@@ -343,13 +343,25 @@ pub fn suggest_connections(
     connected: &[String],
     candidates: &[String],
 ) -> Vec<ConnectSuggestion> {
+    suggest_connections_for(all_models, connected, candidates, &StudioNeed::ALL)
+}
+
+/// [`suggest_connections`] for `needs` only: the fewest connections that put
+/// someone on each of them, or as many as any candidate can cover.
+pub fn suggest_connections_for(
+    all_models: &[ModelSpec],
+    connected: &[String],
+    candidates: &[String],
+    needs: &[StudioNeed],
+) -> Vec<ConnectSuggestion> {
     let covers = |provider: &str, need: StudioNeed| {
         all_models
             .iter()
             .any(|m| m.provider_id == provider && evaluate_fit(m, need.primary_task()).qualifies)
     };
-    let mut uncovered: Vec<StudioNeed> = StudioNeed::ALL
-        .into_iter()
+    let mut uncovered: Vec<StudioNeed> = needs
+        .iter()
+        .copied()
         .filter(|n| !connected.iter().any(|p| covers(p, *n)))
         .collect();
     let mut pool: Vec<String> = candidates

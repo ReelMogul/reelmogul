@@ -318,6 +318,23 @@ struct ProjectCastArgs {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(deny_unknown_fields)]
+struct FilmCallSheetArgs {
+    #[serde(default)]
+    project_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
+struct TestNeedArgs {
+    need: reelmogul_core::ai::StudioNeed,
+    #[serde(default)]
+    confirm_paid: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(deny_unknown_fields)]
 struct AutoCastArgs {
     project_id: String,
     #[serde(default)]
@@ -1937,6 +1954,22 @@ async fn dispatch_api(
             ),
             Err(err) => bad_args(err),
         },
+        "get_film_call_sheet" => match serde_json::from_value::<FilmCallSheetArgs>(args) {
+            Ok(parsed) => {
+                let secrets = state.secrets.clone();
+                run_blocking(move || store.film_call_sheet(&secrets, parsed.project_id.as_deref()))
+                    .await
+            }
+            Err(err) => bad_args(err),
+        },
+        "test_need" => match serde_json::from_value::<TestNeedArgs>(args) {
+            Ok(parsed) => api_result(
+                store
+                    .test_need(&state.secrets, parsed.need, parsed.confirm_paid)
+                    .await,
+            ),
+            Err(err) => bad_args(err),
+        },
         other => (
             StatusCode::NOT_FOUND,
             Json(json!({ "err": format!("unknown API command: {other}") })),
@@ -2456,7 +2489,8 @@ mod tests {
             .register::<reelmogul_core::CharacterCasting>()
             .register::<reelmogul_core::VoiceChoice>()
             .register::<VoicePick>()
-            .register::<reelmogul_core::AutoCastResult>();
+            .register::<reelmogul_core::AutoCastResult>()
+            .register::<reelmogul_core::FilmCallSheet>();
 
         let body = Typescript::default()
             .export(&types, specta_serde::Format)

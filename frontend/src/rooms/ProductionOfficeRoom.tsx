@@ -18,14 +18,27 @@ import { api } from "../api/client";
 import type {
   BudgetSummary,
   CostEstimate,
+  FilmCallSheet,
   GenerationJob,
   GenerationJobResult,
   Modality,
   ProductionTask,
   ProviderOverview,
+  StudioNeed,
 } from "../api/types";
 import { CallSheet } from "../components/setup/CallSheet";
-import { TASK_ONE, failureDirection, plainMessage } from "../lib/setup";
+import { NEED_LABEL, TASK_ONE, failureDirection, plainMessage } from "../lib/setup";
+import { authorizeGenerationSpend } from "../lib/confirmSpend";
+
+const NEED_MODALITY: Record<StudioNeed, Modality> = {
+  writing: "text",
+  images: "image",
+  video: "video",
+  voices: "speech",
+  music: "music",
+  sound: "sfx",
+  judging: "text",
+};
 
 const STATUS_LABEL: Record<GenerationJob["status"], string> = {
   queued: "Queued",
@@ -66,6 +79,8 @@ export function ProductionOfficeRoom({
   const refreshJobs = renders.refresh;
   const queueHeadingRef = useRef<HTMLHeadingElement>(null);
   const [overview, setOverview] = useState<ProviderOverview | null>(null);
+  const [film, setFilm] = useState<FilmCallSheet | null>(null);
+  const [testingNeed, setTestingNeed] = useState<StudioNeed | null>(null);
   const [budget, setBudget] = useState<BudgetSummary | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -105,13 +120,15 @@ export function ProductionOfficeRoom({
   const loadAll = useCallback(async () => {
     const seq = ++loadSeqRef.current;
     try {
-      const [ov, bud] = await Promise.all([
+      const [ov, bud, sheet] = await Promise.all([
         api.getProviderOverview(),
         api.getBudgetSummary(),
+        api.getFilmCallSheet(activeProjectId),
         refreshJobs(),
       ]);
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
       setOverview(ov);
+      setFilm(sheet);
       setBudget(bud);
       if (!budgetDirtyRef.current) {
         setBudgetDollars((bud.limit_cents / 100).toFixed(2));
@@ -121,11 +138,36 @@ export function ProductionOfficeRoom({
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
       setError(err instanceof Error ? err.message : String(err));
     }
-  }, [refreshJobs]);
+  }, [refreshJobs, activeProjectId]);
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  // One small real job for a need, so the sheet can say it works.
+  const handleTestNeed = async (need: StudioNeed) => {
+    setError(null);
+    setNotice(null);
+    try {
+      const spend = await authorizeGenerationSpend(NEED_MODALITY[need], 1, 4);
+      if (!spend.authorized) return;
+      setTestingNeed(need);
+      const result = await api.testNeed(need, spend.confirmPaid);
+      if (!mountedRef.current) return;
+      if (result.job.status === "failed") {
+        setError(plainMessage(result.job.error_message ?? "The test did not finish."));
+      } else {
+        setNotice(`${NEED_LABEL[need]} works. The result is in the job list.`);
+      }
+      await loadAll();
+      if (result.output_asset) await onMediaGenerated();
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (mountedRef.current) setTestingNeed(null);
+    }
+  };
 
   // Asked to show the render queue: open Jobs and put focus on it.
   useEffect(() => {
@@ -423,6 +465,9 @@ export function ProductionOfficeRoom({
                 overview={overview}
                 mode="office"
                 busyTask={busyTask}
+                film={film}
+                testingNeed={testingNeed}
+                onTestNeed={(need) => void handleTestNeed(need)}
                 onRouteChange={(task, providerId, modelId) =>
                   void handleUpdateRoute(task, providerId, modelId)
                 }

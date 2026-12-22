@@ -77,6 +77,19 @@ service, an unreadable answer, or the offline demo, the parser's shots are left
 as they are and the result says why. Editing a shot by hand marks it
 `plan_source = manual`. `delivery` directs the speech take.
 
+## The call sheet for a film
+
+`callsheet.rs` (`StudioStore::film_call_sheet`) answers, for the project in
+hand and each studio need: what the film asks of it ("5 frames to board, 1
+face to cast"), who is routed for it and at what unit price, and whether that
+has been seen to work. Proof is read from the ledger: a need is proven when
+the model routed for it has finished a job of that kind, so every still, take
+and line a film makes is also its proof, and a failed job shows as a failure
+with its reason. `test_need` makes one small real job for a need nothing has
+exercised yet. Needs the film uses that nobody is on are listed as a gap with
+the fewest connections that would close them (`ai::suggest_connections_for`).
+The Production Office shows all of it on the call sheet.
+
 ## Reference packs
 
 `refpack::build_pack` chooses and orders a shot's reference images by what

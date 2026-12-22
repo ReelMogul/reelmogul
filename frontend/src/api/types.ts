@@ -438,6 +438,26 @@ export type ExportArchiveResult = {
 	data_base64: string,
 };
 
+/**  The call sheet for one project (or for the studio, with no project). */
+export type FilmCallSheet = {
+	project_id: string | null,
+	lines: NeedLine[],
+	gap: GapLine | null,
+};
+
+/**
+ *  Needs the film uses that nobody is on, and the fewest connections that
+ *  would cover them.
+ */
+export type GapLine = {
+	needs: StudioNeed[],
+	/**
+	 *  In the order to connect them. May not cover every need when no
+	 *  service that can be connected offers it.
+	 */
+	connect: ConnectSuggestion[],
+};
+
 /**  One gate item of first-run setup. */
 export type GateItem = {
 	task: ProductionTask,
@@ -660,6 +680,28 @@ export type NeedCoverage = {
 	covered_by: string[],
 };
 
+/**  One need on the film's call sheet. */
+export type NeedLine = {
+	need: StudioNeed,
+	/**  Whether the film in hand asks for this need at all. */
+	in_use: boolean,
+	/**
+	 *  What the film asks of it, in plain words ("11 frames to board").
+	 *  Empty when `in_use` is false.
+	 */
+	uses: string,
+	/**  The need's main task and who is routed for it (empty when nobody). */
+	task: ProductionTask,
+	provider_id: string,
+	model_id: string,
+	model_name: string,
+	/**  What one unit costs on that model. */
+	pricing: Pricing | null,
+	proof: ProofState,
+	/**  "Worked 12 times." or why the last job failed. */
+	proof_note: string,
+};
+
 /**  Local Ollama runtime status for onboarding. */
 export type OllamaStatus = {
 	/**  Server version when running. */
@@ -796,6 +838,17 @@ export type ProjectBible = {
 	episode_arc: string,
 	updated_at_ms: string,
 };
+
+/**  Whether a need has been seen to work on the model routed for it. */
+export type ProofState = 
+/**  No connected service can do it. */
+"nobody" | 
+/**  Someone is on it, and nothing has been asked of them yet. */
+"untested" | 
+/**  The last job of this kind on this model finished. */
+"proven" | 
+/**  The last job of this kind on this model failed. */
+"failed";
 
 /**  A single atomic, reviewable change proposed by the Contextual Director Bar. */
 export type ProposedChange = {

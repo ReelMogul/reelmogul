@@ -26,7 +26,7 @@ pub use request::{
 };
 pub use routing::{
     ConnectSuggestion, NeedCoverage, ProductionTask, StudioNeed, TaskFit, best_model_for, coverage,
-    evaluate_fit, suggest_connections,
+    evaluate_fit, suggest_connections, suggest_connections_for,
 };
 pub use spec::{
     Capability, EstimateUnits, Lifecycle, ModelConstraints, ModelSpec, ModelVariant, NativeAudio,
