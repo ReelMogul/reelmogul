@@ -12,7 +12,17 @@
 //!     --review-existing "<run dir>/studio" --label baseline
 //! # Next iterations: render through the shared replay cache, then review
 //! REELMOGUL_LIVE=1 cargo run -p reelmogul-core --example film_loop -- --label cast-links
+//! # One service only, with a spend cap for the run
+//! REELMOGUL_LIVE=1 cargo run -p reelmogul-core --example film_loop -- \
+//!     --providers venice --cap-usd 15 --label venice-only
 //! ```
+//!
+//! A run uses exactly the services in `--providers` (default
+//! `openai,venice`): every other service is switched off for that studio,
+//! whatever keys are in the keychain. `--review-existing` changes the studio
+//! it is pointed at (its database is upgraded and its services switched), so
+//! point it at a copy. It replays earlier answers from the shared cache and
+//! may spend up to `--cap-usd` on top of what the studio already spent.
 //!
 //! Layout under `--out` (default `~/ReelMogul Film Loop`): `cache/` (replayed
 //! generations shared by all iterations) and `iter-NNN-<label>/` holding the
@@ -86,6 +96,30 @@ fn parse_args() -> Args {
 }
 
 /// Existing iteration directories, oldest first.
+/// Turns off every service not named in `--providers` for this studio, so a
+/// run uses exactly the services asked for. Without this a key left in the
+/// keychain counts as connected, and work is routed to (and billed by) a
+/// service nobody listed. The keys themselves are not touched.
+fn use_only(store: &StudioStore, providers: &[String]) {
+    for id in reelmogul_core::ai::PROVIDER_IDS {
+        if id == "demo" {
+            continue;
+        }
+        let Ok(cfg) = store.get_provider_config(id) else {
+            continue;
+        };
+        let wanted = providers.iter().any(|p| p == id);
+        if cfg.enabled != wanted
+            && let Err(e) = store.update_provider_config(id, &cfg.base_url, wanted)
+        {
+            eprintln!(
+                "could not switch {id} {}: {e}",
+                if wanted { "on" } else { "off" }
+            );
+        }
+    }
+}
+
 fn iterations(base: &Path) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(base)
         .map(|rd| {
@@ -140,6 +174,14 @@ fn compare(prev: &FilmReview, cur: &FilmReview, prev_name: &str) -> String {
         ("Composition", p.composition, c.composition),
         ("Artifacts", p.artifacts, c.artifacts),
         ("Dialogue", p.dialogue, c.dialogue),
+        ("Holds together", p.continuity, c.continuity),
+        (
+            "Same face across shots",
+            p.cross_shot_identity,
+            c.cross_shot_identity,
+        ),
+        ("One voice per character", p.voice, c.voice),
+        ("Pacing", p.pacing, c.pacing),
     ] {
         let change = match (b, n) {
             (Some(b), Some(n)) => delta(n, b),
@@ -147,6 +189,13 @@ fn compare(prev: &FilmReview, cur: &FilmReview, prev_name: &str) -> String {
         };
         let _ = writeln!(md, "| {name} | {} | {} | {change} |", fmt(b), fmt(n));
     }
+    let people = |v: Option<u32>| v.map_or("n/a".to_string(), |n| n.to_string());
+    let _ = writeln!(
+        md,
+        "| People nobody called for | {} | {} | |",
+        people(p.unexpected_people),
+        people(c.unexpected_people)
+    );
     let _ = writeln!(
         md,
         "\nIssues: {} before, {} now (high severity: {} before, {} now).\n",
@@ -203,6 +252,19 @@ async fn main() {
     let (store, video_id) = match &args.review_existing {
         Some(studio_dir) => {
             let store = StudioStore::open_in_dir(studio_dir).expect("open existing studio");
+            // Replay earlier answers for free, and let this review spend at
+            // most the cap on top of what the studio has already spent.
+            store
+                .set_generation_cache(Some(&args.out.join("cache")))
+                .expect("cache");
+            let spent = store
+                .get_budget_summary()
+                .expect("budget")
+                .total_spent_cents;
+            store
+                .update_budget_limit(spent + (args.cap_usd * 100.0).round() as u32)
+                .expect("budget");
+            use_only(&store, &args.providers);
             // Refresh what each provider offers (e.g. transcription models
             // added since this studio last verified).
             for pid in &args.providers {
@@ -235,6 +297,7 @@ async fn main() {
             store
                 .update_budget_limit((args.cap_usd * 100.0).round() as u32)
                 .expect("budget");
+            use_only(&store, &args.providers);
             for pid in &args.providers {
                 match store.verify_provider(pid, &secrets).await {
                     Ok(st) if st.connected => println!("connected {pid}"),
@@ -285,6 +348,21 @@ async fn main() {
         review.issues.len(),
         f64::from(review.cost.cents) / 100.0
     );
+    let score = |v: Option<f32>| v.map_or("n/a".to_string(), |x| format!("{x:.1}"));
+    println!(
+        "Holds together {}: same face across shots {}, one voice per character {}, pacing {}, people nobody called for {}",
+        score(review.scores.continuity),
+        score(review.scores.cross_shot_identity),
+        score(review.scores.voice),
+        score(review.scores.pacing),
+        review
+            .scores
+            .unexpected_people
+            .map_or("n/a".to_string(), |n| n.to_string()),
+    );
+    for note in &review.notes {
+        println!("  note: {note}");
+    }
     for issue in review.issues.iter().take(12) {
         println!(
             "  shot {:>2} {:?}/{:?}: {}{}",

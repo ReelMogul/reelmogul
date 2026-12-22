@@ -213,18 +213,20 @@ pub async fn film(
             "MARA",
             "low, warm, slightly hoarse alto; calm under pressure",
             [
-                ("google", "Kore"),
-                ("venice", "af_bella"),
-                ("openai", "marin"),
+                ("google", "", "Kore"),
+                ("venice", "tts-elevenlabs-turbo-v2-5", "Matilda"),
+                ("venice", "tts-kokoro", "af_bella"),
+                ("openai", "", "marin"),
             ],
         ),
         (
             "JONAS",
             "deep, slow baritone with a gravelly edge",
             [
-                ("google", "Charon"),
-                ("venice", "am_adam"),
-                ("openai", "cedar"),
+                ("google", "", "Charon"),
+                ("venice", "tts-elevenlabs-turbo-v2-5", "Bill"),
+                ("venice", "tts-kokoro", "am_adam"),
+                ("openai", "", "cedar"),
             ],
         ),
     ] {
@@ -243,8 +245,10 @@ pub async fn film(
                 .cast_character_voice(cid, Some(&voice.id))
                 .map_err(e)?;
         }
-        for (p, v) in voices {
-            let _ = store.set_voice_casting(&voice.id, p, "", v);
+        // One voice per speech model: a service's models have different
+        // voices. An empty model casts for any model of the service.
+        for (provider, model, v) in voices {
+            let _ = store.set_voice_casting(&voice.id, provider, model, v);
         }
     }
 
@@ -302,6 +306,40 @@ pub async fn film(
 
     for shot in detail.shots.iter().take(MAX_SHOTS) {
         let label = format!("shot {}", shot.shot_number);
+        // The line first: the cut gives a shot the line as spoken plus its
+        // handles, and the video take is shot to that length. A shot set to
+        // joint sync has its line performed by the video model instead.
+        let has_line = !shot.dialogue_line.trim().is_empty();
+        if has_line && shot.sync_strategy != "joint" {
+            let t = Instant::now();
+            match store
+                .generate_shot_take(secrets, &shot.id, "speech", true)
+                .await
+            {
+                Ok(r) => {
+                    let (o, c, n) = job_outcome(&r.job_result);
+                    let note = r.job_result.job.note.clone().unwrap_or(n);
+                    report.record(
+                        &r.job_result.job.provider_id,
+                        &format!("{label} dialogue"),
+                        &r.job_result.job.model_id,
+                        &o,
+                        c,
+                        t.elapsed().as_secs_f32(),
+                        &note,
+                    );
+                }
+                Err(x) => report.record(
+                    "-",
+                    &format!("{label} dialogue"),
+                    "-",
+                    "FAILED",
+                    0,
+                    t.elapsed().as_secs_f32(),
+                    &x.to_string(),
+                ),
+            }
+        }
         let t = Instant::now();
         match store.generate_shot_still(secrets, &shot.id, true).await {
             Ok(r) => {
@@ -330,7 +368,7 @@ pub async fn film(
         let take = store
             .generate_shot_take(secrets, &shot.id, "video", true)
             .await;
-        let speaks = match take {
+        match take {
             Ok(r) => {
                 let (o, c, n) = job_outcome(&r.job_result);
                 let role = r
@@ -347,7 +385,6 @@ pub async fn film(
                     t.elapsed().as_secs_f32(),
                     &format!("audio: {role} {n}"),
                 );
-                role == "dialogue"
             }
             Err(x) => {
                 let msg = x.to_string();
@@ -366,36 +403,6 @@ pub async fn film(
                         &msg,
                     );
                 }
-                false
-            }
-        };
-        if !shot.dialogue_line.trim().is_empty() && !speaks {
-            let t = Instant::now();
-            match store
-                .generate_shot_take(secrets, &shot.id, "speech", true)
-                .await
-            {
-                Ok(r) => {
-                    let (o, c, n) = job_outcome(&r.job_result);
-                    report.record(
-                        &r.job_result.job.provider_id,
-                        &format!("{label} dialogue"),
-                        &r.job_result.job.model_id,
-                        &o,
-                        c,
-                        t.elapsed().as_secs_f32(),
-                        &n,
-                    );
-                }
-                Err(x) => report.record(
-                    "-",
-                    &format!("{label} dialogue"),
-                    "-",
-                    "FAILED",
-                    0,
-                    t.elapsed().as_secs_f32(),
-                    &x.to_string(),
-                ),
             }
         }
     }
