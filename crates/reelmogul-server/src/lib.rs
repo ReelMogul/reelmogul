@@ -1914,9 +1914,9 @@ async fn dispatch_api(
                         ) =>
                     {
                         api_result::<reelmogul_core::CharacterCasting, CoreError>(Err(
-                            CoreError::Provider(
-                                job.error_message
-                                    .unwrap_or_else(|| "the picture did not finish".to_string()),
+                            reelmogul_core::generation::job_failure(
+                                job.error_message.as_deref(),
+                                "the picture did not finish",
                             ),
                         ))
                     }

@@ -625,7 +625,7 @@ pub fn account_problem_words(kind: ProviderFailureKind) -> &'static str {
 
 /// The error a job that did not finish stands for. Its message was written
 /// as an error already ("provider error: ..."), so it is not announced twice.
-pub(crate) fn job_failure(message: Option<&str>, otherwise: &str) -> CoreError {
+pub fn job_failure(message: Option<&str>, otherwise: &str) -> CoreError {
     let said = message.map(str::trim).filter(|m| !m.is_empty());
     let said = said.unwrap_or(otherwise);
     CoreError::Provider(
