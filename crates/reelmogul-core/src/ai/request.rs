@@ -175,7 +175,8 @@ impl AudioIntent {
 }
 
 /// Describes labeled reference images for models without per-image role
-/// fields: "Image 2 is the character Mara. Image 3 is the location Harbor."
+/// fields: "Image 2 is the character Mara, for their face and build only…
+/// Image 3 is the location Harbor, for the setting only…"
 /// `first_index` is the 1-based position of the first reference among all
 /// images sent (e.g. 2 when a start frame is image 1).
 pub fn reference_legend(refs: &[ImageInput], first_index: usize) -> String {
@@ -189,11 +190,17 @@ pub fn reference_legend(refs: &[ImageInput], first_index: usize) -> String {
                 RefRole::Object => "the object",
             };
             // A place's picture often has somebody in it, and a model
-            // asked to match the picture brings them along.
-            let only = if r.role == RefRole::Location {
-                ", for the setting only: leave out anyone pictured in it"
-            } else {
-                ""
+            // asked to match the picture brings them along. A character's
+            // picture is a casting headshot, square to the camera with
+            // eyes on the lens, and a model asked to match it copies that
+            // too: the stance and the look, into every shot.
+            let only = match r.role {
+                RefRole::Location => ", for the setting only: leave out anyone pictured in it",
+                RefRole::Character => {
+                    ", for their face and build only: how they stand and where they look \
+                     come from the description, not from this picture"
+                }
+                _ => "",
             };
             let label = r.label.trim();
             if label.is_empty() {
@@ -733,10 +740,15 @@ mod tests {
         );
         // Live baseline 2026-12-22: the location's picture had a man sitting
         // in it, and he turned up in three shots. A place is a place only.
+        // And a casting headshot looks into the lens, square to the camera:
+        // sent as "the character", it is copied pose, gaze and all. A face
+        // is a face only.
         assert_eq!(
             legend,
-            "Image 2 is the character Mara. Image 3 is the location, for the \
-             setting only: leave out anyone pictured in it."
+            "Image 2 is the character Mara, for their face and build only: how \
+             they stand and where they look come from the description, not from \
+             this picture. Image 3 is the location, for the setting only: leave \
+             out anyone pictured in it."
         );
         assert_eq!(
             reference_legend(&[img(RefRole::Location, "Harbor")], 1),

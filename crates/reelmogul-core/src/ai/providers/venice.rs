@@ -2193,7 +2193,7 @@ mod tests {
         assert_eq!(sent["images"][0], "data:image/png;base64,AQID");
         let prompt = sent["prompt"].as_str().unwrap();
         assert!(
-            prompt.contains("Image 1 is the character Mara."),
+            prompt.contains("Image 1 is the character Mara, for their face and build only"),
             "{prompt}"
         );
         assert!(
@@ -2357,11 +2357,11 @@ mod tests {
             "{prompt}"
         );
         assert!(
-            prompt.contains("Image 2 is the character Mara."),
+            prompt.contains("Image 2 is the character Mara, for their face and build only"),
             "{prompt}"
         );
         assert!(
-            prompt.contains("Image 4 is the character Ilya."),
+            prompt.contains("Image 4 is the character Ilya, for their face and build only"),
             "{prompt}"
         );
         assert!(!prompt.contains("Harbor office"), "{prompt}");
@@ -2412,7 +2412,7 @@ mod tests {
         assert!(sent.get("image_url").is_none());
         let prompt = sent["prompt"].as_str().unwrap();
         assert!(
-            prompt.contains("Image 1 is the character Mara."),
+            prompt.contains("Image 1 is the character Mara, for their face and build only"),
             "{prompt}"
         );
         assert!(prompt.contains("Sound: none."), "{prompt}");

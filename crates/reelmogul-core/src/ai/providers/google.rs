@@ -1792,7 +1792,7 @@ mod tests {
             json!({
                 "model": "gemini-nano-banana-3",
                 "input": [
-                    {"type": "text", "text": "Mara on the pier at dusk. Image 1 is the character Mara. \
+                    {"type": "text", "text": "Mara on the pier at dusk. Image 1 is the character Mara, for their face and build only: how they stand and where they look come from the description, not from this picture. \
             Image 2 is the location Pier, for the setting only: leave out anyone pictured in it. Avoid: text, watermarks."},
                     {"type": "image", "mime_type": "image/png", "data": "AQ=="},
                     {"type": "image", "mime_type": "image/png", "data": "Ag=="}
@@ -1988,7 +1988,7 @@ mod tests {
         assert_eq!(input[2]["data"], "Cw==");
         let text = input[3]["text"].as_str().unwrap();
         assert!(
-            text.contains("Image 1 is the opening frame. Image 2 is the final frame. Image 3 is the character Mara."),
+            text.contains("Image 1 is the opening frame. Image 2 is the final frame. Image 3 is the character Mara, for their face and build only"),
             "{text}"
         );
         assert!(text.contains("MARA: \"We're late.\""), "{text}");
