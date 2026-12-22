@@ -55,14 +55,15 @@ pub const MAX_PICTURE_CHARS: usize = 400;
 const PLAN_SYSTEM: &str = "You are the script supervisor on a film. For one scene you are given \
 the cast, the location and the scene's shots in order, each with its framing, what the script \
 says happens, and any line spoken. \
-Before the shots, lay out the set once for the whole scene (`set`): where its fixed things are \
-relative to each other (the desk, the window, the door, what is seen through the window) and \
-where each person is, in two to four plain sentences. Take it from the script and the location; \
+Before the shots, lay out the set once for the whole scene (`set`): the place with nobody in it, \
+where its fixed things are relative to each other (the desk, the window, the door, what is seen \
+through the window), in two to four plain sentences. People are not part of the set: it is given \
+to every shot of the scene, including the shots they are not in, so name nobody in it; where \
+each person is goes in each shot's `place`. Take the set from the script and the location; \
 where they are silent, choose one sensible arrangement. Every shot of the scene is drawn inside \
 this one set, so nothing you say later may contradict it. If you are given a set that is already \
 laid out, keep it and return it unchanged. If you are told how the same place was laid out in an \
-earlier scene, it is the same room: keep its fixed things where they were and say only where the \
-people are now. \
+earlier scene, it is the same room: keep its fixed things where they were. \
 Then for every shot decide five things. \
 First, who is visible on screen in that shot as framed. Use the script: a character referred to \
 by a pronoun or a role (\"she\", \"the captain\", \"a weathered hand\") is that character; a \
@@ -146,7 +147,7 @@ pub fn scene_plan_schema(cast: &[String]) -> Value {
         "properties": {
             "set": {
                 "type": "string",
-                "description": "the scene's set: where its fixed things and its people are, two to four sentences"
+                "description": "the scene's set, with nobody in it: where its fixed things are relative to each other, two to four sentences"
             },
             "shots": {
                 "type": "array",
@@ -538,6 +539,12 @@ impl StudioStore {
                     JobExtras {
                         system: Some(PLAN_SYSTEM.to_string()),
                         json_schema: Some(scene_plan_schema(&cast_names)),
+                        // Room to answer: a set and five decisions a shot
+                        // do not fit the default for structured text. A
+                        // thinking model spent all of it before its first
+                        // word and a six-shot scene went unplanned (live
+                        // run 2026-12-22).
+                        max_output_tokens: Some((4000 + 1000 * shots.len() as u32).min(16_000)),
                         ..JobExtras::default()
                     },
                 )
@@ -1103,6 +1110,17 @@ mod tests {
         );
         let asked = sent.to_string();
         assert!(asked.contains("into the lens"), "{asked}");
+        // The set is the place alone. Live stills 2026-12-22: a set that
+        // said where MARA sits put a woman in a shot of the empty window.
+        assert!(asked.contains("with nobody in it"), "{asked}");
+        // And there is room to answer. The same day the second scene's plan
+        // came back empty, cut off at 4,000 tokens before its first word
+        // (finish reason: length), and its six shots were drawn unplanned.
+        assert!(
+            sent["max_tokens"].as_u64().is_some_and(|n| n >= 8000),
+            "{}",
+            sent["max_tokens"]
+        );
     }
 
     /// The other half of the same fault: whatever is known about the shot,
@@ -1150,6 +1168,11 @@ mod tests {
             );
             assert!(prompt.contains("the dark office and the door"), "{prompt}");
             assert!(prompt.contains("into the lens"), "{prompt}");
+            // What happens, how it is framed and who is where come before
+            // the room: with the room first, close-ups were drawn wide.
+            let at = |needle: &str| prompt.find(needle).expect(needle);
+            assert!(at("Filmed as a") < at("low over the console"), "{prompt}");
+            assert!(at("into the lens") < at(&set), "{prompt}");
         }
 
         // The close-up: who he looks at is off screen, so the prompt says

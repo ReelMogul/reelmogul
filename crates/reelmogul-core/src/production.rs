@@ -1594,8 +1594,20 @@ impl StudioStore {
             &shot.description
         };
         visual.push(what_happens.trim().trim_end_matches('.').to_string());
-        // Then where it happens: the scene's set, where the camera and each
-        // person are in it, and what each looks at. Told only what happens,
+        // Then how it is framed, before anything about the room: with the
+        // room described ahead of the framing, close-ups were drawn as
+        // medium shots (live stills 2026-12-22).
+        visual.push(format!(
+            "Filmed as a {} shot on a {}mm lens, camera {}",
+            shot.framing.to_lowercase(),
+            shot.lens_mm,
+            match shot.camera_movement.to_lowercase().as_str() {
+                "static" => "locked off".to_string(),
+                other => other.to_string(),
+            }
+        ));
+        // Then where it happens: where the camera and each person are, what
+        // each looks at, and last the scene's set. Told only what happens,
         // a model draws its subject square to the camera, looking into the
         // lens, in a room of its own (the film rendered 2026-12-22).
         let people =
@@ -1617,15 +1629,6 @@ impl StudioStore {
             &shot.blocking,
             &on_screen,
             &cast,
-        ));
-        visual.push(format!(
-            "Filmed as a {} shot on a {}mm lens, camera {}",
-            shot.framing.to_lowercase(),
-            shot.lens_mm,
-            match shot.camera_movement.to_lowercase().as_str() {
-                "static" => "locked off".to_string(),
-                other => other.to_string(),
-            }
         ));
         if !shot.lighting_note.is_empty() {
             visual.push(format!("Lighting note: {}", shot.lighting_note));

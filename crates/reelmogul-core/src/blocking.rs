@@ -465,16 +465,23 @@ fn subject_sentence(s: &BlockedSubject, on_screen: &[String], cast: &[String]) -
     parts.join(", ")
 }
 
-/// What a shot's prompt says about where things are: the scene's set, the
-/// camera's place in it, each person's place and eyeline, what is in front
-/// of and behind them, and that nobody looks at the audience.
+/// What a shot's prompt says about where things are: the camera's place,
+/// each person's place and eyeline, what is in front of and behind them,
+/// that nobody looks at the audience, and last the scene's set.
+///
+/// The set comes last and is worded as what the framing shows of it: who
+/// is where in the frame is the shot, and the room is what shows around
+/// them. With the room first, a close-up was drawn wide enough to fit it.
+/// The set is given to every shot of its scene, so when it names someone
+/// this shot does not show, the prompt says they are not in it, or they
+/// are drawn in where the set puts them.
 ///
 /// `on_screen` is who the shot shows and `cast` everyone a look can be at
 /// (someone looked at who is not on screen is out of frame, and the prompt
 /// says so, or they are drawn in). Sentences come without a final full
 /// stop, to be joined like the rest of the prompt. A shot with no blocking
-/// still gets the last of these when it shows anyone: a person drawn with
-/// nowhere to look looks into the lens.
+/// still gets the eyes-off-the-lens sentence when it shows anyone: a person
+/// drawn with nowhere to look looks into the lens.
 pub fn prompt_sentences(
     staging: &str,
     blocking: &Blocking,
@@ -482,23 +489,6 @@ pub fn prompt_sentences(
     cast: &[String],
 ) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    let staging = phrase(staging);
-    if !staging.is_empty() {
-        out.push(format!("The layout of the place: {staging}"));
-        // The set says where everyone in the scene is. A close-up shows
-        // one of them, and the others must not be drawn in beside them.
-        let names: Vec<&str> = on_screen.iter().map(String::as_str).collect();
-        match names.as_slice() {
-            [] => {}
-            [one] => out.push(format!(
-                "Of the people named here, only {one} is in this shot"
-            )),
-            many => out.push(format!(
-                "Of the people named here, only {} are in this shot",
-                list_names(many)
-            )),
-        }
-    }
     let camera = phrase(&blocking.camera);
     if !camera.is_empty() {
         out.push(format!("The camera is {camera}"));
@@ -532,6 +522,34 @@ pub fn prompt_sentences(
             out.push(EYES_OFF_LENS.to_string());
         } else if to_camera < on_screen.len() {
             out.push(OTHERS_EYES_OFF_LENS.to_string());
+        }
+    }
+    let staging = phrase(staging);
+    if !staging.is_empty() {
+        out.push(format!(
+            "The place, as far as this framing shows it: {staging}"
+        ));
+        // A set is meant to be the place alone, but one written by hand or
+        // by a model may say where somebody sits. Whoever it names and this
+        // shot does not show must not be drawn in where it puts them.
+        let shown_here = |name: &str| {
+            on_screen
+                .iter()
+                .any(|n| n.trim().eq_ignore_ascii_case(name.trim()))
+        };
+        let names_someone_absent = cast
+            .iter()
+            .any(|c| mentions_name(staging, c) && !shown_here(c));
+        if names_someone_absent {
+            let names: Vec<&str> = on_screen.iter().map(String::as_str).collect();
+            out.push(match names.as_slice() {
+                [] => "Nobody named there is in this shot".to_string(),
+                [one] => format!("Of the people named there, only {one} is in this shot"),
+                many => format!(
+                    "Of the people named there, only {} are in this shot",
+                    list_names(many)
+                ),
+            });
         }
     }
     out
@@ -718,8 +736,6 @@ mod tests {
         assert_eq!(
             prompt_sentences("The console is under the window.", &two, &cast, &cast),
             [
-                "The layout of the place: The console is under the window",
-                "Of the people named here, only Mara and Jonas are in this shot",
                 "The camera is low over the console, facing both of them",
                 "Mara is seated at the console, on the left of frame, looking at Jonas",
                 "Jonas is standing at her right shoulder, on the right of frame, looking down at \
@@ -727,6 +743,9 @@ mod tests {
                 "In the foreground, the tide table",
                 "In the background, the door",
                 EYES_OFF_LENS,
+                // The place comes last: who is where in the frame is the
+                // shot; the room is what shows around them.
+                "The place, as far as this framing shows it: The console is under the window",
             ]
         );
 
@@ -747,6 +766,34 @@ mod tests {
         assert_eq!(
             prompt_sentences("", &single, &names(&["Jonas"]), &cast),
             [EYES_OFF_LENS]
+        );
+    }
+
+    /// Live stills 2026-12-22: the set said where MARA sits, and a shot of
+    /// the window with nobody in it drew a woman at the console, with no
+    /// reference for her and somebody else's hair.
+    #[test]
+    fn a_set_that_names_someone_absent_says_they_are_not_in_the_shot() {
+        let cast = names(&["Mara", "Jonas"]);
+        let set = "The console is under the window. Mara sits at it.";
+        let place = "The place, as far as this framing shows it: The console is under the window. Mara \
+             sits at it";
+        assert_eq!(
+            prompt_sentences(set, &Blocking::default(), &[], &cast),
+            [place, "Nobody named there is in this shot"]
+        );
+        assert_eq!(
+            prompt_sentences(set, &Blocking::default(), &names(&["Jonas"]), &cast),
+            [
+                EYES_OFF_LENS,
+                place,
+                "Of the people named there, only Jonas is in this shot"
+            ]
+        );
+        // Everyone the set names is in the shot: nothing to rule out.
+        assert_eq!(
+            prompt_sentences(set, &Blocking::default(), &names(&["Mara"]), &cast),
+            [EYES_OFF_LENS, place]
         );
     }
 
