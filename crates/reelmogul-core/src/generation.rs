@@ -4385,7 +4385,7 @@ pub(crate) mod tests {
             assert!(body.contains("MARA (low, warm, slight rasp)"), "{body}");
             assert!(body.contains("Image 1 is the opening frame"), "{body}");
             assert!(
-                !body.contains("Action/Dialogue"),
+                !body.contains("mid-sentence"),
                 "dialogue only via the audio intent"
             );
             assert_eq!(

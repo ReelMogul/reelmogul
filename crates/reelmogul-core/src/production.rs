@@ -1471,7 +1471,7 @@ impl StudioStore {
     /// Direction, linked locked cast/location references (labeled with their
     /// role so models know who is who), and the shot specs.
     pub fn shot_generation_context(&self, shot_id: &str) -> Result<ShotGenContext, CoreError> {
-        let (shot, project_id): (Shot, String) = {
+        let (shot, project_id, staging): (Shot, String, String) = {
             let conn = self.conn.lock().map_err(|_| CoreError::LockPoisoned)?;
             let shot = load_shot(&conn, shot_id)?;
             let pid: String = conn.query_row(
@@ -1479,7 +1479,16 @@ impl StudioStore {
                 params![shot.video_id],
                 |r| r.get(0),
             )?;
-            (shot, pid)
+            // The set every shot of the scene is drawn in.
+            let staging: String = conn
+                .query_row(
+                    "SELECT staging FROM scenes WHERE id = ?1",
+                    params![shot.scene_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or_default();
+            (shot, pid, staging)
         };
 
         let eff = self.get_effective_direction(
@@ -1577,11 +1586,38 @@ impl StudioStore {
         // like "Shot 6: Establishing (24mm lens)" get drawn into the frame
         // as slates and captions by image/video models (seen in the first
         // real film review), so no shot numbers or headers go in.
-        if !shot.description.is_empty() {
-            visual.push(shot.description.clone());
+        // (Parts are joined with a full stop, so one that ends in its own
+        // is trimmed.)
+        let what_happens = if shot.description.is_empty() {
+            &shot.title
         } else {
-            visual.push(shot.title.clone());
-        }
+            &shot.description
+        };
+        visual.push(what_happens.trim().trim_end_matches('.').to_string());
+        // Then where it happens: the scene's set, where the camera and each
+        // person are in it, and what each looks at. Told only what happens,
+        // a model draws its subject square to the camera, looking into the
+        // lens, in a room of its own (the film rendered 2026-12-22).
+        let people =
+            |kind: ElementKind| matches!(kind, ElementKind::Character | ElementKind::Creature);
+        let cast: Vec<String> = project_elements
+            .iter()
+            .filter(|e| people(e.kind))
+            .map(|e| e.name.clone())
+            .collect();
+        let on_screen: Vec<String> = shot
+            .linked_element_ids
+            .iter()
+            .filter_map(|id| project_elements.iter().find(|e| &e.id == id))
+            .filter(|e| people(e.kind))
+            .map(|e| e.name.clone())
+            .collect();
+        visual.extend(crate::blocking::prompt_sentences(
+            &staging,
+            &shot.blocking,
+            &on_screen,
+            &cast,
+        ));
         visual.push(format!(
             "Filmed as a {} shot on a {}mm lens, camera {}",
             shot.framing.to_lowercase(),
@@ -1602,14 +1638,20 @@ impl StudioStore {
         // Stills benefit from knowing the line (expression, gesture); video
         // takes carry dialogue only through their audio intent. A line heard
         // from off screen is left out, or the still draws someone saying it.
+        // The line is said to whoever the speaker looks at: a line with
+        // nobody to say it to is said to the audience.
         let prompt = if shot.dialogue_line.is_empty()
             || crate::takes::is_off_screen_speaker(&shot.dialogue_speaker)
         {
             visual_prompt.clone()
         } else {
+            let who = crate::takes::clean_speaker(&shot.dialogue_speaker);
+            let to = crate::blocking::spoken_to(&shot.blocking, &who, &cast)
+                .map(|listener| format!(" to {listener}"))
+                .unwrap_or_default();
             format!(
-                "{visual_prompt}. Action/Dialogue ({}): \"{}\"",
-                shot.dialogue_speaker, shot.dialogue_line
+                "{visual_prompt}. {who} is mid-sentence, saying{to}: \"{}\"",
+                shot.dialogue_line
             )
         };
         let negative_prompt = if eff.negative_prompt.is_empty() {
@@ -2096,7 +2138,7 @@ Frost crawls across the circular steel hatch as the beacon pulses amber.
         assert!(!crate::takes::plan_shot_sync(&shot, &omni).unwrap().joint);
         // The still is not asked to draw the unseen speaker saying the line.
         let ctx = store.shot_generation_context(&shot.id).expect("context");
-        assert!(!ctx.prompt.contains("Action/Dialogue"), "{}", ctx.prompt);
+        assert!(!ctx.prompt.contains("mid-sentence"), "{}", ctx.prompt);
     }
 
     #[test]
